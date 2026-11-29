@@ -20916,6 +20916,89 @@ static void cb_record(void *ctx, const armlint_finding *f, uint64_t vaddr,
     r->n++;
 }
 
+// Whether a scan of words names a finding `name`.
+static bool words_find(const uint32_t *words, size_t n, const char *name)
+{
+    uint8_t code[16 * 4];
+    assert(n <= 16);
+    for (size_t i = 0; i < n; i++) {
+        write_le32(&code[i * 4], words[i]);
+    }
+    struct cb_rec rec = { 0 };
+    check_instructions(g_handle, code, n * 4, 0, false, NULL, 0, NULL, 0,
+                       cb_record, &rec);
+    for (unsigned i = 0; i < rec.n; i++) {
+        if (strcmp(rec.name[i], name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// An undecodable word -- data in text, a word outside the function
+// symbols, a relocated word in an object, all masked to 0xffffffff --
+// ends a region, so no check pairs the instructions either side of it.
+// Four adjacency checks once kept their producer across the flush --
+// the copy + ADD/SUB fold, MOV to SP, AND + ORR to BFI and the funnel
+// to EXTR -- so that `mov x0, x27`, a kernel module's masked
+// `bl strlen` and `add w0, w0, #1` read as a copy the ADD could
+// bypass; the hammock, the CCMP chain and the LVN copy chain kept
+// state the flush did not clear but test adjacency another way. Each
+// pair fires adjacent and not across the word; the B.cond pairs'
+// targets move with it, so the branch still lands where the pair
+// needs.
+static void test_flush_breaks_adjacency(void)
+{
+    static const struct {
+        const char *name;
+        uint32_t adjacent[6];
+        unsigned nadj;
+        uint32_t split[7];
+        unsigned nsplit;
+    } cases[] = {
+        // mov x0, x27 ; add w0, w0, #1 ; ret
+        { "MOV + ADD/SUB foldable to the original source",
+          { 0xAA1B03E0u, 0x11000400u, 0xD65F03C0u }, 3,
+          { 0xAA1B03E0u, 0xFFFFFFFFu, 0x11000400u, 0xD65F03C0u }, 4 },
+        // mov sp, x1 ; add sp, x2, #16 ; ret
+        { "MOV to SP overwritten unread",
+          { 0x9100003Fu, 0x9100405Fu, 0xD65F03C0u }, 3,
+          { 0x9100003Fu, 0xFFFFFFFFu, 0x9100405Fu, 0xD65F03C0u }, 4 },
+        // b.eq 1f ; mov x0, xzr ; 1: ret
+        { "B.cond over one instruction foldable into a conditional select",
+          { 0x54000040u, 0xAA1F03E0u, 0xD65F03C0u }, 3,
+          { 0x54000060u, 0xFFFFFFFFu, 0xAA1F03E0u, 0xD65F03C0u }, 4 },
+        // b.ne 1f ; cmp x8, #3 ; b.ne 1f ; nop ; 1: ret
+        { "B.cond + CMP + B.cond foldable into CCMP + B.cond",
+          { 0x54000081u, 0xF1000D1Fu, 0x54000041u, 0xD503201Fu,
+            0xD65F03C0u }, 5,
+          { 0x540000A1u, 0xF1000D1Fu, 0xFFFFFFFFu, 0x54000041u,
+            0xD503201Fu, 0xD65F03C0u }, 6 },
+        // and w8, w8, #0x3f ; orr w8, w8, w10, lsl #6 ; ret
+        { "BFI synthesis via AND-ORR",
+          { 0x12001508u, 0x2A0A1908u, 0xD65F03C0u }, 3,
+          { 0x12001508u, 0xFFFFFFFFu, 0x2A0A1908u, 0xD65F03C0u }, 4 },
+        // lsr x2, x1, #56 ; orr x2, x2, x3, lsl #8 ; ret
+        { "shift + shifted OR/EOR/ADD foldable into EXTR",
+          { 0xD378FC22u, 0xAA032042u, 0xD65F03C0u }, 3,
+          { 0xD378FC22u, 0xFFFFFFFFu, 0xAA032042u, 0xD65F03C0u }, 4 },
+        // mov x1, x0 ; mov x2, x1 ; ret
+        { "chained register copy foldable to the original source",
+          { 0xAA0003E1u, 0xAA0103E2u, 0xD65F03C0u }, 3,
+          { 0xAA0003E1u, 0xFFFFFFFFu, 0xAA0103E2u, 0xD65F03C0u }, 4 },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        bool adj = words_find(cases[i].adjacent, cases[i].nadj, cases[i].name);
+        bool split = words_find(cases[i].split, cases[i].nsplit,
+                                cases[i].name);
+        if (!adj || split) {
+            fprintf(stderr, "flush adjacency case %zu (%s): adjacent %d, "
+                    "split %d\n", i, cases[i].name, adj, split);
+            assert(0);
+        }
+    }
+}
+
 static void test_finding_callback(void)
 {
     // mov x0, #7 ; cmp x0, #7 ; csel x1, x2, x3, eq ; <undecodable> ; ret
@@ -21077,6 +21160,7 @@ int main(void)
     test_sp_mov_overwritten();
     test_value_recompute();
     test_dead_write();
+    test_flush_breaks_adjacency();
     test_cmp_cmn_w();
     test_branch_decided();
     test_csel_decided();

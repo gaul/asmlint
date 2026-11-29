@@ -2640,6 +2640,21 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     state->lse_stage = 0;
     state->pending_lse_active = false;
     state->pending_fp_active = false;
+    // The adjacency pairs: each takes the previous decoded instruction
+    // for the one before, so a region boundary has to end them too, or
+    // a masked word between two instructions vanishes. Four of them --
+    // the copy + ADD/SUB fold, MOV to SP, AND + ORR to BFI and the
+    // funnel to EXTR -- paired across one (`mov x0, x27 ; <relocated
+    // bl strlen> ; add w0, w0, #1` read as a copy the ADD could
+    // bypass); the hammock, the CCMP chain and the LVN copy chain test
+    // adjacency another way and are reset all the same.
+    state->fnl_active = false;
+    state->cpa_active = false;
+    state->spm_active = false;
+    state->lvn_prev_valid = false;
+    state->cbc_active = false;
+    state->hmk_active = false;
+    state->aos_pending = false;
     for (size_t i = 0; i < sizeof(state->esd) / sizeof(state->esd[0]); i++) {
         state->esd[i].active = false;
     }
