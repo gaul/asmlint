@@ -327,9 +327,79 @@ EOF
     fi
 fi
 
-# -b: the BTI landing-pad verification needs a linked binary -- the
-# evidence it reads (the entry point, init arrays, dynamic symbols,
-# relocations) exists only after the link -- and no host here is
+# -b on a relocatable object: its global functions and the ones a
+# non-branch relocation takes the address of must have pads when its
+# note declares BTI, and the last line says which bits a link with it
+# loses. obj_bti.o declares all three, and its static g, whose address
+# f takes, has a pad, as f does; h, never reached indirectly, owes
+# none. obj_miss.o declares BTI alone and has two functions without:
+# global f and g, which a data word points at. obj_nonote.o has pads
+# but no note. obj_empty.o is zstd's empty huf_decompress_amd64.S: no
+# code, a note without GCS. two.o has neither pads nor note.
+note() {    # note <bits>: a GNU property note declaring <bits>
+    printf '    .section .note.gnu.property,"a"\n    .p2align 3\n'
+    printf '    .long 4, 16, 5\n    .asciz "GNU"\n'
+    printf '    .long 0xc0000000, 4, %s, 0\n' "$1"
+}
+{ note 7; cat <<'EOF'
+    .text
+    .globl f
+    .type f, %function
+f:  bti c
+    adrp x0, g
+    add x0, x0, :lo12:g
+    ret
+    .type g, %function
+g:  bti c
+    ret
+    .type h, %function
+h:  ret
+EOF
+} >"$T/obj_bti.s"
+{ note 1; cat <<'EOF'
+    .text
+    .globl f
+    .type f, %function
+f:  ret
+    .type g, %function
+g:  ret
+    .data
+    .quad g
+EOF
+} >"$T/obj_miss.s"
+cat >"$T/obj_nonote.s" <<'EOF'
+    .text
+    .globl f
+    .type f, %function
+f:  bti c
+    ret
+EOF
+note 3 >"$T/obj_empty.s"
+for o in obj_bti obj_miss obj_nonote obj_empty; do
+    assemble $o
+done
+
+echo "-b on relocatable objects:"
+run 0 -b obj_bti.o
+expect '^BTI: relocatable object; BTI property note present; all 2 functions an indirect branch may reach begin with a BTI c$'
+expect '^Link: the property note declares BTI, PAC and GCS; linking this object clears none of them$'
+run 1 -b obj_miss.o
+expect '^indirect branch target missing BTI c: \.text\+0x0 <f> \(global function\)$'
+expect '^indirect branch target missing BTI c: \.text\+0x4 <g> \(address taken\)$'
+expect '^BTI: relocatable object; BTI property note present; 2 of 2 functions an indirect branch may reach lack a BTI c'
+expect '^Link: the property note declares BTI; a binary this object is linked into loses PAC and GCS$'
+run 1 -b obj_nonote.o
+expect '^BTI: relocatable object; no BTI in the property note, but 1 of 1 functions an indirect branch may reach begin with a BTI c'
+expect '^Link: no AArch64 property note; a binary this object is linked into loses BTI, PAC and GCS$'
+run 0 -b obj_empty.o
+expect '^BTI: relocatable object; no function an indirect branch may reach, nothing to check$'
+expect '^Link: the property note declares BTI and PAC; a binary this object is linked into loses GCS$'
+run 1 -b two.o
+expect '^BTI: relocatable object; no BTI in the property note and no BTI landing pads; not built for BTI$'
+
+# -b on a linked binary: the evidence it reads there (the entry point,
+# init arrays, dynamic symbols, relocations) exists only after the
+# link, and no host here is
 # assumed to link AArch64 ELF, so a minimal shared object is written
 # directly. mkelf.py lays out one function per evidence class, each a
 # landing pad (or none) followed by RET, and the metadata that
@@ -660,9 +730,7 @@ if command -v python3 >/dev/null 2>&1; then
     reject '^Libraries'
     run 2 -L libs prog.so
     expect_err 'needs --bti'
-    # Refusals: a relocatable object, and --json.
-    run 2 -b two.o
-    expect_err 'requires a linked executable or shared object'
+    # Refusals: --json.
     run 2 --json -b good.so
     expect_err 'cannot be combined'
     if [ "$(uname -s)" = "Darwin" ]; then

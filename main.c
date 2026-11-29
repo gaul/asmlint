@@ -64,6 +64,10 @@
 #define GNU_PROPERTY_AARCH64_FEATURE_1_GCS 0x4u
 #define R_AARCH64_ABS64     257
 #define R_AARCH64_PREL64    260
+#define R_AARCH64_TSTBR14   279
+#define R_AARCH64_CONDBR19  280
+#define R_AARCH64_JUMP26    282
+#define R_AARCH64_CALL26    283
 #define R_AARCH64_GLOB_DAT  1025
 #define R_AARCH64_JUMP_SLOT 1026
 #define R_AARCH64_RELATIVE  1027
@@ -73,6 +77,7 @@
 #define STB_LOCAL     0
 #define STT_NOTYPE    0
 #define STT_FUNC      2
+#define STT_SECTION   3
 #define STT_GNU_IFUNC 10
 
 typedef struct {
@@ -820,11 +825,13 @@ static uint64_t elf_code_bytes(const Elf64_Shdr *sh, uint64_t shnum,
 
 // The AArch64 feature word of the GNU property note (an
 // NT_GNU_PROPERTY_TYPE_0 note named "GNU"), or 0 when no note carries
-// one. Property notes are 8-aligned in ELF64; other note sections
+// one, which *present (when not NULL) tells apart from a word of 0.
+// Property notes are 8-aligned in ELF64; other note sections
 // (build-id) use 4, hence the per-section alignment. Each property is
 // {u32 pr_type, u32 pr_datasz, data padded to 8}.
 static uint32_t elf_aarch64_feature_1_and(FILE *f, const Elf64_Shdr *sh,
-                                          uint64_t shnum, uint64_t file_size)
+                                          uint64_t shnum, uint64_t file_size,
+                                          bool *present)
 {
     uint32_t feat = 0;
     bool found = false;
@@ -872,6 +879,9 @@ static uint32_t elf_aarch64_feature_1_and(FILE *f, const Elf64_Shdr *sh,
             off = (desc_off + nh.n_descsz + align - 1) & ~(align - 1);
         }
         free(buf);
+    }
+    if (present != NULL) {
+        *present = found;
     }
     return feat;
 }
@@ -1036,7 +1046,7 @@ static bool elf_read_deps(FILE *f, uint64_t file_size, struct elf_deps *d,
         free(sh);
         return true;
     }
-    *feat = elf_aarch64_feature_1_and(f, sh, eh.e_shnum, file_size);
+    *feat = elf_aarch64_feature_1_and(f, sh, eh.e_shnum, file_size, NULL);
     for (uint16_t i = 0; i < eh.e_shnum; i++) {
         if (sh[i].sh_type != SHT_DYNAMIC || sh[i].sh_link >= eh.e_shnum) {
             continue;
@@ -1370,6 +1380,276 @@ static bool report_libraries(FILE *f, const char *path, uint64_t file_size,
     return ok;
 }
 
+// === -b on a relocatable object ===
+//
+// The linker ANDs the AArch64 property word over its inputs, so one
+// object without the BTI, PAC or GCS bit clears it from every binary it
+// goes into, and a linked binary can only show that the bit was lost,
+// not which input lost it. In five of the Fedora 45 survey's lost
+// notes every target had a landing pad: the culprit was an input with
+// no indirect target to point at, as zstd's empty huf_decompress_amd64.S
+// is -- its hand-written note declares BTI and PAC, so Ubuntu's libzstd
+// loses GCS. Run over a build's objects, -b names each one's missing
+// bits, and holds the declared BTI bit to the code the same way it does
+// in a linked binary, with the evidence an object has: every global
+// function (a caller in another object may arrive through a PLT, or a
+// shared object export it), and every function whose address a
+// non-branch relocation takes (an ADRP/ADD pair, a GOT load, a data
+// pointer). Relocations in .eh_frame and the debug sections name
+// function starts without branching to them, and are not evidence. A
+// PACIASP admits a call as a BTI c does, but pac-ret code opens with
+// one whether or not it was built for BTI, so pads without the note
+// make a finding only when some of them are BTI instructions.
+
+struct obj_target {
+    uint64_t off;       // within the section
+    uint32_t shndx;
+    uint32_t sym;       // its .symtab index
+    uint8_t why;        // 0: not reachable; 1: global; 2: address taken
+};
+
+static int obj_target_cmp(const void *a, const void *b)
+{
+    const struct obj_target *x = a, *y = b;
+    if (x->shndx != y->shndx) {
+        return x->shndx < y->shndx ? -1 : 1;
+    }
+    return x->off < y->off ? -1 : x->off > y->off ? 1 : 0;
+}
+
+static struct obj_target *obj_target_find(struct obj_target *v, size_t n,
+                                          uint32_t shndx, uint64_t off)
+{
+    struct obj_target key = { off, shndx, 0, 0 };
+    return bsearch(&key, v, n, sizeof(*v), obj_target_cmp);
+}
+
+// The property bits named, "BTI, PAC and GCS" style, into buf.
+static const char *bits_named(uint32_t bits, char *buf, size_t size)
+{
+    const char *names[3] = { NULL, NULL, NULL };
+    size_t k = 0;
+    if (bits & GNU_PROPERTY_AARCH64_FEATURE_1_BTI) {
+        names[k++] = "BTI";
+    }
+    if (bits & GNU_PROPERTY_AARCH64_FEATURE_1_PAC) {
+        names[k++] = "PAC";
+    }
+    if (bits & GNU_PROPERTY_AARCH64_FEATURE_1_GCS) {
+        names[k++] = "GCS";
+    }
+    if (k == 3) {
+        snprintf(buf, size, "%s, %s and %s", names[0], names[1], names[2]);
+    } else if (k == 2) {
+        snprintf(buf, size, "%s and %s", names[0], names[1]);
+    } else {
+        snprintf(buf, size, "%s", k == 1 ? names[0] : "none");
+    }
+    return buf;
+}
+
+// -b's verdicts for an object, as check_elf_bti's for a linked binary,
+// then the line naming what linking it clears. Returns the finding
+// count, or -1 on tool failure.
+static int check_object_bti(FILE *f, const char *path, uint64_t file_size,
+                            const Elf64_Shdr *sh, uint64_t shnum,
+                            const char *shstr, uint64_t shstrsize,
+                            bool verbose)
+{
+    bool present;
+    uint32_t feat = elf_aarch64_feature_1_and(f, sh, shnum, file_size,
+                                              &present);
+    bool bti = (feat & GNU_PROPERTY_AARCH64_FEATURE_1_BTI) != 0;
+    int rc = -1;
+    Elf64_Sym *syms = NULL;
+    char *str = NULL;
+    size_t nsyms = 0;
+    uint64_t strsz = 0;
+    struct obj_target *t = NULL;
+    size_t nt = 0, cap = 0;
+    uint8_t **code = calloc(shnum, sizeof(*code));
+    if (code == NULL) {
+        fprintf(stderr, "%s: failed to allocate section list\n", path);
+        return -1;
+    }
+    for (uint64_t i = 0; i < shnum; i++) {
+        if (sh[i].sh_type == SHT_PROGBITS && (sh[i].sh_flags & SHF_EXECINSTR)
+                && sh[i].sh_size != 0) {
+            code[i] = load_section(f, &sh[i], file_size);
+        }
+    }
+    for (uint64_t i = 0; i < shnum; i++) {
+        if (sh[i].sh_type == SHT_SYMTAB && sh[i].sh_entsize == sizeof(Elf64_Sym)
+                && sh[i].sh_link < shnum) {
+            syms = (Elf64_Sym *)load_section(f, &sh[i], file_size);
+            str = (char *)load_section(f, &sh[sh[i].sh_link], file_size);
+            if (syms != NULL && str != NULL) {
+                nsyms = sh[i].sh_size / sizeof(Elf64_Sym);
+                strsz = sh[sh[i].sh_link].sh_size;
+                str[strsz - 1] = '\0';
+            }
+            break;
+        }
+    }
+    // The functions: typed ones of any binding, and global untyped
+    // labels in code (assembly without .type), as the annotations count
+    // them. A global one is reachable as it stands.
+    for (size_t s = 1; s < nsyms && str != NULL; s++) {
+        const Elf64_Sym *y = &syms[s];
+        unsigned type = y->st_info & 0xfu, bind = y->st_info >> 4;
+        if (y->st_shndx >= shnum || code[y->st_shndx] == NULL
+                || y->st_name >= strsz || str[y->st_name] == '\0'
+                || str[y->st_name] == '$'
+                || (type != STT_FUNC
+                    && !(type == STT_NOTYPE && bind != STB_LOCAL))) {
+            continue;
+        }
+        if (nt == cap) {
+            size_t ncap = cap == 0 ? 64 : cap * 2;
+            struct obj_target *nv = realloc(t, ncap * sizeof(*nv));
+            if (nv == NULL) {
+                fprintf(stderr, "%s: failed to allocate target list\n", path);
+                goto out;
+            }
+            t = nv;
+            cap = ncap;
+        }
+        t[nt].off = y->st_value;
+        t[nt].shndx = y->st_shndx;
+        t[nt].sym = (uint32_t)s;
+        t[nt].why = bind != STB_LOCAL ? 1 : 0;
+        nt++;
+    }
+    if (nt > 0) {
+        qsort(t, nt, sizeof(*t), obj_target_cmp);
+    }
+    // Address-taking relocations: any but a branch's, in an allocated
+    // section other than .eh_frame, resolving to a function's start.
+    for (uint64_t r = 0; r < shnum && nt > 0; r++) {
+        const Elf64_Shdr *rs = &sh[r];
+        if (rs->sh_type != SHT_RELA || rs->sh_entsize != sizeof(Elf64_Rela)
+                || rs->sh_info >= shnum
+                || !(sh[rs->sh_info].sh_flags & SHF_ALLOC)
+                || (shstr != NULL && sh[rs->sh_info].sh_name < shstrsize
+                    && strcmp(shstr + sh[rs->sh_info].sh_name,
+                              ".eh_frame") == 0)) {
+            continue;
+        }
+        uint8_t *buf = load_section(f, rs, file_size);
+        size_t n = buf == NULL ? 0 : rs->sh_size / sizeof(Elf64_Rela);
+        for (size_t k = 0; k < n; k++) {
+            Elf64_Rela rela;
+            memcpy(&rela, buf + k * sizeof(rela), sizeof(rela));
+            uint32_t type = ELF64_R_TYPE(rela.r_info);
+            uint32_t symi = ELF64_R_SYM(rela.r_info);
+            if (type == 0 || type == R_AARCH64_CALL26
+                    || type == R_AARCH64_JUMP26 || type == R_AARCH64_CONDBR19
+                    || type == R_AARCH64_TSTBR14 || symi == 0
+                    || symi >= nsyms || syms[symi].st_shndx >= shnum) {
+                continue;
+            }
+            const Elf64_Sym *y = &syms[symi];
+            uint64_t off = (uint64_t)rela.r_addend
+                + ((y->st_info & 0xfu) == STT_SECTION ? 0 : y->st_value);
+            struct obj_target *hit = obj_target_find(t, nt, y->st_shndx, off);
+            if (hit != NULL && hit->why == 0) {
+                hit->why = 2;
+            }
+        }
+        free(buf);
+    }
+
+    // real counts the pads that are BTI instructions: a PACIASP admits
+    // a call too, but pac-ret code opens with one whether or not it was
+    // built for BTI -- the kernel modules' GCC code does.
+    size_t checked = 0, misses = 0, wrong = 0, real = 0;
+    for (size_t k = 0; k < nt; k++) {
+        if (t[k].why == 0 || t[k].off >= sh[t[k].shndx].sh_size) {
+            continue;
+        }
+        checked++;
+        const uint8_t *at = code[t[k].shndx] + t[k].off;
+        uint32_t w = 0;
+        if (sh[t[k].shndx].sh_size - t[k].off >= 4) {
+            memcpy(&w, at, 4);
+        }
+        real += (w & 0xFFFFFF3Fu) == 0xD503241Fu;   // BTI, any targets
+        unsigned pad = armlint_bti_landing(code[t[k].shndx],
+                                           sh[t[k].shndx].sh_size, t[k].off);
+        if (pad & ARMLINT_BTI_CALL) {
+            continue;
+        }
+        misses++;
+        wrong += pad != 0;
+        if (bti || verbose) {
+            printf("indirect branch target %s: %s+0x%" PRIx64 " <%s> (%s)\n",
+                pad != 0 ? "has BTI j, which admits no call" : "missing BTI c",
+                shstr != NULL && sh[t[k].shndx].sh_name < shstrsize
+                    ? shstr + sh[t[k].shndx].sh_name : "?",
+                t[k].off, str + syms[t[k].sym].st_name,
+                t[k].why == 1 ? "global function" : "address taken");
+        }
+    }
+    if (checked == 0) {
+        printf("BTI: relocatable object; no function an indirect branch "
+            "may reach, nothing to check\n");
+        rc = 0;
+    } else if (bti && misses == 0) {
+        printf("BTI: relocatable object; BTI property note present; all "
+            "%zu functions an indirect branch may reach begin with a "
+            "BTI c\n", checked);
+        rc = 0;
+    } else if (bti) {
+        printf("BTI: relocatable object; BTI property note present; %zu "
+            "of %zu functions an indirect branch may reach lack a BTI c%s "
+            "(Branch Target exception when BTI is enforced)\n", misses,
+            checked, wrong != 0 ? ", some carrying a BTI j" : "");
+        rc = (int)misses;
+    } else if (misses < checked && real > 0) {
+        printf("BTI: relocatable object; no BTI in the property note, but "
+            "%zu of %zu functions an indirect branch may reach begin with "
+            "a BTI c (assembled without the note?)\n", checked - misses,
+            checked);
+        if (misses > 0 && !verbose) {
+            printf("  (pass -v to list the %zu without one)\n", misses);
+        }
+        rc = (int)misses + 1;
+    } else {
+        printf("BTI: relocatable object; no BTI in the property note and "
+            "no BTI landing pads%s; not built for BTI\n",
+            misses < checked ? " (only pac-ret's PACIASP)" : "");
+        rc = 0;
+    }
+    // What the link's AND makes of the object's bits: the line that
+    // finds the input a binary lost its marker to.
+    uint32_t all = GNU_PROPERTY_AARCH64_FEATURE_1_BTI
+        | GNU_PROPERTY_AARCH64_FEATURE_1_PAC
+        | GNU_PROPERTY_AARCH64_FEATURE_1_GCS;
+    char has[32], lacks[32];
+    if (!present) {
+        printf("Link: no AArch64 property note; a binary this object is "
+            "linked into loses %s\n", bits_named(all, lacks, sizeof lacks));
+    } else if ((feat & all) == all) {
+        printf("Link: the property note declares %s; linking this object "
+            "clears none of them\n", bits_named(all, has, sizeof has));
+    } else {
+        printf("Link: the property note declares %s; a binary this object "
+            "is linked into loses %s\n",
+            bits_named(feat & all, has, sizeof has),
+            bits_named(all & ~feat, lacks, sizeof lacks));
+    }
+
+out:
+    for (uint64_t i = 0; i < shnum; i++) {
+        free(code[i]);
+    }
+    free(code);
+    free(t);
+    free(syms);
+    free(str);
+    return rc;
+}
+
 // Verify that every indirect branch target the ELF metadata evidences
 // begins with a landing pad that admits a call (armlint_bti_landing),
 // and reconcile the result with the binary's property note. Four
@@ -1391,14 +1671,6 @@ static int check_elf_bti(FILE *f, const char *path, uint64_t file_size,
     Elf64_Ehdr ehdr;
     if (!read_at(f, 0, &ehdr, sizeof(ehdr))) {
         fprintf(stderr, "%s: failed to read ELF header\n", path);
-        return -1;
-    }
-    // A relocatable object's indirect targets are a compile-time
-    // question (its address-taken evidence dissolves into the final
-    // link), and half its metadata does not exist yet.
-    if (ehdr.e_type == ET_REL) {
-        fprintf(stderr,
-            "%s: -b requires a linked executable or shared object\n", path);
         return -1;
     }
     uint64_t shnum = ehdr.e_shnum;
@@ -1439,7 +1711,15 @@ static int check_elf_bti(FILE *f, const char *path, uint64_t file_size,
         }
     }
 
-    uint32_t feat = elf_aarch64_feature_1_and(f, sh, shnum, file_size);
+    // An object's evidence is its own (see check_object_bti), and it
+    // loads no libraries.
+    if (ehdr.e_type == ET_REL) {
+        rc = check_object_bti(f, path, file_size, sh, shnum, shstr,
+                              shstrsize, verbose);
+        goto out;
+    }
+
+    uint32_t feat = elf_aarch64_feature_1_and(f, sh, shnum, file_size, NULL);
     bool bti = (feat & GNU_PROPERTY_AARCH64_FEATURE_1_BTI) != 0;
     bool pac = (feat & GNU_PROPERTY_AARCH64_FEATURE_1_PAC) != 0;
     bool gcs = (feat & GNU_PROPERTY_AARCH64_FEATURE_1_GCS) != 0;
@@ -2424,8 +2704,6 @@ static bool is_stack_chk_fail(const char *name)
         || strcmp(name, "stack_chk_fail_local") == 0;
 }
 
-#define R_AARCH64_JUMP26 282
-#define R_AARCH64_CALL26 283
 #define BTI_C_WORD 0xD503245Fu
 
 // The addresses a call to the failure routine lands on in a linked ELF

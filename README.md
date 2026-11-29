@@ -834,9 +834,29 @@ GCS lines, these never set the exit status. On the survey's programs
 they match its count from ldd and `readelf -n` exactly: qemu 6 of 71,
 NetworkManager 5 of 55, cc1 1 of 9 (libgmp).
 
-Relocatable objects are rejected: their address-taken evidence
-dissolves into the final link, so the question is only answerable
-for executables and shared objects. Mach-O has no BTI -- arm64e's
+An object file gets verdicts of its own. The linker ANDs the
+property word over its inputs, so one input without the BTI, PAC or
+GCS bit clears it from the binary, and the binary can only show that
+the bit is gone. In five of Fedora 45's lost notes every target had
+its pad: the culprit was an input with nothing to point at, like the
+empty `huf_decompress_amd64.S` whose hand-written note keeps GCS out
+of Ubuntu's libzstd. Run over a build's objects, `-b` holds each to
+its note with the evidence an object has: its global functions,
+which a caller elsewhere may reach through a PLT, and the functions a
+relocation other than a branch's takes the address of (outside
+`.eh_frame`). A last line names what a link with it loses:
+
+```
+BTI: relocatable object; no function an indirect branch may reach, nothing to check
+Link: the property note declares BTI and PAC; a binary this object is linked into loses GCS
+```
+
+Pads without the note make a finding, as a lost note does in a linked
+binary. A PACIASP alone is no evidence of a BTI build there, though a
+call may land on it: pac-ret code opens with one either way. All
+twelve kernel modules of the survey read "not built for BTI", their
+notes declaring PAC alone, and in eleven the functions' PACIASPs are
+the only pads ("only pac-ret's PACIASP"). Mach-O has no BTI -- arm64e's
 branch protection is pointer authentication, the `-a pac` audit's
 subject -- so `-b` applies to ELF alone. The library exports the
 single-site predicate (`armlint_bti_landing`); the evidence
