@@ -4,6 +4,7 @@
     .globl  _main
     .p2align 2
 _main:
+0:
     // Positives:
     // 1) The irregexp lookahead shape: input+pos re-formed while x16,
     //    x0 and x2 are all untouched -- the checks in between only
@@ -123,7 +124,10 @@ _main:
 
     // 16) A call ends the region, whatever the callee preserves.
     mov     x19, #7
-    bl      _main
+    // _main through the local label: a call to a global
+    // symbol keeps a relocation in an ELF object, whose word
+    // armlint masks, and none in a Mach-O one.
+    bl      0b
     mov     x19, #7
 9:
     ret

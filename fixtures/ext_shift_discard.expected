@@ -46,6 +46,6 @@ Optimization opportunities by type:
 Optimization opportunities by function:
        9  _main
 
-4 bytes skipped unlinted (undecodable words, V8 constant pools, or bytes outside the function symbols)
+4 bytes skipped unlinted (undecodable words, V8 constant pools, relocated words, or bytes outside the function symbols)
 
 9 optimization opportunities in 27 instructions

@@ -25723,7 +25723,8 @@ static void summary_print_skipped(const armlint_summary *summary)
 {
     if (summary->skipped > 0) {
         printf("%zu bytes skipped unlinted (undecodable words, V8 constant "
-            "pools, or bytes outside the function symbols)\n\n",
+            "pools, relocated words, or bytes outside the function "
+            "symbols)\n\n",
             summary->skipped);
     }
 }

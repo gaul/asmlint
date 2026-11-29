@@ -5,11 +5,15 @@
     .globl  _main
     .p2align 2
 _main:
+0:
     // 1) ART's argument homing: the zero is itself an argument, so it
     // stays live into the call and only the copy changes.
     mov     w1, #0
     mov     x22, x1                // -> mov x22, xzr
-    bl      _main
+    // _main through the local label: a call to a global
+    // symbol keeps a relocation in an ELF object, whose word
+    // armlint masks, and none in a Mach-O one.
+    bl      0b
 
     // 2) The zero read again by a second copy.
     mov     w3, #0

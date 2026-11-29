@@ -4,6 +4,7 @@
     .globl  _main
     .p2align 2
 _main:
+0:
     // Positives:
     // 1) A constant: x8 is 1, so the CBZ never branches.
     mov     w8, #1
@@ -86,7 +87,10 @@ _main:
 
     // 13) A call between.
     cbz     x0, 9f
-    bl      _main
+    // _main through the local label: a call to a global
+    // symbol keeps a relocation in an ELF object, whose word
+    // armlint masks, and none in a Mach-O one.
+    bl      0b
     cbz     x0, 9f
     ret
 

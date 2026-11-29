@@ -7,6 +7,7 @@
     .globl  _main
     .p2align 2
 _main:
+0:
     // Positive: JavaScriptCore's WasmBBQ shape -- an i32 loaded, a tier-up
     // counter bumped, then the value zero-extended for a call.
     ldr     w2, [x17, w2, uxtw]
@@ -43,7 +44,10 @@ _main:
 
     // Negative: a call may write any register.
     add     w8, w11, w12
-    bl      _main
+    // _main through the local label: a call to a global
+    // symbol keeps a relocation in an ELF object, whose word
+    // armlint masks, and none in a Mach-O one.
+    bl      0b
     mov     w8, w8
 
     // Negative: a branch lands in the gap, reaching the consumer

@@ -5386,12 +5386,10 @@ there, so they would want the pool bit alone.
 * Actionability limit: in an UNLINKED object an ADD immediate may be a
   relocation field (`R_AARCH64_ADD_ABS_LO12_NC`, Mach-O `PAGEOFF12`),
   and no relocation type targets a pair's `imm7`, so the fold would
-  not be expressible even though it is sound. armlint does not read
-  relocations, so this is a residual false positive on unlinked input;
-  on linked binaries -- what the corpus figures below measure -- the
-  immediate is final and the concern does not arise. The same caveat
-  applies to the single-access fold, where the `:lo12:` load form
-  happens to make it expressible.
+  not be expressible even though it is sound. armlint masks every
+  word a relocation patches in an object, so that ADD is never read
+  there; on linked binaries -- what the corpus figures below measure
+  -- the immediate is final and the concern does not arise.
 * Corpus: 8,775 candidate sites fold 2-for-1 across 28.4M instructions
   (5,467 librustc_driver, 3,270 go), of which armlint reports 2,864
   after the liveness scan -- 2,811 in librustc_driver, a 51% realized

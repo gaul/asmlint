@@ -4,6 +4,7 @@
     .globl  _main
     .p2align 2
 _main:
+0:
     // Positives:
     // 1) INT64_MIN -- rustc's niche for the dataless variants of a
     //    Vec- or String-carrying enum, Gecko's TimeDuration -Forever.
@@ -114,7 +115,10 @@ _main:
     mov     x8, #0x8000000000000000
     cmp     x0, x8
     b.eq    11f
-    bl      _main
+    // _main through the local label: a call to a global
+    // symbol keeps a relocation in an ELF object, whose word
+    // armlint masks, and none in a Mach-O one.
+    bl      0b
     mov     x8, #1
 11:
     // N8) The CMP is a branch target (side entry).

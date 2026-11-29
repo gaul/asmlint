@@ -98,6 +98,24 @@ the argument against each.
   fast paths return their result to the branch target in the flags. Unlike the fall-through
   scan, the one at the target follows a `B` to its destination and a
   `CBZ`/`CBNZ`/`TBZ`/`TBNZ` down both edges, within fixed bounds.
+* **An object's relocated words are not read.** In a relocatable
+  object -- an ELF `.o` or kernel module, a Mach-O `MH_OBJECT` -- a
+  relocated field is zero or a bare addend until the link: `add x0,
+  x0, :lo12:sym` reads as an ADD of `#0`, two ADRPs of different
+  symbols as one page 0, a call as a branch to itself. Every word a
+  relocation patches is masked as a word outside the function symbols
+  is -- skipped, counted, and a barrier no window crosses -- and a
+  summary line says how many went:
+
+  ```
+  3288 relocated words excluded (13152 of the bytes skipped above): their fields are placeholders until the link
+  ```
+
+  In the twelve kernel modules of Fedora 45 and Ubuntu 26.10 the
+  placeholders made about three quarters of the 65,094 findings
+  (40,884 of them `ADD/SUB #0`, 6,427 ADRPs "already holding" their
+  page). The census (`-i`) still counts those words, whose opcodes are
+  real.
 
 Findings are *opportunities*, not guaranteed speedups: some -- the pre-
 and post-indexed addressing folds -- are code-size and front-end wins
@@ -1149,7 +1167,7 @@ Limitations:
 
 * Keys are 64-bit hashes plus the function's length, so a false merge
   is possible but improbable.
-* In an unlinked object file every relocated field reads as zero, so
+* In an unlinked object file every relocated word is masked, so
   functions that differ only in a relocated target key alike.
 * A stripped ELF with only `.dynsym` has boundaries for its exports
   alone, so `-d` sees only those functions.

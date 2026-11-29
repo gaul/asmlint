@@ -19,6 +19,7 @@
     .globl  _field
     .p2align 2
 _field:
+0:
     mov     w9, #0xdeb8
     movk    w9, #0x1, lsl #16
     add     x21, x0, x9
@@ -95,6 +96,9 @@ _call:
     mov     w9, #0xdeb8
     movk    w9, #0x1, lsl #16
     add     x0, x0, x9
-    bl      _field
+    // _field through the local label: a call to a global
+    // symbol keeps a relocation in an ELF object, whose word
+    // armlint masks, and none in a Mach-O one.
+    bl      0b
     mov     x9, #0
     ret

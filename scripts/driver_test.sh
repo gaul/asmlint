@@ -262,6 +262,50 @@ if [ "$(uname -s)" = "Darwin" ]; then
     fi
 fi
 
+# A relocatable object's relocated words hold placeholders -- an ADD of
+# :lo12:sym reads as an ADD of #0, two ADRPs of different symbols as
+# one page 0, a call as a branch to itself -- so the scan masks them:
+# no finding reads one, none spans one (the copy of x27 must not pair
+# with the ADD after the call), and the summary says how many went.
+# The census counts them as the instructions they are.
+cat >"$T/reloc.s" <<'EOF'
+    .text
+    .globl f
+    .type f, %function
+f:
+    adrp x0, sym1
+    add  x0, x0, :lo12:sym1
+    adrp x1, sym2
+    adrp x1, sym3
+    ldr  x2, [x1, :lo12:sym3]
+    mov  x3, x27
+    bl   ext
+    add  w3, w3, #1
+    csel x4, x5, x5, eq
+    ret
+    .size f, . - f
+    .data
+sym1: .quad 0
+sym2: .quad 0
+sym3: .quad 0
+EOF
+assemble reloc
+
+echo "relocated words:"
+run 1 reloc.o
+expect '^6 relocated words excluded \(24 of the bytes skipped above\): their fields are placeholders until the link$'
+expect '^       1  CSEL same-operand identity$'
+expect '^1 optimization opportunities in 4 instructions$'
+reject 'ADD/SUB #0' "the :lo12: placeholder read as #0"
+reject 'already holds' "the page-0 placeholders read as one page"
+reject 'original source' "the copy paired across the masked call"
+run 1 --json reloc.o
+expect '^  "relocated": 6,$'
+run 0 -i reloc.o
+expect '^ISA census: 10 instructions, 0 undecodable words skipped$'
+run 1 sized.o
+reject 'relocated words? excluded' "a relocation-free object masks nothing"
+
 # -b: the BTI landing-pad verification needs a linked binary -- the
 # evidence it reads (the entry point, init arrays, dynamic symbols,
 # relocations) exists only after the link -- and no host here is

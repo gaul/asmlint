@@ -63,6 +63,7 @@
 #define GNU_PROPERTY_AARCH64_FEATURE_1_PAC 0x2u
 #define GNU_PROPERTY_AARCH64_FEATURE_1_GCS 0x4u
 #define R_AARCH64_ABS64     257
+#define R_AARCH64_PREL64    260
 #define R_AARCH64_GLOB_DAT  1025
 #define R_AARCH64_JUMP_SLOT 1026
 #define R_AARCH64_RELATIVE  1027
@@ -143,6 +144,7 @@ typedef struct {
 // builds buildable too.
 
 #define MH_MAGIC_64        0xfeedfacfu       // little-endian Mach-O 64
+#define MH_OBJECT          0x1u              // filetype: relocatable object
 #define FAT_MAGIC          0xcafebabeu       // fat header, stored big-endian
 #define FAT_MAGIC_64       0xcafebabfu       // fat header with 64-bit offsets
 #define CPU_TYPE_ARM64     0x0100000cu       // includes arm64 and arm64e
@@ -439,6 +441,24 @@ static uint8_t *load_section(FILE *f, const Elf64_Shdr *shdr,
         buf = NULL;
     }
     return buf;
+}
+
+// Sort v and drop repeats; returns the new length. Relocation offsets
+// come sorted from neither format, and two relocations can share a
+// word (Mach-O's ARM64_RELOC_ADDEND precedes the one it amends).
+static size_t sort_unique_u64(uint64_t *v, size_t n)
+{
+    if (n == 0) {
+        return 0;
+    }
+    qsort(v, n, sizeof(*v), u64_cmp);
+    size_t m = 1;
+    for (size_t i = 1; i < n; i++) {
+        if (v[i] != v[m - 1]) {
+            v[m++] = v[i];
+        }
+    }
+    return m;
 }
 
 // The AArch64 feature word of the GNU property note (an
@@ -1103,6 +1123,10 @@ static const char *g_slice = NULL;
 // scan, for the summary line and the --json document.
 static bool g_scan_all = false;
 static size_t g_restrict_symbols = 0;
+// Words of a relocatable object's code that a relocation patches,
+// masked by scan_code (see mask_relocated); for the summary line and
+// the --json document.
+static size_t g_relocated_words = 0;
 // -f NAME: lint just the one function, every site that spells its
 // name (a versioned export has several). g_func_sites and
 // g_func_bytes report what was scanned; no site at all is a tool
@@ -1349,6 +1373,149 @@ static int keep_named_function(const armlint_symbol *table, size_t ntable,
     return (int)m;
 }
 
+// === Relocated words ===
+//
+// An unlinked object's relocated fields are not values. An ADRP's page,
+// an ADD's or a load's low twelve bits, a branch's displacement, a
+// literal-pool word: each is zero or a bare addend until the linker
+// writes the real one, and a peephole that reads one reasons about a
+// number that will not be there at run time. Fedora 45's and Ubuntu
+// 26.10's kernel modules are relocatable objects, and 70-75% of their
+// findings were that -- `add x0, x0, #0` that is `:lo12:sym` read as an
+// ADD of zero, two `adrp x0, 0` of different symbols read as one page,
+// a register "already holding" a placeholder -- and applying any of
+// them would corrupt the relocation. The words a relocation patches
+// are therefore masked exactly as mask_outside_ranges masks, which the
+// scan skips and counts, and which also ends every window, so that no
+// multi-instruction check reasons across a placeholder either; x86lint
+// excludes them the same way. The whole word goes, not the field: an
+// instruction with its immediate cut out would decode as another.
+// Only the census reads them unmasked -- an opcode is real whatever its
+// immediate will be.
+
+// The word offsets that relocations patch in section shndx of an
+// ET_REL object: every SHT_RELA section whose sh_info names it. A
+// linked binary's .rela.dyn and .rela.plt name no section (sh_info 0
+// or the .got.plt), so this finds nothing there. False on a read or
+// allocation failure, which the caller treats as fatal: unmasked
+// placeholders are advice that would corrupt a relocation.
+static bool elf_relocated_words(FILE *f, const Elf64_Shdr *shdrs,
+                                uint16_t shnum, uint16_t shndx,
+                                uint64_t sec_size, uint64_t file_size,
+                                uint64_t **out, size_t *nout)
+{
+    *out = NULL;
+    *nout = 0;
+    size_t cap = 0;
+    for (uint16_t i = 0; i < shnum; i++) {
+        const Elf64_Shdr *rs = &shdrs[i];
+        if (rs->sh_type != SHT_RELA || rs->sh_info != shndx
+                || rs->sh_entsize != sizeof(Elf64_Rela) || rs->sh_size == 0) {
+            continue;
+        }
+        uint8_t *buf = load_section(f, rs, file_size);
+        if (buf == NULL) {
+            free(*out);
+            *out = NULL;
+            *nout = 0;
+            return false;
+        }
+        size_t n = rs->sh_size / sizeof(Elf64_Rela);
+        for (size_t r = 0; r < n; r++) {
+            Elf64_Rela rela;
+            memcpy(&rela, buf + r * sizeof(rela), sizeof(rela));
+            if (rela.r_offset >= sec_size) {
+                continue;
+            }
+            // A doubleword in a literal pool (ABS64, PREL64) is two.
+            uint32_t type = ELF64_R_TYPE(rela.r_info);
+            uint64_t word = rela.r_offset & ~(uint64_t)3;
+            bool ok = u64_push(out, nout, &cap, word);
+            if (type == R_AARCH64_ABS64 || type == R_AARCH64_PREL64) {
+                ok = ok && u64_push(out, nout, &cap, word + 4);
+            }
+            if (!ok) {
+                free(buf);
+                free(*out);
+                *out = NULL;
+                *nout = 0;
+                return false;
+            }
+        }
+        free(buf);
+    }
+    *nout = sort_unique_u64(*out, *nout);
+    return true;
+}
+
+// The same for a Mach-O object's section: its nreloc relocation_info
+// entries at reloff, each an r_address (the section offset, which
+// arm64 never marks scattered) and a packed word whose r_length (bits
+// 25-26) is 3 for a doubleword.
+static bool macho_relocated_words(FILE *f, long base_offset,
+                                  uint64_t slice_size, uint32_t reloff,
+                                  uint32_t nreloc, uint64_t sec_size,
+                                  uint64_t **out, size_t *nout)
+{
+    *out = NULL;
+    *nout = 0;
+    if (nreloc == 0) {
+        return true;
+    }
+    if ((uint64_t)reloff > slice_size
+            || (uint64_t)nreloc > (slice_size - reloff) / 8u) {
+        return false;
+    }
+    uint8_t *buf = malloc((size_t)nreloc * 8u);
+    if (buf == NULL || !read_at(f, base_offset + (long)reloff, buf,
+                                (size_t)nreloc * 8u)) {
+        free(buf);
+        return false;
+    }
+    size_t cap = 0;
+    for (uint32_t r = 0; r < nreloc; r++) {
+        int32_t addr;
+        uint32_t info;
+        memcpy(&addr, buf + (size_t)r * 8u, 4);
+        memcpy(&info, buf + (size_t)r * 8u + 4u, 4);
+        if (addr < 0 || (uint64_t)addr >= sec_size) {
+            continue;
+        }
+        uint64_t word = (uint64_t)addr & ~(uint64_t)3;
+        bool ok = u64_push(out, nout, &cap, word);
+        if (((info >> 25) & 3u) == 3u) {
+            ok = ok && u64_push(out, nout, &cap, word + 4);
+        }
+        if (!ok) {
+            free(buf);
+            free(*out);
+            *out = NULL;
+            *nout = 0;
+            return false;
+        }
+    }
+    free(buf);
+    *nout = sort_unique_u64(*out, *nout);
+    return true;
+}
+
+// Mask the relocated words of buf (see above), counting each word not
+// already masked -- one outside the kept ranges is the restriction's.
+static void mask_relocated(uint8_t *buf, uint64_t size,
+                           const uint64_t *relocs, size_t nrelocs)
+{
+    for (size_t r = 0; r < nrelocs; r++) {
+        if (relocs[r] > size || size - relocs[r] < 4) {
+            continue;
+        }
+        static const uint8_t masked[4] = {0xff, 0xff, 0xff, 0xff};
+        if (memcmp(buf + relocs[r], masked, 4) != 0) {
+            memset(buf + relocs[r], 0xff, 4);
+            g_relocated_words++;
+        }
+    }
+}
+
 // Read `size` bytes at `base_offset` and run all checks with the
 // given feature/audit set. vmaddr is the section's runtime base,
 // reported back to the user in findings; symbols/nsymbols (possibly
@@ -1358,12 +1525,15 @@ static int keep_named_function(const armlint_symbol *table, size_t ntable,
 // -- it is a description of the file, not a per-function report,
 // unless one function is exactly what was asked for -- and then it
 // scans each kept range as its own slice rather than through the
-// mask, so the masked words do not count as undecodable.
+// mask, so the masked words do not count as undecodable. relocs (NULL
+// and 0 for none) are the section offsets of the words a relocation
+// patches in an object, masked for everything but the census.
 static int scan_code(FILE *f, const char *path, long base_offset,
                      uint64_t size, uint64_t vmaddr, csh handle,
                      unsigned features,
                      const armlint_symbol *symbols, size_t nsymbols,
-                     bool restricted, const code_range *keep, size_t nkeep)
+                     bool restricted, const code_range *keep, size_t nkeep,
+                     const uint64_t *relocs, size_t nrelocs)
 {
     // A64 instructions are 4 bytes. Truncate trailing slop (e.g.
     // section padding) rather than fail the whole binary.
@@ -1385,6 +1555,9 @@ static int scan_code(FILE *f, const char *path, long base_offset,
     }
     if (restricted && g_census == NULL) {
         mask_outside_ranges(buf, aligned, keep, nkeep);
+    }
+    if (g_census == NULL) {
+        mask_relocated(buf, aligned, relocs, nrelocs);
     }
     // -d keys the range's functions first, so that the lint run's
     // findings resolve against them.
@@ -1742,9 +1915,24 @@ static int scan_elf(FILE *f, const char *path, uint64_t file_size, csh handle)
         // ELF has no arm64e slice concept: pac-ret/BTI on Linux is
         // recorded in .note.gnu.property, not the cpusubtype, so the
         // Mach-O auto-arm does not apply here -- pass the baseline.
+        uint64_t *relocs = NULL;
+        size_t nrelocs = 0;
+        if (ehdr.e_type == ET_REL
+                && !elf_relocated_words(f, shdrs, ehdr.e_shnum, i,
+                                        shdr->sh_size, file_size,
+                                        &relocs, &nrelocs)) {
+            fprintf(stderr, "%s: failed to read the relocations of section "
+                "%u; cannot tell which instructions they patch\n", path, i);
+            free(keep);
+            free(tmp);
+            free(table);
+            errors = -1;
+            break;
+        }
         int n = scan_code(f, path, (long)shdr->sh_offset, shdr->sh_size,
                           shdr->sh_addr, handle, g_features, table, ntable,
-                          restricted, keep, nkeep);
+                          restricted, keep, nkeep, relocs, nrelocs);
+        free(relocs);
         free(keep);
         free(tmp);
         free(table);
@@ -1832,6 +2020,8 @@ static int scan_macho(FILE *f, const char *path, long base_offset,
         uint64_t size;
         uint64_t addr;
         uint32_t ordinal;   // 1-based across all segments, as n_sect counts
+        uint32_t reloff;    // an object's relocation entries
+        uint32_t nreloc;
         char name[34];      // "__TEXT,__text", for the --json document
     } *sections = NULL;
     size_t nsections = 0, sections_cap = 0;
@@ -1936,6 +2126,8 @@ static int scan_macho(FILE *f, const char *path, long base_offset,
                 sections[nsections].size = sec.size;
                 sections[nsections].addr = sec.addr;
                 sections[nsections].ordinal = sect_ordinal;
+                sections[nsections].reloff = sec.reloff;
+                sections[nsections].nreloc = sec.nreloc;
                 snprintf(sections[nsections].name,
                     sizeof(sections[nsections].name), "%.16s,%.16s",
                     sec.segname, sec.sectname);
@@ -2115,9 +2307,26 @@ static int scan_macho(FILE *f, const char *path, long base_offset,
             nkeep = (size_t)m;
             restricted = true;
         }
+        uint64_t *relocs = NULL;
+        size_t nrelocs = 0;
+        if (mh.filetype == MH_OBJECT
+                && !macho_relocated_words(f, base_offset, slice_size,
+                                          cs->reloff, cs->nreloc, cs->size,
+                                          &relocs, &nrelocs)) {
+            fprintf(stderr, "%s: failed to read the relocations of %s; "
+                "cannot tell which instructions they patch\n", path,
+                cs->name);
+            free(keep);
+            free(tmp);
+            free(table);
+            errors = -1;
+            break;
+        }
         int n = scan_code(f, path, base_offset + (long)cs->offset,
                           cs->size, cs->addr, handle, features,
-                          table, ntable, restricted, keep, nkeep);
+                          table, ntable, restricted, keep, nkeep,
+                          relocs, nrelocs);
+        free(relocs);
         free(keep);
         free(tmp);
         free(table);
@@ -2751,6 +2960,9 @@ int main(int argc, char **argv)
             printf("  \"restriction\": {\"symbols\": %zu},\n",
                 g_restrict_symbols);
         }
+        if (g_relocated_words != 0) {
+            printf("  \"relocated\": %zu,\n", g_relocated_words);
+        }
         printf("  \"instructions\": %zu,\n"
                "  \"skipped\": %zu,\n"
                "  \"opportunities\": %d\n}\n",
@@ -2776,6 +2988,15 @@ int main(int argc, char **argv)
             printf("scan restricted to %zu function symbol%s "
                 "(-A scans every byte)\n", g_restrict_symbols,
                 g_restrict_symbols == 1 ? "" : "s");
+        }
+        // What the relocations took out, stated rather than left to be
+        // inferred from the skipped bytes they add to.
+        if (g_relocated_words != 0) {
+            printf("%zu relocated word%s excluded (%zu of the bytes skipped "
+                "above): %s until the link\n", g_relocated_words,
+                g_relocated_words == 1 ? "" : "s", g_relocated_words * 4,
+                g_relocated_words == 1 ? "its field is a placeholder"
+                                       : "their fields are placeholders");
         }
         printf("%d optimization opportunities in %zu instructions\n",
             errors, armlint_summary_instructions(g_summary));
