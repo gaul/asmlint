@@ -3725,11 +3725,11 @@ void armlint_census_destroy(armlint_census *census);
 // PACIASP/PACIBSP or the register-form PACIA/PACIB x30, sp.
 // "Contains" rather than "opens with" tolerates shrink-wrapped
 // prologues that sign only on the spilling path. The denominator is
-// the boundary count -- function starts in a stripped Mach-O, defined
-// text symbols otherwise -- and the ratio is a fingerprint, not a
-// target: leaf functions never spill the return address and
-// legitimately never sign, so even complete pac-ret coverage sits
-// below 100%.
+// the boundary count -- function starts in a stripped Mach-O, FDE
+// starts in a stripped ELF binary, defined text symbols otherwise --
+// and the ratio is a fingerprint, not a target: leaf functions never
+// spill the return address and legitimately never sign, so even
+// complete pac-ret coverage sits below 100%.
 void armlint_census_scan(armlint_census *census, csh handle,
                          const uint8_t *inst, size_t len,
                          uint64_t base_addr, unsigned features,

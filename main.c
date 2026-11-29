@@ -445,7 +445,8 @@ static uint8_t *load_section(FILE *f, const Elf64_Shdr *shdr,
 
 // Sort v and drop repeats; returns the new length. Relocation offsets
 // come sorted from neither format, and two relocations can share a
-// word (Mach-O's ARM64_RELOC_ADDEND precedes the one it amends).
+// word (Mach-O's ARM64_RELOC_ADDEND precedes the one it amends), as
+// two FDEs can share a start.
 static size_t sort_unique_u64(uint64_t *v, size_t n)
 {
     if (n == 0) {
@@ -459,6 +460,269 @@ static size_t sort_unique_u64(uint64_t *v, size_t n)
         }
     }
     return m;
+}
+
+// === Function starts from .eh_frame ===
+//
+// A stripped ELF binary keeps .dynsym, which lists its exports alone,
+// and .eh_frame, which the unwinder needs at run time and so no
+// stripper removes: one FDE per function (a GCC function split into
+// hot and cold parts has one per part, as .symtab has a symbol per
+// part), and none for code built without unwind tables -- Go's, or
+// hand-written assembly without CFI. The FDEs' initial locations are
+// the best function starts such a binary carries, the ELF counterpart
+// of Mach-O's LC_FUNCTION_STARTS.
+//
+// The format (LSB, after the DWARF .debug_frame it extends): records
+// of a 32-bit length (0xffffffff then a 64-bit one; 0 ends the
+// section) and a 32-bit ID, 0 for a CIE and otherwise an FDE's
+// distance back to its CIE. The CIE's augmentation string says how
+// the FDE encodes its initial location: after "z" and the augmentation
+// data length, an 'R' is followed by the encoding byte, 'P' by an
+// encoding and a pointer in it, 'L' by one byte. Without an 'R' the
+// pointer is absolute and eight bytes. The encodings read here are
+// the ones linkers and compilers emit -- absolute or PC-relative, and
+// 2, 4 or 8 bytes or LEB128; anything else (data- or text-relative,
+// indirect) skips the FDE.
+
+#define DW_EH_PE_omit    0xffu
+#define DW_EH_PE_pcrel   0x10u
+
+static bool eh_uleb(const uint8_t *p, size_t end, size_t *pos, uint64_t *v)
+{
+    uint64_t r = 0;
+    unsigned shift = 0;
+    while (*pos < end) {
+        uint8_t b = p[(*pos)++];
+        if (shift < 64) {
+            r |= (uint64_t)(b & 0x7fu) << shift;
+        }
+        shift += 7;
+        if ((b & 0x80u) == 0) {
+            *v = r;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Decode one pointer in encoding enc at *pos (advanced past it), whose
+// field lies at address field_va. False for an encoding not handled.
+static bool eh_pointer(const uint8_t *p, size_t end, size_t *pos,
+                       unsigned enc, uint64_t field_va, uint64_t *v)
+{
+    if (enc == DW_EH_PE_omit || (enc & 0x80u) != 0) {
+        return false;
+    }
+    uint64_t raw;
+    size_t n;
+    switch (enc & 0x0fu) {
+    case 0x00: case 0x04: case 0x0c: n = 8; break;
+    case 0x03: case 0x0b: n = 4; break;
+    case 0x02: case 0x0a: n = 2; break;
+    case 0x01: case 0x09: {
+        // LEB128: sign-extend the signed form.
+        size_t start = *pos;
+        if (!eh_uleb(p, end, pos, &raw)) {
+            return false;
+        }
+        unsigned bits = (unsigned)(*pos - start) * 7u;
+        if ((enc & 0x0fu) == 0x09 && bits < 64
+                && (raw >> (bits - 1)) & 1u) {
+            raw |= ~(uint64_t)0 << bits;
+        }
+        n = 0;
+        break;
+    }
+    default:
+        return false;
+    }
+    if (n != 0) {
+        if (end - *pos < n) {
+            return false;
+        }
+        raw = 0;
+        memcpy(&raw, p + *pos, n);
+        if ((enc & 0x08u) != 0 && n < 8 && ((raw >> (n * 8 - 1)) & 1u)) {
+            raw |= ~(uint64_t)0 << (n * 8);     // sdata2/sdata4
+        }
+        *pos += n;
+    }
+    switch (enc & 0x70u) {
+    case 0x00:
+        *v = raw;
+        return true;
+    case DW_EH_PE_pcrel:
+        *v = field_va + raw;
+        return true;
+    default:
+        return false;
+    }
+}
+
+// The FDE pointer encoding of the CIE at offset cie in buf, or
+// DW_EH_PE_omit when it cannot be read.
+static unsigned eh_cie_encoding(const uint8_t *buf, size_t size, size_t cie)
+{
+    if (cie > size || size - cie < 9) {
+        return DW_EH_PE_omit;
+    }
+    uint32_t len32;
+    memcpy(&len32, buf + cie, 4);
+    size_t pos = cie + 4;
+    uint64_t len = len32;
+    if (len32 == 0xffffffffu) {
+        if (size - pos < 8) {
+            return DW_EH_PE_omit;
+        }
+        memcpy(&len, buf + pos, 8);
+        pos += 8;
+    }
+    if (len > size - pos || len < 5) {
+        return DW_EH_PE_omit;
+    }
+    size_t end = pos + (size_t)len;
+    uint32_t id;
+    memcpy(&id, buf + pos, 4);
+    if (id != 0) {
+        return DW_EH_PE_omit;
+    }
+    pos += 4;
+    uint8_t version = buf[pos++];
+    const char *aug = (const char *)buf + pos;
+    const uint8_t *nul = memchr(buf + pos, 0, end - pos);
+    if (nul == NULL) {
+        return DW_EH_PE_omit;
+    }
+    size_t auglen = (size_t)(nul - (buf + pos));
+    pos += auglen + 1;
+    if (aug[0] != 'z') {
+        // No augmentation data: absolute pointers, unless GCC's
+        // pre-"z" "eh" form, which nothing current emits.
+        return auglen == 0 ? 0x00u : DW_EH_PE_omit;
+    }
+    uint64_t skip;
+    if (!eh_uleb(buf, end, &pos, &skip)                 // code alignment
+            || !eh_uleb(buf, end, &pos, &skip)) {       // data alignment
+        return DW_EH_PE_omit;
+    }
+    if (version == 1) {
+        pos++;                                          // return register
+    } else if (!eh_uleb(buf, end, &pos, &skip)) {
+        return DW_EH_PE_omit;
+    }
+    uint64_t datalen;
+    if (!eh_uleb(buf, end, &pos, &datalen) || datalen > end - pos) {
+        return DW_EH_PE_omit;
+    }
+    size_t dend = pos + (size_t)datalen;
+    for (size_t a = 1; a < auglen && pos < dend; a++) {
+        switch (aug[a]) {
+        case 'R':
+            return buf[pos];
+        case 'L':
+            pos++;
+            break;
+        case 'P': {
+            unsigned penc = buf[pos++];
+            uint64_t ignored;
+            if (!eh_pointer(buf, dend, &pos, penc & 0x0fu, 0, &ignored)) {
+                return DW_EH_PE_omit;
+            }
+            break;
+        }
+        case 'S': case 'B': case 'G':
+            break;                                      // no data
+        default:
+            return DW_EH_PE_omit;
+        }
+    }
+    return 0x00u;                                       // no 'R': absolute
+}
+
+// The sorted, deduplicated initial locations of the FDEs in the
+// binary's .eh_frame, found by name. *n is 0 when there is none, and
+// false is returned only on allocation failure. A zero-length FDE or
+// one at address 0 (a discarded function's leftover) is dropped.
+static bool elf_fde_starts(FILE *f, const Elf64_Shdr *sh, uint64_t shnum,
+                           const char *shstr, uint64_t shstrsize,
+                           uint64_t file_size, uint64_t **out, size_t *n)
+{
+    *out = NULL;
+    *n = 0;
+    if (shstr == NULL) {
+        return true;
+    }
+    const Elf64_Shdr *eh = NULL;
+    for (uint64_t i = 0; i < shnum; i++) {
+        if (sh[i].sh_type == SHT_PROGBITS && sh[i].sh_name < shstrsize
+                && strcmp(shstr + sh[i].sh_name, ".eh_frame") == 0) {
+            eh = &sh[i];
+            break;
+        }
+    }
+    if (eh == NULL) {
+        return true;
+    }
+    uint8_t *buf = load_section(f, eh, file_size);
+    if (buf == NULL) {
+        return true;
+    }
+    size_t size = (size_t)eh->sh_size;
+    size_t cap = 0;
+    size_t off = 0;
+    size_t cached_cie = SIZE_MAX;
+    unsigned cached_enc = DW_EH_PE_omit;
+    bool ok = true;
+    while (ok && size - off >= 8) {
+        uint32_t len32;
+        memcpy(&len32, buf + off, 4);
+        if (len32 == 0) {
+            break;
+        }
+        size_t pos = off + 4;
+        uint64_t len = len32;
+        if (len32 == 0xffffffffu) {
+            if (size - pos < 8) {
+                break;
+            }
+            memcpy(&len, buf + pos, 8);
+            pos += 8;
+        }
+        if (len > size - pos || len < 4) {
+            break;
+        }
+        size_t end = pos + (size_t)len;
+        uint32_t id;
+        memcpy(&id, buf + pos, 4);
+        if (id != 0 && id <= pos) {
+            size_t cie = pos - id;
+            if (cie != cached_cie) {
+                cached_cie = cie;
+                cached_enc = eh_cie_encoding(buf, size, cie);
+            }
+            size_t q = pos + 4;
+            uint64_t begin, range;
+            if (cached_enc != DW_EH_PE_omit
+                    && eh_pointer(buf, end, &q, cached_enc,
+                                  eh->sh_addr + q, &begin)
+                    && eh_pointer(buf, end, &q, cached_enc & 0x0fu, 0,
+                                  &range)
+                    && range != 0 && begin != 0) {
+                ok = u64_push(out, n, &cap, begin);
+            }
+        }
+        off = end;
+    }
+    free(buf);
+    if (!ok) {
+        free(*out);
+        *out = NULL;
+        *n = 0;
+        return false;
+    }
+    *n = sort_unique_u64(*out, *n);
+    return true;
 }
 
 // The AArch64 feature word of the GNU property note (an
@@ -1043,11 +1307,11 @@ out:
 // Findings are annotated with the containing function
 // ("<_foo+0x18>"), resolved from whatever the container carries:
 // Mach-O nlist plus LC_FUNCTION_STARTS, or the ELF .symtab (falling
-// back to .dynsym). The parsing lives here because it is
-// container-format work; the library only consumes a finished, sorted
-// armlint_symbol table. Everything below is best-effort -- a stripped
-// binary or malformed symbol metadata degrades to unannotated
-// findings, never to a failed lint.
+// back to .dynsym plus the FDE starts of .eh_frame). The parsing lives
+// here because it is container-format work; the library only consumes
+// a finished, sorted armlint_symbol table. Everything below is
+// best-effort -- a stripped binary or malformed symbol metadata
+// degrades to unannotated findings, never to a failed lint.
 
 // Working entry while assembling one code section's anchor table.
 typedef struct {
@@ -1762,6 +2026,20 @@ static int scan_elf(FILE *f, const char *path, uint64_t file_size, csh handle)
         }
     }
 
+    // A stripped binary's function starts: its FDEs' (elf_fde_starts),
+    // merged nameless into each section's anchors below, so that the
+    // annotations, the census's pac-ret coverage, -d and -c see every
+    // function with unwind information rather than the exports alone
+    // (Fedora's stripped libxul read "2 of 2 functions"). .symtab
+    // supersedes them, and a relocatable object's .eh_frame is
+    // unrelocated. Best-effort like the rest: no starts on failure.
+    uint64_t *fstarts = NULL;
+    size_t nfstarts = 0;
+    if (!have_symtab && ehdr.e_type != ET_REL) {
+        (void)elf_fde_starts(f, shdrs, ehdr.e_shnum, shstr, shstrsize,
+                             file_size, &fstarts, &nfstarts);
+    }
+
     int errors = 0;
     for (uint16_t i = 0; i < ehdr.e_shnum; ++i) {
         const Elf64_Shdr *shdr = &shdrs[i];
@@ -1809,11 +2087,26 @@ static int scan_elf(FILE *f, const char *path, uint64_t file_size, csh handle)
         armlint_symbol *table = NULL;
         anchor *tmp = NULL;
         size_t ntable = 0;
-        if (nsyms > 0) {
-            tmp = malloc(nsyms * sizeof(*tmp));
-            table = malloc(nsyms * sizeof(*table));
+        size_t sec_starts = 0;
+        for (size_t k = 0; k < nfstarts; ++k) {
+            sec_starts += fstarts[k] >= shdr->sh_addr
+                && fstarts[k] - shdr->sh_addr < shdr->sh_size;
+        }
+        if (nsyms + sec_starts > 0) {
+            tmp = malloc((nsyms + sec_starts) * sizeof(*tmp));
+            table = malloc((nsyms + sec_starts) * sizeof(*table));
             if (tmp != NULL && table != NULL) {
                 size_t n = 0;
+                for (size_t k = 0; k < nfstarts; ++k) {
+                    if (fstarts[k] >= shdr->sh_addr
+                            && fstarts[k] - shdr->sh_addr < shdr->sh_size) {
+                        tmp[n].vaddr = fstarts[k];
+                        tmp[n].name = NULL;
+                        tmp[n].external = false;
+                        tmp[n].size = 0;
+                        n++;
+                    }
+                }
                 for (size_t s = 0; s < nsyms; ++s) {
                     const Elf64_Sym *sym = &syms[s];
                     unsigned type = sym->st_info & 0xfu;
@@ -1942,6 +2235,7 @@ static int scan_elf(FILE *f, const char *path, uint64_t file_size, csh handle)
         }
         errors += n;
     }
+    free(fstarts);
     free(shdrs);
     free(syms);
     free(strtab);

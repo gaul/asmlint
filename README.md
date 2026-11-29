@@ -845,7 +845,8 @@ use `-v`, which prints up to four sample addresses per feature, to
 check a surprising tally in a disassembler before believing it.
 
 When the binary carries function boundaries (Mach-O
-`LC_FUNCTION_STARTS`/`nlist`, ELF `.symtab`/`.dynsym` -- the same
+`LC_FUNCTION_STARTS`/`nlist`, ELF `.symtab`, or in a stripped ELF
+binary the FDEs of `.eh_frame` with `.dynsym`'s names -- the same
 sources that symbolize `-v` findings), the census adds per-function
 pac-ret coverage:
 
@@ -861,7 +862,9 @@ around 78-85% (zsh 866/1113, ssh 912/1073, sshd 360/430) with the
 remainder leaves -- the `-a pac` audit separately confirms zero
 *unsigned spills* there, which is the claim that matters. The
 signature of never opting in looks entirely different: Homebrew's
-plain-arm64 libcapstone reads `0 of 1441`. The line is omitted when no
+plain-arm64 libcapstone reads `0 of 1441`. A stripped ELF binary's
+exports alone are no denominator -- they read `2 of 2` in Fedora 45's
+libxul, whose FDEs give `214019 of 332957`. The line is omitted when no
 boundary information exists (Go binaries carry neither structure).
 
 ## Immediate-misfit audit (`-a imm`, `--enable imm`)
@@ -1169,8 +1172,9 @@ Limitations:
   is possible but improbable.
 * In an unlinked object file every relocated word is masked, so
   functions that differ only in a relocated target key alike.
-* A stripped ELF with only `.dynsym` has boundaries for its exports
-  alone, so `-d` sees only those functions.
+* A stripped ELF binary has boundaries from its FDEs and exports, so
+  `-d` does not see code without unwind information (Go's, or
+  assembly without CFI) as functions of its own.
 * With `-s all`, every slice feeds one table. A function that both
   compilations contain counts as a copy, and its findings as repeats.
 * The `adrp` page tracking is linear, not flow-sensitive.

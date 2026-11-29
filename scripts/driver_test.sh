@@ -317,18 +317,26 @@ reject 'relocated words? excluded' "a relocation-free object masks nothing"
 # IRELATIVE resolver, a RELATIVE pointer to a sized function and one
 # to a bare label (address-taken only, which must not count), a
 # packed RELR slot, and a GNU property note when asked for. The pad
-# letters are c, j, jc, p (paciasp) and n (none).
+# letters are c, j, jc, p (paciasp) and n (none). Options after the
+# pads: extra=N adds N more functions without a pad, and strip drops
+# .symtab for an .eh_frame with one FDE per function (the bare label
+# has none).
 cat >"$T/mkelf.py" <<'EOF'
 import struct, sys
 
 out, note = sys.argv[1], sys.argv[2]
 pads = sys.argv[3].split(",")   # entry,init,export,got,plt,ifunc,rel,label,relr
+opts = sys.argv[4:]
+extra = sum(int(o[6:]) for o in opts if o.startswith("extra="))
+strip = "strip" in opts
 PAD = {"c": 0xd503245f, "j": 0xd503249f, "jc": 0xd50324df,
        "p": 0xd503233f, "n": 0xd503201f}
 RET = 0xd65f03c0
 BASE = 0x10000
 names = ["f_entry", "f_init", "f_export", "f_got", "f_plt", "f_ifunc",
-         "f_rel", "f_label", "f_relr"]
+         "f_rel", "f_label", "f_relr"] + ["f_x%d" % i for i in range(extra)]
+pads += ["n"] * extra
+funcs = [n for n in names if n != "f_label"]
 exported = (("f_export", 2), ("f_got", 2), ("f_plt", 2), ("f_ifunc", 10))
 
 # Sections in file order: (name, type, flags, size, link, info, align,
@@ -364,11 +372,16 @@ notedata = b""
 if note != "none":
     desc = struct.pack("<IIII", 0xc0000000, 4, int(note, 0), 0)
     notedata = struct.pack("<III", 4, len(desc), 5) + b"GNU\0" + desc
-    add(".note.gnu.property", 7, 2, len(notedata), align=8)
-s_symtab = add(".symtab", 2, 0, 24 * (1 + len(names)), info=1, align=8,
-               entsize=24)
-s_strtab = add(".strtab", 3, 0, len(strtab), align=1)
-secs[s_symtab - 1][4] = s_strtab
+    s_note = add(".note.gnu.property", 7, 2, len(notedata), align=8)
+if strip:
+    # One CIE ("zR", FDE pointers pcrel|sdata4) and a 20-byte FDE per
+    # function, then the zero terminator.
+    s_eh = add(".eh_frame", 1, 2, 20 + 20 * len(funcs) + 4, align=8)
+else:
+    s_symtab = add(".symtab", 2, 0, 24 * (1 + len(names)), info=1, align=8,
+                   entsize=24)
+    s_strtab = add(".strtab", 3, 0, len(strtab), align=1)
+    secs[s_symtab - 1][4] = s_strtab
 shstr, sh_off = table([sec[0] for sec in secs] + [".shstrtab"])
 s_shstrtab = add(".shstrtab", 3, 0, len(shstr), align=1)
 
@@ -409,14 +422,24 @@ payload = {
              + rela(got_slot, 1027, 0, addr["f_rel"])
              + rela(got_slot, 1027, 0, addr["f_label"])),
     s_relr: struct.pack("<Q", data_addr),
-    s_symtab: sym(0, 0, 0, 0, 0, 0) + b"".join(
-        sym(str_off[n], 1, 0 if n == "f_label" else 2, s_text, addr[n], 8)
-        for n in names),
-    s_strtab: strtab,
     s_shstrtab: shstr,
 }
 if notedata:
-    payload[s_symtab - 1] = notedata
+    payload[s_note] = notedata
+if strip:
+    eh = vaddr(s_eh)
+    blob = struct.pack("<II", 16, 0) + bytes([1]) + b"zR\0" + bytes(
+        [4, 0x78, 30, 1, 0x1b, 0x0c, 31, 0])
+    for k, n in enumerate(funcs):
+        here = 20 + 20 * k
+        blob += struct.pack("<IIiiB", 16, here + 4, addr[n] - (eh + here + 8),
+                            8, 0) + b"\0" * 3
+    payload[s_eh] = blob + b"\0" * 4
+else:
+    payload[s_symtab] = sym(0, 0, 0, 0, 0, 0) + b"".join(
+        sym(str_off[n], 1, 0 if n == "f_label" else 2, s_text, addr[n], 8)
+        for n in names)
+    payload[s_strtab] = strtab
 
 body = bytearray(shoff)
 for i, sec in enumerate(secs):
@@ -440,8 +463,9 @@ EOF
 
 if command -v python3 >/dev/null 2>&1; then
     echo "-b BTI landing pads:"
-    mkelf() {   # mkelf <name> <note bits|none> <pads>
-        python3 "$T/mkelf.py" "$T/$1" "$2" "$3" || fail "mkelf $1 failed"
+    mkelf() {   # mkelf <name> <note bits|none> <pads> [options]
+        python3 "$T/mkelf.py" "$T/$1" "$2" "$3" "${@:4}" \
+            || fail "mkelf $1 failed"
     }
     # Declared and padded: every evidenced target lands on a BTI c, a
     # BTI jc, or a PACIASP; the bare label's pointer is not evidence.
@@ -477,6 +501,12 @@ if command -v python3 >/dev/null 2>&1; then
     run 1 -b -i bad.so
     expect '^ISA census:'
     expect '^BTI: BTI property note present; 2 of 8'
+    # The census counts a stripped binary's functions by its FDEs, not
+    # its four exports: two of the ten sign (paciasp at the entry and
+    # init functions).
+    mkelf pac_stripped.so none p,p,n,n,n,n,n,n,n extra=2 strip
+    run 0 -i pac_stripped.so
+    expect '^  pac-ret coverage: 2 of 10 functions sign the return address$'
     # Refusals: a relocatable object, and --json.
     run 2 -b two.o
     expect_err 'requires a linked executable or shared object'
