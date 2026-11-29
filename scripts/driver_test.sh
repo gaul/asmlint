@@ -306,6 +306,27 @@ expect '^ISA census: 10 instructions, 0 undecodable words skipped$'
 run 1 sized.o
 reject 'relocated words? excluded' "a relocation-free object masks nothing"
 
+# The census's canary count in a linked Mach-O program, whose calls to
+# __stack_chk_fail go through a __stubs entry the indirect symbol
+# table names: f's buffer earns a canary, the other three functions
+# none, and clang tests with CMP.
+if [ "$(uname -s)" = "Darwin" ]; then
+    cat >"$T/ssp.c" <<'EOF'
+void g(char *);
+__attribute__((noinline)) int f(int n)
+{ char buf[64]; g(buf); return buf[n]; }
+__attribute__((noinline)) int h(int n) { return n + 1; }
+__attribute__((noinline)) void g(char *p) { p[0] = 1; }
+int main(int argc, char **argv) { (void)argv; return f(argc) + h(argc); }
+EOF
+    if clang -arch arm64 -O1 -fstack-protector-strong -o "$T/ssp_macho" \
+            "$T/ssp.c" 2>/dev/null; then
+        echo "census on a linked Mach-O program:"
+        run 0 -i ssp_macho
+        expect "^  stack protector: 1 of 4 functions call __stack_chk_fail, 0 behind GCC's canary test and 1 behind clang's$"
+    fi
+fi
+
 # -b: the BTI landing-pad verification needs a linked binary -- the
 # evidence it reads (the entry point, init arrays, dynamic symbols,
 # relocations) exists only after the link -- and no host here is
@@ -319,8 +340,10 @@ reject 'relocated words? excluded' "a relocation-free object masks nothing"
 # packed RELR slot, and a GNU property note when asked for. The pad
 # letters are c, j, jc, p (paciasp) and n (none). Options after the
 # pads: extra=N adds N more functions without a pad, go a
-# .go.buildinfo section, and strip drops .symtab for an .eh_frame with
-# one FDE per function (the bare label has none).
+# .go.buildinfo section, strip drops .symtab for an .eh_frame with
+# one FDE per function (the bare label has none), and ssp imports
+# __stack_chk_fail through a BTI-padded PLT entry and adds f_ssp, which
+# calls it behind GCC's canary test.
 cat >"$T/mkelf.py" <<'EOF'
 import struct, sys
 
@@ -328,16 +351,23 @@ out, note = sys.argv[1], sys.argv[2]
 pads = sys.argv[3].split(",")   # entry,init,export,got,plt,ifunc,rel,label,relr
 opts = sys.argv[4:]
 extra = sum(int(o[6:]) for o in opts if o.startswith("extra="))
-go, strip = "go" in opts, "strip" in opts
+go, strip, ssp = "go" in opts, "strip" in opts, "ssp" in opts
 PAD = {"c": 0xd503245f, "j": 0xd503249f, "jc": 0xd50324df,
        "p": 0xd503233f, "n": 0xd503201f}
 RET = 0xd65f03c0
 BASE = 0x10000
+SSP_LEN = 40    # f_ssp's ten words
 names = ["f_entry", "f_init", "f_export", "f_got", "f_plt", "f_ifunc",
          "f_rel", "f_label", "f_relr"] + ["f_x%d" % i for i in range(extra)]
 pads += ["n"] * extra
 funcs = [n for n in names if n != "f_label"]
 exported = (("f_export", 2), ("f_got", 2), ("f_plt", 2), ("f_ifunc", 10))
+imports = ("__stack_chk_fail",) if ssp else ()
+size = {n: 8 for n in names}
+if ssp:
+    names.append("f_ssp")
+    funcs.append("f_ssp")
+    size["f_ssp"] = SSP_LEN
 
 # Sections in file order: (name, type, flags, size, link, info, align,
 # entsize). Sizes are fixed up front so one layout pass gives every
@@ -356,17 +386,21 @@ def table(strings):
     return blob, offs
 
 interp = b"/lib/ld-linux-aarch64.so.1\0"
-dynstr, dyn_off = table([n for n, _ in exported])
+dynstr, dyn_off = table([n for n, _ in exported] + list(imports))
 strtab, str_off = table(names)
 s_interp = add(".interp", 1, 2, len(interp), align=1)
-s_text = add(".text", 1, 6, 8 * len(names))
-s_dynsym = add(".dynsym", 11, 2, 24 * (1 + len(exported)), info=1, align=8,
-               entsize=24)
+s_text = add(".text", 1, 6, sum(size[n] for n in names))
+if ssp:
+    s_plt = add(".plt", 1, 6, 20, align=16)
+    s_gotplt = add(".got.plt", 1, 3, 8, align=8)
+s_dynsym = add(".dynsym", 11, 2, 24 * (1 + len(exported) + len(imports)),
+               info=1, align=8, entsize=24)
 s_dynstr = add(".dynstr", 3, 2, len(dynstr), align=1)
 secs[s_dynsym - 1][4] = s_dynstr
 s_data = add(".data.rel.ro", 1, 3, 24, align=8)
 s_init = add(".init_array", 14, 3, 8, align=8, entsize=8)
-s_rela = add(".rela.dyn", 4, 2, 5 * 24, link=s_dynsym, align=8, entsize=24)
+s_rela = add(".rela.dyn", 4, 2, (5 + len(imports)) * 24, link=s_dynsym,
+             align=8, entsize=24)
 s_relr = add(".relr.dyn", 19, 2, 8, align=8, entsize=8)
 notedata = b""
 if note != "none":
@@ -400,7 +434,11 @@ def vaddr(i):
     return BASE + layout[i - 1]
 
 text_addr = vaddr(s_text)
-addr = {n: text_addr + 8 * i for i, n in enumerate(names)}
+addr = {}
+at = text_addr
+for n in names:
+    addr[n] = at
+    at += size[n]
 data_addr = vaddr(s_data)
 got_slot, plt_slot = data_addr + 8, data_addr + 16
 
@@ -410,11 +448,33 @@ def sym(name_off, bind, typ, shndx, value, size):
 def rela(where, typ, symi, addend):
     return struct.pack("<QQq", where, (symi << 32) | typ, addend)
 dindex = {n: i + 1 for i, (n, _) in enumerate(exported)}
+text = b"".join(struct.pack("<II", PAD[p], RET) for p in pads)
+imported = b""
+import_relas = b""
+if ssp:
+    # f_ssp: paciasp; stp x29, x30, [sp, #-16]!; mov x29, sp;
+    # subs x1, x1, x2; mov x2, #0; b.ne <bl>; ldp x29, x30, [sp], #16;
+    # autiasp; ret; bl <the PLT entry>. The entry: bti c; adrp x16 and
+    # ldr x17 of the .got.plt slot; add x16; br x17.
+    plt, slot = vaddr(s_plt), vaddr(s_gotplt)
+    bl = 0x94000000 | (((plt - (addr["f_ssp"] + 36)) >> 2) & 0x3ffffff)
+    text += struct.pack("<10I", 0xd503233f, 0xa9bf7bfd, 0x910003fd,
+                        0xeb020021, 0xd2800002, 0x54000081, 0xa8c17bfd,
+                        0xd50323bf, RET, bl)
+    page = ((slot >> 12) - ((plt + 4) >> 12)) & 0x1fffff
+    lo12 = slot & 0xfff
+    plt_words = struct.pack("<5I", 0xd503245f,
+                            0x90000010 | (page & 3) << 29 | (page >> 2) << 5,
+                            0xf9400211 | (lo12 // 8) << 10,
+                            0x91000210 | lo12 << 10, 0xd61f0220)
+    imported = sym(dyn_off["__stack_chk_fail"], 1, 2, 0, 0, 0)
+    import_relas = rela(slot, 1026, 1 + len(exported), 0)
 payload = {
     s_interp: interp,
-    s_text: b"".join(struct.pack("<II", PAD[p], RET) for p in pads),
+    s_text: text,
     s_dynsym: sym(0, 0, 0, 0, 0, 0) + b"".join(
-        sym(dyn_off[n], 1, t, s_text, addr[n], 8) for n, t in exported),
+        sym(dyn_off[n], 1, t, s_text, addr[n], 8) for n, t in exported)
+        + imported,
     s_dynstr: dynstr,
     s_data: struct.pack("<QQQ", addr["f_relr"], 0, 0),
     s_init: struct.pack("<Q", addr["f_init"]),
@@ -422,10 +482,13 @@ payload = {
              + rela(plt_slot, 1026, dindex["f_plt"], 0)
              + rela(got_slot, 1032, 0, addr["f_ifunc"])
              + rela(got_slot, 1027, 0, addr["f_rel"])
-             + rela(got_slot, 1027, 0, addr["f_label"])),
+             + rela(got_slot, 1027, 0, addr["f_label"]) + import_relas),
     s_relr: struct.pack("<Q", data_addr),
     s_shstrtab: shstr,
 }
+if ssp:
+    payload[s_plt] = plt_words
+    payload[s_gotplt] = b"\0" * 8
 if notedata:
     payload[s_note] = notedata
 if go:
@@ -437,11 +500,12 @@ if strip:
     for k, n in enumerate(funcs):
         here = 20 + 20 * k
         blob += struct.pack("<IIiiB", 16, here + 4, addr[n] - (eh + here + 8),
-                            8, 0) + b"\0" * 3
+                            size[n], 0) + b"\0" * 3
     payload[s_eh] = blob + b"\0" * 4
 else:
     payload[s_symtab] = sym(0, 0, 0, 0, 0, 0) + b"".join(
-        sym(str_off[n], 1, 0 if n == "f_label" else 2, s_text, addr[n], 8)
+        sym(str_off[n], 1, 0 if n == "f_label" else 2, s_text, addr[n],
+            size[n])
         for n in names)
     payload[s_strtab] = strtab
 
@@ -526,6 +590,23 @@ if command -v python3 >/dev/null 2>&1; then
     mkelf pac_stripped.so none p,p,n,n,n,n,n,n,n extra=2 strip
     run 0 -i pac_stripped.so
     expect '^  pac-ret coverage: 2 of 10 functions sign the return address$'
+    # The hardening fingerprint: f_ssp calls __stack_chk_fail through
+    # its BTI-padded PLT entry, decoded from the entry's own ADRP and
+    # LDR of the GOT slot its JUMP_SLOT relocation names, behind GCC's
+    # test, and alone sets up a frame record and makes a call. The same
+    # from the FDEs of the stripped build; the 9 functions of the
+    # symbol-table build count the bare label.
+    mkelf ssp.so 0x3 c,c,c,c,c,c,c,n,c ssp
+    run 0 -i ssp.so
+    expect '^  frame records: 1 of 10 functions set x29 from sp, 1 of the 1 that make calls$'
+    expect "^  stack protector: 1 of 10 functions call __stack_chk_fail, 1 behind GCC's canary test and 0 behind clang's$"
+    reject 'shadow call stack'
+    mkelf ssp_stripped.so 0x3 c,c,c,c,c,c,c,n,c ssp strip
+    run 0 -i ssp_stripped.so
+    expect "^  stack protector: 1 of 9 functions call __stack_chk_fail, 1 behind GCC's"
+    # Without the import there is nothing to call: a resolved 0.
+    run 0 -i good.so
+    expect '^  stack protector: 0 of 9 functions call __stack_chk_fail$'
     # Refusals: a relocatable object, and --json.
     run 2 -b two.o
     expect_err 'requires a linked executable or shared object'

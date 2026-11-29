@@ -3729,7 +3729,8 @@ void armlint_census_destroy(armlint_census *census);
 // starts in a stripped ELF binary, defined text symbols otherwise --
 // and the ratio is a fingerprint, not a target: leaf functions never
 // spill the return address and legitimately never sign, so even
-// complete pac-ret coverage sits below 100%.
+// complete pac-ret coverage sits below 100%. The same functions feed
+// the rest of the hardening fingerprint (armlint_census_hardening).
 void armlint_census_scan(armlint_census *census, csh handle,
                          const uint8_t *inst, size_t len,
                          uint64_t base_addr, unsigned features,
@@ -3750,6 +3751,58 @@ size_t armlint_census_skipped(const armlint_census *census);
 // line in that case, since 0-of-0 and "unknown" must not look alike).
 size_t armlint_census_functions(const armlint_census *census);
 size_t armlint_census_functions_signed(const armlint_census *census);
+
+// The rest of the per-function hardening fingerprint, over the same
+// functions, each counted from its words alone:
+//
+//   frame: sets x29 from sp (MOV x29, sp, or an ADD or SUB of an
+//     immediate -- Go's prologue writes SUB x29, sp, #8) within its
+//     first eight instructions. A leaf often keeps no frame record
+//     even under -fno-omit-frame-pointer, so calling and
+//     calling_frame give the share among the functions that contain
+//     a BL or BLR, the ones a frame-pointer unwinder walks through.
+//   canary: calls the stack protector's failure routine, which the
+//     driver names (armlint_census_stack_chk). canary_gcc and
+//     canary_clang count the ones whose failure call a B.NE reaches
+//     straight from the compiler's canary test: GCC's
+//       subs xA, xB, xN ; mov xN, #0 ; b.ne <call>
+//     (the template that also clears the guard; see
+//     check_dead_write) and clang's
+//       cmp xA, xB ; b.ne <call>
+//     -- a way to tell the two apart in a binary whose .comment is
+//     stripped, as Fedora's and Ubuntu's are.
+//   shadow_stack: pushes the return address onto the shadow call
+//     stack (STR x30, [x18], #8) within its first eight instructions,
+//     as -fsanitize=shadow-call-stack prologues do.
+typedef struct {
+    size_t frame;
+    size_t calling;
+    size_t calling_frame;
+    size_t canary;
+    size_t canary_gcc;
+    size_t canary_clang;
+    size_t shadow_stack;
+} armlint_census_hardening;
+
+// All zero for a NULL census or one no scan supplied boundaries to.
+void armlint_census_hardening_get(const armlint_census *census,
+                                  armlint_census_hardening *out);
+
+// Name the stack protector's failure routine (__stack_chk_fail) for
+// the scans that follow, in the two ways a container can: targets,
+// the addresses a BL or B reaching it lands on in a linked binary (its
+// PLT or __stubs entries, or its own definition), and sites, the
+// addresses of the calls a relocation binds to it in an unlinked
+// object, whose call words hold no destination yet. Both must be
+// sorted ascending; the census keeps the pointers, so they must stay
+// valid until the next call or the last scan using them. Calling this
+// at all (even with nothing) tells the census the routine could be
+// resolved, and the print then states the canary count; a binary the
+// driver cannot resolve it in (a stripped static one) gets no line,
+// since a 0 there would be a guess.
+void armlint_census_stack_chk(armlint_census *census,
+                              const uint64_t *targets, size_t ntargets,
+                              const uint64_t *sites, size_t nsites);
 
 // LSE atomics found behind the outline-atomics dispatch test (see
 // above): counted here, and in neither the LSE tally nor the ladder.

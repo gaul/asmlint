@@ -159,6 +159,7 @@ typedef struct {
 #define CPU_SUBTYPE_ARM64E    0x00000002u
 #define CPU_SUBTYPE_ARM64E_X1 0x0000000cu
 #define LC_SYMTAB          0x2u
+#define LC_DYSYMTAB        0xbu
 #define LC_SEGMENT_64      0x19u
 #define LC_FUNCTION_STARTS 0x26u
 #define S_ATTR_PURE_INSTRUCTIONS 0x80000000u
@@ -228,6 +229,22 @@ typedef struct {
     uint32_t stroff;
     uint32_t strsize;
 } symtab_command;
+
+// LC_DYSYMTAB: of its fields only the indirect symbol table is read,
+// which maps each __stubs entry to the nlist symbol it imports.
+typedef struct {
+    uint32_t cmd;
+    uint32_t cmdsize;
+    uint32_t ilocalsym, nlocalsym;
+    uint32_t iextdefsym, nextdefsym;
+    uint32_t iundefsym, nundefsym;
+    uint32_t tocoff, ntoc;
+    uint32_t modtaboff, nmodtab;
+    uint32_t extrefsymoff, nextrefsyms;
+    uint32_t indirectsymoff, nindirectsyms;
+    uint32_t extreloff, nextrel;
+    uint32_t locreloff, nlocrel;
+} dysymtab_command;
 
 // LC_FUNCTION_STARTS (among others) points at an opaque linkedit blob.
 typedef struct {
@@ -1868,6 +1885,259 @@ static void mask_relocated(uint8_t *buf, uint64_t size,
     }
 }
 
+// === The stack protector's failure routine ===
+//
+// The census counts the functions that call __stack_chk_fail, which it
+// can only recognize by address, and the address is the container's
+// to give. A linked ELF binary calls it through a PLT entry (or, in
+// glibc itself, at its definition); a Mach-O binary through a __stubs
+// entry; and an unlinked object through a branch whose relocation
+// names it, the word itself pointing nowhere yet. objdump's <sym@plt>
+// labels are no help here: it assumes one entry size, and on a
+// BTI-padded PLT names the wrong import (libLLVM's canary calls read as
+// memcpy@plt+0xb40). So each PLT entry is decoded instead -- the ADRP
+// and LDR of x16/x17 that load its GOT slot -- and the slot matched
+// against the JUMP_SLOT relocation that names the import.
+
+// Whether name is the failure routine, under either object format's
+// spelling (Mach-O prefixes an underscore) or glibc's local alias.
+static bool is_stack_chk_fail(const char *name)
+{
+    while (*name == '_') {
+        name++;
+    }
+    return strcmp(name, "stack_chk_fail") == 0
+        || strcmp(name, "stack_chk_fail_local") == 0;
+}
+
+#define R_AARCH64_JUMP26 282
+#define R_AARCH64_CALL26 283
+#define BTI_C_WORD 0xD503245Fu
+
+// The addresses a call to the failure routine lands on in a linked ELF
+// binary, sorted: its definitions in .symtab and .dynsym, and the PLT
+// entries whose GOT slot a JUMP_SLOT relocation binds to it. False when
+// the binary cannot say -- it imports the routine but no PLT entry
+// decodes to it, or it carries no symbol table at all (a stripped
+// static binary) -- or on allocation failure, with *out NULL.
+static bool elf_stack_chk_targets(FILE *f, const Elf64_Shdr *sh,
+                                  uint64_t shnum, const char *shstr,
+                                  uint64_t shstrsize, uint64_t file_size,
+                                  uint64_t **out, size_t *n)
+{
+    *out = NULL;
+    *n = 0;
+    size_t cap = 0;
+    bool ok = true, tables = false, imported = false;
+    uint64_t *slots = NULL;
+    size_t nslots = 0, slots_cap = 0;
+    for (uint64_t i = 0; i < shnum && ok; i++) {
+        if ((sh[i].sh_type != SHT_SYMTAB && sh[i].sh_type != SHT_DYNSYM)
+                || sh[i].sh_entsize != sizeof(Elf64_Sym)
+                || sh[i].sh_link >= shnum) {
+            continue;
+        }
+        tables = true;
+        Elf64_Sym *syms = (Elf64_Sym *)load_section(f, &sh[i], file_size);
+        char *str = (char *)load_section(f, &sh[sh[i].sh_link], file_size);
+        size_t nsyms = sh[i].sh_size / sizeof(Elf64_Sym);
+        uint64_t strsz = sh[sh[i].sh_link].sh_size;
+        if (syms == NULL || str == NULL || strsz == 0) {
+            free(syms);
+            free(str);
+            continue;
+        }
+        str[strsz - 1] = '\0';
+        bool dyn = sh[i].sh_type == SHT_DYNSYM;
+        bool *named = dyn ? calloc(nsyms == 0 ? 1 : nsyms, 1) : NULL;
+        ok = !dyn || named != NULL;
+        for (size_t s = 1; s < nsyms && ok; s++) {
+            if (syms[s].st_name >= strsz
+                    || !is_stack_chk_fail(str + syms[s].st_name)) {
+                continue;
+            }
+            if (syms[s].st_shndx == SHN_UNDEF) {
+                imported |= dyn;
+                if (dyn) {
+                    named[s] = true;
+                }
+            } else if (syms[s].st_value != 0) {
+                ok = u64_push(out, n, &cap, syms[s].st_value);
+            }
+        }
+        // The JUMP_SLOT relocations against the import: their GOT slots.
+        for (uint64_t r = 0; dyn && ok && r < shnum; r++) {
+            if (sh[r].sh_type != SHT_RELA || sh[r].sh_link != i
+                    || sh[r].sh_entsize != sizeof(Elf64_Rela)) {
+                continue;
+            }
+            uint8_t *buf = load_section(f, &sh[r], file_size);
+            size_t nr = buf == NULL ? 0 : sh[r].sh_size / sizeof(Elf64_Rela);
+            for (size_t k = 0; k < nr && ok; k++) {
+                Elf64_Rela rela;
+                memcpy(&rela, buf + k * sizeof(rela), sizeof(rela));
+                uint32_t symi = ELF64_R_SYM(rela.r_info);
+                if (ELF64_R_TYPE(rela.r_info) == R_AARCH64_JUMP_SLOT
+                        && symi < nsyms && named[symi]) {
+                    ok = u64_push(&slots, &nslots, &slots_cap, rela.r_offset);
+                }
+            }
+            free(buf);
+        }
+        free(named);
+        free(syms);
+        free(str);
+    }
+    // The PLT entries loading those slots: ADRP x16, <page> then
+    // LDR x17, [x16, #<off>], opened by a BTI c where the PLT is padded.
+    size_t resolved = 0;
+    nslots = sort_unique_u64(slots, nslots);
+    for (uint64_t i = 0; i < shnum && ok && nslots > 0; i++) {
+        if (sh[i].sh_type != SHT_PROGBITS || !(sh[i].sh_flags & SHF_EXECINSTR)
+                || shstr == NULL || sh[i].sh_name >= shstrsize
+                || (strcmp(shstr + sh[i].sh_name, ".plt") != 0
+                    && strncmp(shstr + sh[i].sh_name, ".plt.", 5) != 0)) {
+            continue;
+        }
+        uint8_t *buf = load_section(f, &sh[i], file_size);
+        if (buf == NULL) {
+            continue;
+        }
+        for (uint64_t o = 0; o + 8 <= sh[i].sh_size && ok; o += 4) {
+            uint32_t adrp, ldr;
+            memcpy(&adrp, buf + o, 4);
+            memcpy(&ldr, buf + o + 4, 4);
+            if ((adrp & 0x9F00001Fu) != 0x90000010u
+                    || (ldr & 0xFFC003FFu) != 0xF9400211u) {
+                continue;
+            }
+            uint64_t pc = sh[i].sh_addr + o;
+            int64_t imm = (int64_t)((uint64_t)(((adrp >> 5) & 0x7FFFFu) << 2
+                | ((adrp >> 29) & 3u)) << 43) >> 31;
+            uint64_t slot = (pc & ~(uint64_t)0xFFF) + (uint64_t)imm
+                + ((ldr >> 10) & 0xFFFu) * 8;
+            if (!u64_contains(slots, nslots, slot)) {
+                continue;
+            }
+            uint32_t before = 0;
+            if (o >= 4) {
+                memcpy(&before, buf + o - 4, 4);
+            }
+            ok = u64_push(out, n, &cap, before == BTI_C_WORD ? pc - 4 : pc);
+            resolved++;
+        }
+        free(buf);
+    }
+    free(slots);
+    if (!ok) {
+        free(*out);
+        *out = NULL;
+        *n = 0;
+        return false;
+    }
+    *n = sort_unique_u64(*out, *n);
+    return tables && (!imported || resolved > 0);
+}
+
+// The call sites a relocation binds to the failure routine in section
+// shndx of an ELF object, at sec_addr plus the relocated offset, sorted;
+// syms/strtab are the object's .symtab. False on allocation failure.
+static bool elf_stack_chk_sites(FILE *f, const Elf64_Shdr *shdrs,
+                                uint16_t shnum, uint16_t shndx,
+                                uint64_t sec_addr, uint64_t file_size,
+                                const Elf64_Sym *syms, size_t nsyms,
+                                const char *strtab, uint64_t strsize,
+                                uint64_t **out, size_t *n)
+{
+    *out = NULL;
+    *n = 0;
+    size_t cap = 0;
+    for (uint16_t i = 0; i < shnum; i++) {
+        const Elf64_Shdr *rs = &shdrs[i];
+        if (rs->sh_type != SHT_RELA || rs->sh_info != shndx
+                || rs->sh_entsize != sizeof(Elf64_Rela)) {
+            continue;
+        }
+        uint8_t *buf = load_section(f, rs, file_size);
+        size_t nr = buf == NULL ? 0 : rs->sh_size / sizeof(Elf64_Rela);
+        for (size_t r = 0; r < nr; r++) {
+            Elf64_Rela rela;
+            memcpy(&rela, buf + r * sizeof(rela), sizeof(rela));
+            uint32_t type = ELF64_R_TYPE(rela.r_info);
+            uint32_t symi = ELF64_R_SYM(rela.r_info);
+            if ((type != R_AARCH64_CALL26 && type != R_AARCH64_JUMP26)
+                    || symi >= nsyms || syms[symi].st_name >= strsize
+                    || !is_stack_chk_fail(strtab + syms[symi].st_name)) {
+                continue;
+            }
+            if (!u64_push(out, n, &cap, sec_addr + (rela.r_offset & ~3ull))) {
+                free(buf);
+                free(*out);
+                *out = NULL;
+                *n = 0;
+                return false;
+            }
+        }
+        free(buf);
+    }
+    *n = sort_unique_u64(*out, *n);
+    return true;
+}
+
+// The same in a Mach-O object's section: its ARM64_RELOC_BRANCH26
+// entries against an external symbol of the routine's name, at sec_addr
+// plus r_address, sorted. False on a read or allocation failure.
+#define ARM64_RELOC_BRANCH26 2u
+static bool macho_stack_chk_sites(FILE *f, long base_offset,
+                                  uint64_t slice_size, uint32_t reloff,
+                                  uint32_t nreloc, uint64_t sec_addr,
+                                  uint64_t sec_size, const nlist_64 *nl,
+                                  size_t nsyms, const char *strtab,
+                                  uint64_t strsize, uint64_t **out,
+                                  size_t *nout)
+{
+    *out = NULL;
+    *nout = 0;
+    if (nreloc == 0) {
+        return true;
+    }
+    if ((uint64_t)reloff > slice_size
+            || (uint64_t)nreloc > (slice_size - reloff) / 8u) {
+        return false;
+    }
+    uint8_t *buf = malloc((size_t)nreloc * 8u);
+    if (buf == NULL || !read_at(f, base_offset + (long)reloff, buf,
+                                (size_t)nreloc * 8u)) {
+        free(buf);
+        return false;
+    }
+    size_t cap = 0;
+    for (uint32_t r = 0; r < nreloc; r++) {
+        int32_t addr;
+        uint32_t info;
+        memcpy(&addr, buf + (size_t)r * 8u, 4);
+        memcpy(&info, buf + (size_t)r * 8u + 4u, 4);
+        uint32_t symi = info & 0x00FFFFFFu;
+        if (addr < 0 || (uint64_t)addr >= sec_size
+                || (info >> 28) != ARM64_RELOC_BRANCH26
+                || ((info >> 27) & 1u) == 0 || symi >= nsyms
+                || nl[symi].n_strx >= strsize
+                || !is_stack_chk_fail(strtab + nl[symi].n_strx)) {
+            continue;
+        }
+        if (!u64_push(out, nout, &cap, sec_addr + ((uint64_t)addr & ~3ull))) {
+            free(buf);
+            free(*out);
+            *out = NULL;
+            *nout = 0;
+            return false;
+        }
+    }
+    free(buf);
+    *nout = sort_unique_u64(*out, *nout);
+    return true;
+}
+
 // Read `size` bytes at `base_offset` and run all checks with the
 // given feature/audit set. vmaddr is the section's runtime base,
 // reported back to the user in findings; symbols/nsymbols (possibly
@@ -2128,6 +2398,21 @@ static int scan_elf(FILE *f, const char *path, uint64_t file_size, csh handle)
                              file_size, &fstarts, &nfstarts);
     }
 
+    // The census's canary count needs the failure routine's address: in
+    // a linked binary one set for the file, in an object the call
+    // sites of each section (below).
+    uint64_t *chk_targets = NULL;
+    size_t nchk_targets = 0;
+    bool chk_known = g_census != NULL && ehdr.e_type == ET_REL;
+    if (g_census != NULL && ehdr.e_type != ET_REL
+            && elf_stack_chk_targets(f, shdrs, ehdr.e_shnum, shstr,
+                                     shstrsize, file_size, &chk_targets,
+                                     &nchk_targets)) {
+        armlint_census_stack_chk(g_census, chk_targets, nchk_targets,
+                                 NULL, 0);
+        chk_known = true;
+    }
+
     int errors = 0;
     for (uint16_t i = 0; i < ehdr.e_shnum; ++i) {
         const Elf64_Shdr *shdr = &shdrs[i];
@@ -2310,9 +2595,29 @@ static int scan_elf(FILE *f, const char *path, uint64_t file_size, csh handle)
             errors = -1;
             break;
         }
+        uint64_t *chk_sites = NULL;
+        size_t nchk_sites = 0;
+        if (g_census != NULL && ehdr.e_type == ET_REL) {
+            if (!elf_stack_chk_sites(f, shdrs, ehdr.e_shnum, i,
+                                     shdr->sh_addr, file_size, syms, nsyms,
+                                     strtab, strsize, &chk_sites,
+                                     &nchk_sites)) {
+                fprintf(stderr, "%s: failed to allocate the call sites of "
+                    "section %u\n", path, i);
+                free(relocs);
+                free(keep);
+                free(tmp);
+                free(table);
+                errors = -1;
+                break;
+            }
+            armlint_census_stack_chk(g_census, NULL, 0, chk_sites,
+                                     nchk_sites);
+        }
         int n = scan_code(f, path, (long)shdr->sh_offset, shdr->sh_size,
                           shdr->sh_addr, handle, g_features, table, ntable,
                           restricted, keep, nkeep, relocs, nrelocs);
+        free(chk_sites);
         free(relocs);
         free(keep);
         free(tmp);
@@ -2323,6 +2628,11 @@ static int scan_elf(FILE *f, const char *path, uint64_t file_size, csh handle)
         }
         errors += n;
     }
+    // The census keeps the arrays it was given; leave it none to dangle.
+    if (chk_known) {
+        armlint_census_stack_chk(g_census, NULL, 0, NULL, 0);
+    }
+    free(chk_targets);
     free(fstarts);
     free(shdrs);
     free(syms);
@@ -2407,9 +2717,21 @@ static int scan_macho(FILE *f, const char *path, long base_offset,
         char name[34];      // "__TEXT,__text", for the --json document
     } *sections = NULL;
     size_t nsections = 0, sections_cap = 0;
+    // The import stubs (S_SYMBOL_STUBS), for the census's canary count:
+    // entry k of one is reserved2 bytes long and imports the symbol at
+    // indirect-table index reserved1 + k.
+    struct stub_section {
+        uint64_t addr;
+        uint64_t size;
+        uint32_t first;     // reserved1
+        uint32_t stride;    // reserved2
+    } stubs[16];
+    size_t nstubs = 0;
     symtab_command st;
+    dysymtab_command dst;
     linkedit_data_command fs;
     bool have_st = false, have_fs = false, have_text = false;
+    bool have_dst = false;
     uint64_t text_vmaddr = 0;
     uint32_t sect_ordinal = 0;
 
@@ -2480,6 +2802,15 @@ static int scan_macho(FILE *f, const char *path, long base_offset,
                 // any other unscanned section, and thereby excluded
                 // from the census too.
                 if ((sec.flags & SECTION_TYPE) == S_SYMBOL_STUBS
+                        && sec.reserved2 >= 4
+                        && nstubs < sizeof(stubs) / sizeof(stubs[0])) {
+                    stubs[nstubs].addr = sec.addr;
+                    stubs[nstubs].size = sec.size;
+                    stubs[nstubs].first = sec.reserved1;
+                    stubs[nstubs].stride = sec.reserved2;
+                    nstubs++;
+                }
+                if ((sec.flags & SECTION_TYPE) == S_SYMBOL_STUBS
                         || strncmp(sec.sectname, "__stub_helper",
                                    sizeof(sec.sectname)) == 0
                         || strncmp(sec.sectname, "__objc_stubs",
@@ -2518,6 +2849,9 @@ static int scan_macho(FILE *f, const char *path, long base_offset,
         } else if (lc.cmd == LC_SYMTAB
                    && lc.cmdsize >= sizeof(symtab_command)) {
             have_st = read_at(f, lc_offset, &st, sizeof(st));
+        } else if (lc.cmd == LC_DYSYMTAB
+                   && lc.cmdsize >= sizeof(dysymtab_command)) {
+            have_dst = read_at(f, lc_offset, &dst, sizeof(dst));
         } else if (lc.cmd == LC_FUNCTION_STARTS
                    && lc.cmdsize >= sizeof(linkedit_data_command)) {
             have_fs = read_at(f, lc_offset, &fs, sizeof(fs));
@@ -2612,6 +2946,75 @@ static int scan_macho(FILE *f, const char *path, long base_offset,
         free(blob);
     }
 
+    // The census's canary count: in a linked image, the failure
+    // routine's definition and the __stubs entries importing it,
+    // resolvable when the image has its symbol table and, if it
+    // imports the routine, the stub that does; in an object, the call
+    // sites its relocations bind to it, per section below.
+    uint64_t *chk_targets = NULL;
+    size_t nchk_targets = 0, chk_cap = 0;
+    bool chk_known = g_census != NULL && mh.filetype == MH_OBJECT
+        && nl != NULL;
+    if (g_census != NULL && mh.filetype != MH_OBJECT && nl != NULL) {
+        bool imported = false, ok = true;
+        size_t resolved = 0;
+        for (size_t s = 0; s < nsyms && ok; ++s) {
+            if ((nl[s].n_type & N_STAB_MASK) != 0 || nl[s].n_strx >= strsize
+                    || !is_stack_chk_fail(strtab + nl[s].n_strx)) {
+                continue;
+            }
+            if ((nl[s].n_type & N_TYPE_MASK) == N_SECT) {
+                ok = u64_push(&chk_targets, &nchk_targets, &chk_cap,
+                              nl[s].n_value);
+            } else {
+                imported = true;
+            }
+        }
+        uint32_t *ind = NULL;
+        if (have_dst && dst.nindirectsyms > 0 && dst.nindirectsyms < (1u << 24)
+                && (uint64_t)dst.indirectsymoff <= slice_size
+                && (uint64_t)dst.nindirectsyms * 4u
+                    <= slice_size - dst.indirectsymoff) {
+            ind = malloc((size_t)dst.nindirectsyms * 4u);
+            if (ind != NULL && !read_at(f, base_offset
+                                        + (long)dst.indirectsymoff, ind,
+                                        (size_t)dst.nindirectsyms * 4u)) {
+                free(ind);
+                ind = NULL;
+            }
+        }
+        for (size_t k = 0; k < nstubs && ind != NULL && ok; ++k) {
+            for (uint64_t e = 0; (e + 1) * stubs[k].stride <= stubs[k].size
+                     && ok; ++e) {
+                uint64_t idx = stubs[k].first + e;
+                if (idx >= dst.nindirectsyms || ind[idx] >= nsyms
+                        || nl[ind[idx]].n_strx >= strsize
+                        || !is_stack_chk_fail(strtab + nl[ind[idx]].n_strx)) {
+                    continue;
+                }
+                ok = u64_push(&chk_targets, &nchk_targets, &chk_cap,
+                              stubs[k].addr + e * stubs[k].stride);
+                resolved++;
+            }
+        }
+        free(ind);
+        if (!ok) {
+            fprintf(stderr, "%s: failed to allocate the stub targets\n", path);
+            free(chk_targets);
+            free(sections);
+            free(nl);
+            free(strtab);
+            free(fstarts);
+            return -1;
+        }
+        nchk_targets = sort_unique_u64(chk_targets, nchk_targets);
+        if (!imported || resolved > 0) {
+            armlint_census_stack_chk(g_census, chk_targets, nchk_targets,
+                                     NULL, 0);
+            chk_known = true;
+        }
+    }
+
     int errors = 0;
     for (size_t sidx = 0; sidx < nsections; ++sidx) {
         const struct code_section *cs = &sections[sidx];
@@ -2704,10 +3107,32 @@ static int scan_macho(FILE *f, const char *path, long base_offset,
             errors = -1;
             break;
         }
+        uint64_t *chk_sites = NULL;
+        size_t nchk_sites = 0;
+        if (chk_known && mh.filetype == MH_OBJECT
+                && !macho_stack_chk_sites(f, base_offset, slice_size,
+                                          cs->reloff, cs->nreloc, cs->addr,
+                                          cs->size, nl, nsyms, strtab,
+                                          strsize, &chk_sites,
+                                          &nchk_sites)) {
+            fprintf(stderr, "%s: failed to read the relocations of %s\n",
+                path, cs->name);
+            free(relocs);
+            free(keep);
+            free(tmp);
+            free(table);
+            errors = -1;
+            break;
+        }
+        if (chk_known && mh.filetype == MH_OBJECT) {
+            armlint_census_stack_chk(g_census, NULL, 0, chk_sites,
+                                     nchk_sites);
+        }
         int n = scan_code(f, path, base_offset + (long)cs->offset,
                           cs->size, cs->addr, handle, features,
                           table, ntable, restricted, keep, nkeep,
                           relocs, nrelocs);
+        free(chk_sites);
         free(relocs);
         free(keep);
         free(tmp);
@@ -2718,6 +3143,11 @@ static int scan_macho(FILE *f, const char *path, long base_offset,
         }
         errors += n;
     }
+    // The census keeps the arrays it was given; leave it none to dangle.
+    if (chk_known) {
+        armlint_census_stack_chk(g_census, NULL, 0, NULL, 0);
+    }
+    free(chk_targets);
 
     free(sections);
     free(nl);

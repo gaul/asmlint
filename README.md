@@ -891,6 +891,46 @@ exports alone are no denominator -- they read `2 of 2` in Fedora 45's
 libxul, whose FDEs give `214019 of 332957`. The line is omitted when no
 boundary information exists (Go binaries carry neither structure).
 
+The same functions give the rest of the hardening fingerprint, each
+line read from the functions' words alone. Ubuntu 26.10's xfs.ko:
+
+```
+  pac-ret coverage: 3716 of 4800 functions sign the return address
+  frame records: 3260 of 4800 functions set x29 from sp, 3246 of the 3702 that make calls
+  stack protector: 1119 of 4800 functions call __stack_chk_fail, 1119 behind GCC's canary test and 0 behind clang's
+  shadow call stack: 3526 of 4800 functions push the return address onto it
+```
+
+* A function keeps a frame record when one of its first eight
+  instructions sets x29 from sp: `mov x29, sp`, or the `add` or `sub`
+  of an immediate (Go's prologue writes `sub x29, sp, #8`). A leaf
+  often keeps none even under `-fno-omit-frame-pointer`, so the share
+  among the functions that make calls is the one to read. Fedora 45's
+  libavcodec keeps frame records in 4375 of the 4740 functions that
+  call, and Ubuntu 26.10's in 2 of 5896: ffmpeg's configure appends
+  its own `-fomit-frame-pointer` after the flags Ubuntu passes.
+* The stack-protector line counts the functions that call
+  `__stack_chk_fail`, found the way the call reaches it: the PLT entry
+  whose GOT slot a JUMP_SLOT relocation binds to it, a Mach-O
+  `__stubs` entry the indirect symbol table names, a definition in
+  the binary itself, or in an object the branch a relocation binds to
+  it. Each PLT entry is decoded from its own ADRP and LDR of the GOT
+  slot: objdump's `@plt` labels assume one entry size and name the
+  wrong import on a BTI-padded PLT. Each function is then attributed
+  to the test that guards its call: GCC's `subs; mov xN, #0` before a
+  `b.ne` to the call (or a `b.eq` over it), or clang's `cmp` before a
+  `b.ne`. That tells the compilers apart in a binary whose `.comment`
+  is stripped, as Fedora's and Ubuntu's are. Fedora's GCC-built
+  libxul reads 94422 GCC tests and 1 clang test, and Mozilla's
+  clang-built one 93298 clang tests. Fedora's cc1 reads `0 of 58156`,
+  because gcc.spec drops `-fstack-protector-strong`; Ubuntu's reads
+  `10305 of 52867`. The line is left out when the routine cannot be
+  resolved (a stripped static binary), since a 0 there would be a
+  guess.
+* The shadow-call-stack line counts the prologues that push the return
+  address with `str x30, [x18], #8`. It prints only when one does,
+  which outside a kernel or Android means never.
+
 ## Immediate-misfit audit (`-a imm`, `--enable imm`)
 
 `armlint -a imm` adds an audit to the lint scan that is the complement

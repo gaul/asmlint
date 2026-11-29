@@ -1,0 +1,17 @@
+ISA census: 23 instructions, 0 undecodable words skipped
+  Armv8.0 baseline: 21
+  mandatory from Armv8.1: none
+  mandatory from Armv8.3: none
+  mandatory from Armv8.4: none
+  mandatory from Armv8.5: none
+  mandatory from Armv8.6: none
+  mandatory from Armv8.7: none
+  mandatory from Armv8.8: none
+  optional features: none
+  branch protection (hint space): PAC (2)
+  pac-ret coverage: 1 of 4 functions sign the return address
+  frame records: 2 of 4 functions set x29 from sp, 2 of the 3 that make calls
+  stack protector: 2 of 4 functions call __stack_chk_fail, 1 behind GCC's canary test and 1 behind clang's
+  shadow call stack: 1 of 4 functions push the return address onto it
+  highest mandatory-from level: Armv8.0 baseline
+    PAC at 0x0, 0x1c

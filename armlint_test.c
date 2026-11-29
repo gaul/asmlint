@@ -20440,6 +20440,109 @@ static void test_census_coverage(void)
     armlint_census_destroy(census);
 }
 
+// The rest of the per-function fingerprint: frame records, calls, the
+// stack protector's failure calls with the test that guards each, and
+// shadow-call-stack pushes.
+static void test_census_hardening(void)
+{
+    enum { BASE = 0x1000, FAIL = 0x9000 };
+    uint8_t code[24 * 4];
+    size_t n = 0;
+#define W(op) write_le32(&code[4 * n++], (op))
+#define AT() (BASE + 4 * (int32_t)n)
+    // _a: GCC's set-up and test, its B.NE reaching the failure call
+    // through a spill.
+    W(0xD503233Fu);             // 0x1000 paciasp
+    W(0xA9BF7BFDu);             //        stp x29, x30, [sp, #-16]!
+    W(0x910003FDu);             //        mov x29, sp
+    W(0xEB020021u);             //        subs x1, x1, x2
+    W(0xD2800002u);             //        mov x2, #0
+    b_cond(&code[4 * n], 1, 16); n++;   // b.ne .Lfail
+    W(0xA8C17BFDu);             //        ldp x29, x30, [sp], #16
+    W(0xD50323BFu);             //        autiasp
+    ret_(&code[4 * n]); n++;
+    W(0xF90007F3u);             // .Lfail: str x19, [sp, #8]
+    bl_(&code[4 * n], FAIL - AT()); n++;
+    // _b @0x102c: a shadow-stack push, and clang's test, with a B.EQ
+    // over the failure call.
+    W(0xF800865Eu);             // 0x102c str x30, [x18], #8
+    W(0xEB09011Fu);             //        cmp x8, x9
+    b_cond(&code[4 * n], 0, 8); n++;    // b.eq .Lok
+    bl_(&code[4 * n], FAIL - AT()); n++;
+    ret_(&code[4 * n]); n++;    // .Lok
+    // _c @0x1040: a leaf, no frame record.
+    ret_(&code[4 * n]); n++;
+    // _d @0x1044: Go's frame record, and an ordinary call.
+    W(0xA9BF7BFDu);             // 0x1044 stp x29, x30, [sp, #-16]!
+    W(0xD10023FDu);             //        sub x29, sp, #8
+    bl_(&code[4 * n], 0x2000 - AT()); n++;
+    ret_(&code[4 * n]); n++;
+    // _e @0x1054: an object's call, which its relocation binds.
+    W(0x94000000u);             // 0x1054 bl . (a relocation site)
+    ret_(&code[4 * n]); n++;
+    nop_insn(&code[4 * n]); n++;
+#undef W
+#undef AT
+    assert(n * 4 == sizeof(code));
+    const armlint_symbol syms[] = {
+        { 0x1000, "_a", 0 }, { 0x102c, "_b", 0 }, { 0x1040, "_c", 0 },
+        { 0x1044, "_d", 0 }, { 0x1054, "_e", 0 },
+    };
+    const uint64_t targets[] = { FAIL };
+    const uint64_t sites[] = { 0x1054 };
+
+    armlint_census *census = armlint_census_create();
+    assert(census != NULL);
+    armlint_census_stack_chk(census, targets, 1, sites, 1);
+    armlint_census_scan(census, g_handle, code, sizeof(code), BASE, 0,
+                        syms, 5);
+    armlint_census_hardening h;
+    armlint_census_hardening_get(census, &h);
+    assert(armlint_census_functions(census) == 5);
+    assert(armlint_census_functions_signed(census) == 1);
+    assert(h.frame == 2);               // _a's MOV, _d's SUB
+    assert(h.calling == 4);             // all but the leaf _c
+    assert(h.calling_frame == 2);
+    assert(h.canary == 3);              // _a and _b by target, _e by site
+    assert(h.canary_gcc == 1);
+    assert(h.canary_clang == 1);        // _e has no test before it
+    assert(h.shadow_stack == 1);
+    armlint_census_destroy(census);
+
+    // Unnamed, the routine is never called, and the target alone (no
+    // site) does not reach the object's placeholder call.
+    census = armlint_census_create();
+    assert(census != NULL);
+    armlint_census_scan(census, g_handle, code, sizeof(code), BASE, 0,
+                        syms, 5);
+    armlint_census_hardening_get(census, &h);
+    assert(h.canary == 0 && h.frame == 2 && h.shadow_stack == 1);
+    armlint_census_stack_chk(census, targets, 1, NULL, 0);
+    armlint_census_scan(census, g_handle, code, sizeof(code), BASE, 0,
+                        syms, 5);
+    armlint_census_hardening_get(census, &h);
+    assert(h.canary == 2 && h.canary_gcc == 1 && h.canary_clang == 1);
+    armlint_census_destroy(census);
+
+    // The test's words must sit right before the branch: with the
+    // MOV #0 clearing another register than the SUBS compared, _a's
+    // test is GCC's no longer.
+    write_le32(&code[16], 0xD2800003u);     // mov x3, #0
+    census = armlint_census_create();
+    assert(census != NULL);
+    armlint_census_stack_chk(census, targets, 1, sites, 1);
+    armlint_census_scan(census, g_handle, code, sizeof(code), BASE, 0,
+                        syms, 5);
+    armlint_census_hardening_get(census, &h);
+    assert(h.canary == 3 && h.canary_gcc == 0 && h.canary_clang == 1);
+    armlint_census_destroy(census);
+
+    // NULL-safe.
+    armlint_census_stack_chk(NULL, targets, 1, NULL, 0);
+    armlint_census_hardening_get(NULL, &h);
+    assert(h.frame == 0 && h.canary == 0);
+}
+
 static void test_bti_landing(void)
 {
     // bti c, bti j, bti jc, a plain bti (no targets: a NOP-like
@@ -21269,6 +21372,7 @@ int main(void)
     test_mops_flag_liveness();
     test_census();
     test_census_coverage();
+    test_census_hardening();
     test_symbol_annotation();
     test_bti_landing();
     test_dedup();

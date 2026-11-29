@@ -26317,6 +26317,14 @@ struct armlint_census {
     // a return-address signing.
     size_t functions;
     size_t functions_signed;
+    armlint_census_hardening hardening;
+    // The stack protector's failure routine, as the driver last named
+    // it (armlint_census_stack_chk); stack_chk_known once it has.
+    const uint64_t *stack_chk_targets;
+    size_t nstack_chk_targets;
+    const uint64_t *stack_chk_sites;
+    size_t nstack_chk_sites;
+    bool stack_chk_known;
     // LSE atomics behind outline-atomics run-time dispatch, tallied
     // apart from counts[CENSUS_LSE] (see census_lse_dispatched).
     size_t lse_dispatched;
@@ -26357,6 +26365,30 @@ size_t armlint_census_functions_signed(const armlint_census *census)
 size_t armlint_census_lse_dispatched(const armlint_census *census)
 {
     return census == NULL ? 0 : census->lse_dispatched;
+}
+
+void armlint_census_hardening_get(const armlint_census *census,
+                                  armlint_census_hardening *out)
+{
+    if (census == NULL) {
+        memset(out, 0, sizeof(*out));
+    } else {
+        *out = census->hardening;
+    }
+}
+
+void armlint_census_stack_chk(armlint_census *census,
+                              const uint64_t *targets, size_t ntargets,
+                              const uint64_t *sites, size_t nsites)
+{
+    if (census == NULL) {
+        return;
+    }
+    census->stack_chk_targets = targets;
+    census->nstack_chk_targets = ntargets;
+    census->stack_chk_sites = sites;
+    census->nstack_chk_sites = nsites;
+    census->stack_chk_known = true;
 }
 
 // Whether the LSE instruction at offset o of inst is an outline-atomics
@@ -26555,6 +26587,173 @@ static bool census_word_signs_lr(uint32_t w)
         || w == 0xDAC103FEu || w == 0xDAC107FEu;
 }
 
+// A frame record's set-up: ADD or SUB (immediate, either shift) of
+// x29 from sp. MOV x29, sp is the ADD of #0.
+static bool census_word_sets_fp(uint32_t w)
+{
+    return (w & 0xFF8003FFu) == 0x910003FDu
+        || (w & 0xFF8003FFu) == 0xD10003FDu;
+}
+
+// A call: BL, BLR, or an authenticated BLRAA/BLRAB/BLRAAZ/BLRABZ.
+static bool census_word_calls(uint32_t w)
+{
+    return (w & 0xFC000000u) == 0x94000000u
+        || (w & 0xFFFFFC1Fu) == 0xD63F0000u
+        || (w & 0xFEFFF800u) == 0xD63F0800u;
+}
+
+// A control transfer: B, BL, B.cond, BC.cond, CBZ/CBNZ, TBZ/TBNZ, and
+// the register branches and returns.
+static bool census_word_transfers(uint32_t w)
+{
+    return (w & 0x7C000000u) == 0x14000000u
+        || (w & 0xFF000000u) == 0x54000000u
+        || (w & 0x7E000000u) == 0x34000000u
+        || (w & 0x7E000000u) == 0x36000000u
+        || (w & 0xFE000000u) == 0xD6000000u;
+}
+
+static bool census_u64_find(const uint64_t *v, size_t n, uint64_t x)
+{
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (v[mid] < x) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo < n && v[lo] == x;
+}
+
+// Whether the word w at addr is a BL or B to the stack protector's
+// failure routine: a branch the driver's relocation sites name, or
+// one whose destination is a target it named.
+static bool census_word_calls_stack_chk(const armlint_census *census,
+                                        uint32_t w, uint64_t addr)
+{
+    if ((w & 0x7C000000u) != 0x14000000u) {
+        return false;
+    }
+    if (census_u64_find(census->stack_chk_sites, census->nstack_chk_sites,
+                        addr)) {
+        return true;
+    }
+    int64_t disp = (int64_t)((uint64_t)(w & 0x03FFFFFFu) << 38) >> 36;
+    return census_u64_find(census->stack_chk_targets,
+                           census->nstack_chk_targets,
+                           addr + (uint64_t)disp);
+}
+
+// Which compiler's canary test the B.NE at offset o of inst is, from the
+// words before it (start bounds the function): 1 for GCC's
+// subs xA, xB, xN ; mov xN, #0, 2 for clang's cmp xA, xB, 0 for neither.
+static int census_canary_test(const uint8_t *inst, size_t start, size_t o)
+{
+    if (o < start + 4) {
+        return 0;
+    }
+    uint32_t prev = buf_word_at(inst, o - 4);
+    if ((prev & 0x7FE0FC1Fu) == 0x6B00001Fu) {
+        return 2;
+    }
+    if ((prev & 0x7FFFFFE0u) == 0x52800000u && o >= start + 8) {
+        uint32_t n = prev & 0x1Fu;
+        uint32_t subs = buf_word_at(inst, o - 8);
+        if ((subs & 0xFFFFFC00u)
+                == ((prev & 0x80000000u) | 0x6B000000u | n << 16)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Tally one function, the span [start, end) of inst, into the pac-ret
+// coverage and the hardening fingerprint (see armlint.h).
+static void census_function(armlint_census *census, const uint8_t *inst,
+                            size_t len, uint64_t base_addr, size_t start,
+                            size_t end, unsigned features)
+{
+    bool sign = false, frame = false, call = false, scs = false;
+    // The function's calls to the failure routine, as offsets; a few
+    // suffice to find the branch that reaches one.
+    size_t fails[4];
+    size_t nfails = 0;
+    unsigned k = 0;         // instructions seen, for the prologue window
+    size_t first = (start + 3) & ~(size_t)3;
+    for (size_t o = first; o + 4 <= end; o += 4) {
+        size_t pool = v8pool_skip_bytes(features, inst + o, len - o);
+        if (pool != 0) {
+            o += pool - 4;      // the loop increment adds the last word
+            continue;
+        }
+        uint32_t w = buf_word_at(inst, o);
+        sign |= census_word_signs_lr(w);
+        if (k < 8) {
+            frame |= census_word_sets_fp(w);
+            scs |= w == 0xF800865Eu;        // str x30, [x18], #8
+        }
+        k++;
+        call |= census_word_calls(w);
+        if (nfails < sizeof(fails) / sizeof(fails[0])
+                && census_word_calls_stack_chk(census, w, base_addr + o)) {
+            fails[nfails++] = o;
+        }
+    }
+    // Which test guards the failure call: the kind of the first
+    // conditional branch that reaches one on the mismatch path, GCC's
+    // over clang's should a function hold both. That path is a B.NE's
+    // target or a B.EQ's fall-through (GCC writes both, the B.EQ
+    // jumping over the call), and it reaches the call when straight-line
+    // code leads from its start to it: GCC's failure block often first
+    // spills what its shrink-wrapped prologue saved only on the other
+    // paths.
+    int canary = 0;
+    for (size_t o = first; nfails > 0 && canary != 1 && o + 4 <= end;
+         o += 4) {
+        uint32_t w = buf_word_at(inst, o);
+        int64_t to;
+        if ((w & 0xFF00001Fu) == 0x54000001u) {             // B.NE
+            to = (int64_t)o
+                + ((int64_t)((uint64_t)(w & 0x00FFFFE0u) << 40) >> 43);
+        } else if ((w & 0xFF00001Fu) == 0x54000000u) {      // B.EQ
+            to = (int64_t)o + 4;
+        } else {
+            continue;
+        }
+        if (to < (int64_t)first || to >= (int64_t)end) {
+            continue;
+        }
+        size_t t = (size_t)to;
+        for (unsigned step = 0; step < 16 && t + 4 <= end; step++, t += 4) {
+            if (census_word_transfers(buf_word_at(inst, t))) {
+                break;
+            }
+        }
+        for (size_t j = 0; j < nfails; j++) {
+            if (t == fails[j]) {
+                int kind = census_canary_test(inst, first, o);
+                if (kind == 1 || canary == 0) {
+                    canary = kind;
+                }
+                break;
+            }
+        }
+    }
+    armlint_census_hardening *h = &census->hardening;
+    census->functions++;
+    census->functions_signed += sign;
+    h->frame += frame;
+    h->calling += call;
+    h->calling_frame += call && frame;
+    h->canary += nfails > 0;
+    h->canary_gcc += canary == 1;
+    h->canary_clang += canary == 2;
+    h->shadow_stack += scs;
+}
+
 void armlint_census_scan(armlint_census *census, csh handle,
                          const uint8_t *inst, size_t len,
                          uint64_t base_addr, unsigned features,
@@ -26564,12 +26763,12 @@ void armlint_census_scan(armlint_census *census, csh handle,
         return;
     }
 
-    // Per-function pac-ret coverage. Each boundary inside the scanned
-    // range opens a function that runs to the next boundary (or the
-    // range's end); it counts as signed when any word in that span is
-    // a return-address signing. A plain word scan suffices -- all four
-    // spellings are exact words -- and unlike the decode loop below it
-    // costs nothing when no boundaries were supplied.
+    // Per-function pac-ret coverage and hardening fingerprint. Each
+    // boundary inside the scanned range opens a function that runs to
+    // the next boundary (or the range's end). A plain word scan
+    // suffices -- every pattern counted is a few exact words -- and
+    // unlike the decode loop below it costs nothing when no boundaries
+    // were supplied.
     size_t si = 0;
     while (si < nsymbols && symbols[si].vaddr < base_addr) {
         si++;
@@ -26580,22 +26779,7 @@ void armlint_census_scan(armlint_census *census, csh handle,
         if (si + 1 < nsymbols && symbols[si + 1].vaddr - base_addr < len) {
             end = (size_t)(symbols[si + 1].vaddr - base_addr);
         }
-        bool has_signing = false;
-        for (size_t o = (start + 3) & ~(size_t)3; o + 4 <= end; o += 4) {
-            size_t pool = v8pool_skip_bytes(features, inst + o, len - o);
-            if (pool != 0) {
-                o += pool - 4;      // the loop increment adds the last word
-                continue;
-            }
-            if (census_word_signs_lr(buf_word_at(inst, o))) {
-                has_signing = true;
-                break;
-            }
-        }
-        census->functions++;
-        if (has_signing) {
-            census->functions_signed++;
-        }
+        census_function(census, inst, len, base_addr, start, end, features);
     }
 
     cs_insn *insn = cs_malloc(handle);
@@ -26720,9 +26904,40 @@ void armlint_census_print(const armlint_census *census, bool verbose)
     // (not a 0-of-0) says so. Unsigned functions are frequently
     // legitimate leaves, so this is a fingerprint, not a target.
     if (census->functions > 0) {
+        const armlint_census_hardening *h = &census->hardening;
         printf("  pac-ret coverage: %zu of %zu functions sign the "
             "return address\n",
             census->functions_signed, census->functions);
+        printf("  frame records: %zu of %zu functions set x29 from sp",
+            h->frame, census->functions);
+        if (h->calling > 0) {
+            printf(", %zu of the %zu that make calls\n", h->calling_frame,
+                h->calling);
+        } else {
+            printf(", and none makes a call\n");
+        }
+        // Only where the driver could name the failure routine: in a
+        // stripped static binary a 0 would be a guess.
+        if (census->stack_chk_known) {
+            printf("  stack protector: %zu of %zu functions call "
+                "__stack_chk_fail", h->canary, census->functions);
+            if (h->canary > 0) {
+                size_t other = h->canary - h->canary_gcc - h->canary_clang;
+                printf(", %zu behind GCC's canary test and %zu behind "
+                    "clang's", h->canary_gcc, h->canary_clang);
+                if (other > 0) {
+                    printf(" (%zu behind neither)", other);
+                }
+            }
+            printf("\n");
+        }
+        // Outside a kernel or Android, x18 is no shadow stack pointer,
+        // and a 0-of-N line would be noise on every other binary.
+        if (h->shadow_stack > 0) {
+            printf("  shadow call stack: %zu of %zu functions push the "
+                "return address onto it\n", h->shadow_stack,
+                census->functions);
+        }
     }
 
     int highest = armlint_census_highest_mandatory(census);
