@@ -20373,6 +20373,38 @@ static void test_census(void)
     armlint_census_destroy(census);
     assert(armlint_census_lse_dispatched(NULL) == 0);
 
+    // Go's inline test: adrp x27 ; ldrb w2, [x27, #0x10] ; tbz w2, #0,
+    // .Lllsc ; mov x2, #-1 ; ldaddal w2, w3, [x1] ; ret, and at .Lllsc
+    // the LL/SC loop. Its LSE is dispatched; with the branch aimed at
+    // the RET instead (no exclusive load), or testing another register
+    // than the LDRB loaded, it is plain LSE.
+    static const uint32_t go[] = {
+        0x9000001Bu, 0x39404362u, 0x36000082u, 0x92800002u, 0xB8E20023u,
+        0xD65F03C0u, 0x92800002u, 0x885FFC23u, 0x0B020063u, 0x881BFC23u,
+        0x35FFFFBBu, 0xD65F03C0u,
+    };
+    uint8_t gcode[sizeof(go)];
+    for (size_t i = 0; i < sizeof(go) / sizeof(go[0]); i++) {
+        write_le32(&gcode[i * 4], go[i]);
+    }
+    census = armlint_census_create();
+    assert(census != NULL);
+    armlint_census_scan(census, g_handle, gcode, sizeof(gcode), 0x1000, 0,
+                        NULL, 0);
+    assert(armlint_census_lse_dispatched(census) == 1);
+    assert(armlint_census_feature_count(census, "LSE") == 0);
+    assert(armlint_census_highest_mandatory(census) == 80);
+    write_le32(&gcode[8], 0x36000062u);     // tbz w2, #0, <the RET>
+    armlint_census_scan(census, g_handle, gcode, sizeof(gcode), 0x1000, 0,
+                        NULL, 0);
+    assert(armlint_census_lse_dispatched(census) == 1);
+    assert(armlint_census_feature_count(census, "LSE") == 1);
+    write_le32(&gcode[8], 0x36000083u);     // tbz w3, #0, .Lllsc
+    armlint_census_scan(census, g_handle, gcode, sizeof(gcode), 0x1000, 0,
+                        NULL, 0);
+    assert(armlint_census_feature_count(census, "LSE") == 2);
+    armlint_census_destroy(census);
+
     // NULL is accepted everywhere.
     armlint_census_scan(NULL, g_handle, code, 4, 0, 0, NULL, 0);
     assert(armlint_census_instructions(NULL) == 0);

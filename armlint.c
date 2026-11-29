@@ -26329,8 +26329,9 @@ struct armlint_census {
     // (armlint_census_fde_coverage); fde_code 0 otherwise.
     uint64_t fde_covered;
     uint64_t fde_code;
-    // LSE atomics behind outline-atomics run-time dispatch, tallied
-    // apart from counts[CENSUS_LSE] (see census_lse_dispatched).
+    // LSE atomics behind run-time dispatch, tallied apart from
+    // counts[CENSUS_LSE] (see census_lse_dispatched and
+    // census_lse_dispatched_inline).
     size_t lse_dispatched;
     uint64_t lse_dispatched_samples[ARMLINT_CENSUS_SAMPLES];
     uint8_t nlse_dispatched_samples;
@@ -26642,6 +26643,69 @@ static bool census_u64_find(const uint64_t *v, size_t n, uint64_t x)
     return lo < n && v[lo] == x;
 }
 
+// Whether the LSE instruction at offset o of inst (len bytes) sits behind
+// a flag test that sends a core without LSE to an LL/SC loop instead,
+// the way Go's compiler writes every atomic and its runtime's assembly
+// too:
+//   adrp x27, <runtime.arm64HasATOMICS> ; ldrb wT, [x27, #lo12]
+//   tbz wT, #0, <LL/SC loop>       (cbz wT in the assembly)
+//   <up to four straight-line words: the operands' set-up>
+//   <the LSE instruction>
+// with the flag's LDRB up to four words before the branch, and the
+// branch target opening, within four words, with an exclusive load
+// (LDXR, LDAXR or a pair form). Both arms doing one operation, LSE on
+// one and LL/SC on the other, is what makes it a dispatch rather than
+// a condition that merely guards an atomic; the flag's address is not
+// checked, any more than the outline-atomics helpers' is.
+static bool census_lse_dispatched_inline(const uint8_t *inst, size_t len,
+                                         size_t o)
+{
+    for (unsigned gap = 0; gap <= 4; gap++) {
+        if (o < 4u * (gap + 1)) {
+            return false;
+        }
+        size_t b = o - 4u * (gap + 1);
+        uint32_t w = buf_word_at(inst, b);
+        int64_t disp;
+        if ((w & 0xFFF80000u) == 0x36000000u) {         // TBZ wT, #0
+            disp = (int64_t)((uint64_t)(w & 0x0007FFE0u) << 45) >> 48;
+        } else if ((w & 0xFF000000u) == 0x34000000u) {  // CBZ wT
+            disp = (int64_t)((uint64_t)(w & 0x00FFFFE0u) << 40) >> 43;
+        } else if (census_word_transfers(w)) {
+            return false;
+        } else {
+            continue;
+        }
+        uint32_t t = w & 0x1Fu;
+        bool flag = false;
+        for (unsigned k = 1; k <= 4 && b >= 4u * k; k++) {
+            uint32_t p = buf_word_at(inst, b - 4u * k);
+            if (census_word_transfers(p)) {
+                break;
+            }
+            if ((p & 0xFFC0001Fu) == (0x39400000u | t)) {   // LDRB wT
+                flag = true;
+                break;
+            }
+        }
+        int64_t to = (int64_t)b + disp;
+        if (!flag || to < 0 || (uint64_t)to >= len) {
+            return false;
+        }
+        for (unsigned k = 0; k < 4 && (size_t)to + 4u * (k + 1) <= len; k++) {
+            uint32_t x = buf_word_at(inst, (size_t)to + 4u * k);
+            if ((x & 0x3FC00000u) == 0x08400000u) {     // LD(A)X(R|P)
+                return true;
+            }
+            if (census_word_transfers(x)) {
+                break;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
 // Whether the word w at addr is a BL or B to the stack protector's
 // failure routine: a branch the driver's relocation sites name, or
 // one whose destination is a target it named.
@@ -26830,8 +26894,10 @@ void armlint_census_scan(armlint_census *census, csh handle,
             continue;
         }
         if (feature == CENSUS_LSE
-                && census_lse_dispatched(inst,
-                                         (size_t)(insn_addr - base_addr))) {
+                && (census_lse_dispatched(inst,
+                                          (size_t)(insn_addr - base_addr))
+                    || census_lse_dispatched_inline(
+                           inst, len, (size_t)(insn_addr - base_addr)))) {
             census->lse_dispatched++;
             if (census->nlse_dispatched_samples < ARMLINT_CENSUS_SAMPLES) {
                 census->lse_dispatched_samples
@@ -26906,10 +26972,11 @@ void armlint_census_print(const armlint_census *census, bool verbose)
     census_print_group(census, 87, "mandatory from Armv8.7");
     census_print_group(census, 88, "mandatory from Armv8.8");
     census_print_group(census, 0, "optional features");
-    // The outline-atomics helpers' LSE runs only where the core has it,
-    // so it says nothing about the target either.
+    // LSE behind a run-time test -- the outline-atomics helpers', Go's
+    // -- runs only where the core has it, so it says nothing about the
+    // target either.
     if (census->lse_dispatched > 0) {
-        printf("  behind run-time dispatch (outline atomics): LSE (%zu)\n",
+        printf("  behind run-time dispatch: LSE (%zu)\n",
             census->lse_dispatched);
     }
     census_print_group(census, -1, "branch protection (hint space)");

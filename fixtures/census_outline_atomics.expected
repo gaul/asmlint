@@ -8,7 +8,7 @@ ISA census: 14 instructions, 0 undecodable words skipped
   mandatory from Armv8.7: none
   mandatory from Armv8.8: none
   optional features: none
-  behind run-time dispatch (outline atomics): LSE (1)
+  behind run-time dispatch: LSE (1)
   branch protection (hint space): none
   pac-ret coverage: 0 of 2 functions sign the return address
   frame records: 0 of 2 functions set x29 from sp, and none makes a call

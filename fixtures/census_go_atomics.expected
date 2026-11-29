@@ -1,0 +1,18 @@
+ISA census: 25 instructions, 0 undecodable words skipped
+  Armv8.0 baseline: 22
+  mandatory from Armv8.1: LSE (1)
+  mandatory from Armv8.3: none
+  mandatory from Armv8.4: none
+  mandatory from Armv8.5: none
+  mandatory from Armv8.6: none
+  mandatory from Armv8.7: none
+  mandatory from Armv8.8: none
+  optional features: none
+  behind run-time dispatch: LSE (2)
+  branch protection (hint space): none
+  pac-ret coverage: 0 of 3 functions sign the return address
+  frame records: 0 of 3 functions set x29 from sp, and none makes a call
+  stack protector: 0 of 3 functions call __stack_chk_fail
+  highest mandatory-from level: Armv8.1
+    LSE at 0x5c
+    dispatched LSE at 0x10, 0x3c

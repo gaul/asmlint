@@ -3695,16 +3695,20 @@ int check_instructions(csh handle, const uint8_t *inst, size_t len,
 // the census could have missed.
 //
 // The census reports presence, not requirement, with one exception the
-// instruction stream itself proves: an LSE atomic right after the
-// outline-atomics dispatch test (adrp xT ; ldrb wT, [xT, #lo12] ;
-// cbz wT -- the libgcc, compiler-rt and Rust compiler_builtins
-// helpers' shared macro) runs only on a core that has LSE, so it is
-// tallied apart, on a line of its own, and raises nothing: every
-// -moutline-atomics build links those helpers, and on Fedora 45 and
-// Ubuntu 26.10 they alone put 53 and 49 Armv8.0 binaries at Armv8.1.
-// Other run-time dispatch -- an ifunc choosing a function, or the test
-// Go inlines, with a TBZ and a gap, before each of its atomics -- counts
-// all the same.
+// instruction stream itself proves: an LSE atomic behind a run-time
+// test for LSE runs only on a core that has it, so it is tallied
+// apart, on a line of its own, and raises nothing. Two spellings of
+// the test are recognized. The outline-atomics helpers' (adrp xT ;
+// ldrb wT, [xT, #lo12] ; cbz wT, right before the LSE instruction --
+// the libgcc, compiler-rt and Rust compiler_builtins helpers' shared
+// macro): every -moutline-atomics build links them, and on Fedora 45
+// and Ubuntu 26.10 they alone put 53 and 49 Armv8.0 binaries at
+// Armv8.1. And Go's, before every atomic its compiler or runtime
+// writes: a flag byte's LDRB, a TBZ #0 or CBZ of it to an LL/SC loop,
+// and up to four words of set-up before the LSE instruction -- an
+// exclusive load opening the branch target, so that both arms do the
+// operation. Other run-time dispatch -- an ifunc choosing a function
+// -- counts all the same.
 // Opaque; NULL is accepted everywhere.
 typedef struct armlint_census armlint_census;
 
@@ -3826,8 +3830,8 @@ void armlint_census_stack_chk(armlint_census *census,
 void armlint_census_fde_coverage(armlint_census *census, uint64_t covered,
                                  uint64_t code);
 
-// LSE atomics found behind the outline-atomics dispatch test (see
-// above): counted here, and in neither the LSE tally nor the ladder.
+// LSE atomics found behind a run-time test for LSE (see above):
+// counted here, and in neither the LSE tally nor the ladder.
 size_t armlint_census_lse_dispatched(const armlint_census *census);
 
 // Tally for one feature by its display name ("LSE", "DotProd", "BTI",

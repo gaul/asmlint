@@ -833,7 +833,7 @@ ISA census: 275103 instructions, 1 undecodable words skipped
   mandatory from Armv8.3: none
   ...
   optional features: none
-  behind run-time dispatch (outline atomics): LSE (21)
+  behind run-time dispatch: LSE (21)
   branch protection (hint space): BTI (21), PAC (18)
   highest mandatory-from level: Armv8.0 baseline
 ```
@@ -855,13 +855,23 @@ compiler_builtins share: `adrp xT ; ldrb wT, [xT, #lo12] ; cbz wT` and
 the LSE instruction. An LSE instruction right after those three words
 runs only on a core that has it, so it is listed as *behind run-time
 dispatch*: on Fedora 45 and Ubuntu 26.10 the helpers alone put 53 and 49
-Armv8.0 binaries at Armv8.1. And an undecodable word is either data in
-text or an extension this Capstone build cannot decode, so the skipped
+Armv8.0 binaries at Armv8.1. Go makes the same choice inline before
+every atomic, in its compiler's code and its runtime's assembly: a
+flag byte loaded with `ldrb`, a `tbz wT, #0` (or `cbz wT`) on it to an
+LL/SC loop, up to four words setting up the operands, then the LSE
+instruction. That is listed behind run-time dispatch too when the
+branch target opens with an exclusive load, since both arms doing the
+operation is what makes it a dispatch rather than an atomic under a
+condition. All of Go's LSE goes there: 1317 instructions in Fedora
+45's go, 2950 in its podman. Both still read Armv8.1, from twelve
+CRC32 instructions in hash/crc32's assembly, which Go picks by
+function at startup. And an undecodable word is either data in text
+or an extension this Capstone build cannot decode, so the skipped
 count bounds what the census could have missed.
 
 Otherwise the census reports presence, not requirement: other
-dispatched fast paths -- an ifunc choosing a function, or the test Go
-inlines before each of its atomics -- count even though the binary runs
+dispatched fast paths -- an ifunc choosing a function, or Go's
+hash/crc32 choosing its assembly -- count even though the binary runs
 without them. Treat small exotic
 tallies in a binary with many skipped words with suspicion -- string
 pools embedded in text sometimes decode as valid SVE or atomics -- and
