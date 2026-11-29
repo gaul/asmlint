@@ -774,8 +774,8 @@ outline-atomics and CPU-feature constructors) with pads, and links
 them into everything, so a Rust program's entry point and init
 arrays have pads that its own code never had. `-b` therefore also
 counts the functions -- from `.symtab`, else from the FDEs in
-`.eh_frame` (a stripped binary), else the exports -- that begin with
-a pad a call admits. Where fewer than 10% do, the verdict is not a BTI
+`.eh_frame` (a stripped binary) when they cover a fifth of the code
+or more, else the exports -- that begin with a pad a call admits. Where fewer than 10% do, the verdict is not a BTI
 binary, with both counts, and no finding:
 
 ```
@@ -890,6 +890,25 @@ plain-arm64 libcapstone reads `0 of 1441`. A stripped ELF binary's
 exports alone are no denominator -- they read `2 of 2` in Fedora 45's
 libxul, whose FDEs give `214019 of 332957`. The line is omitted when no
 boundary information exists (Go binaries carry neither structure).
+
+FDEs stand in for functions only where they cover the code, so a
+stripped ELF binary's census says how much of it their ranges reach:
+
+```
+  function boundaries: the FDEs of .eh_frame, covering 96.7% of the code
+```
+
+Compiled C, C++ and Rust carry unwind information for nearly every
+function. A build without it leaves a sample nobody chose, and below a
+fifth of the code (`ARMLINT_FDE_MIN_COVERAGE`) the line says so in
+place of every per-function line. Fedora 45 and Ubuntu 26.10 split
+wide. Go programs, whose own code has no FDEs, and both distributions'
+Chromium cover 0.0-5.2%: the Ubuntu snap keeps 782 FDEs in 52.7M
+instructions, and would otherwise read "573 of 782 functions sign the
+return address". Every other binary covers 36% or more, nearly all
+over 90%; the lowest is libffi, whose trampoline table has no CFI.
+Without `.eh_frame` the exports alone would be the denominator, and
+there are no per-function lines either.
 
 The same functions give the rest of the hardening fingerprint, each
 line read from the functions' words alone. Ubuntu 26.10's xfs.ko:

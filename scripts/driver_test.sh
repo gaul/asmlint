@@ -341,9 +341,9 @@ fi
 # letters are c, j, jc, p (paciasp) and n (none). Options after the
 # pads: extra=N adds N more functions without a pad, go a
 # .go.buildinfo section, strip drops .symtab for an .eh_frame with
-# one FDE per function (the bare label has none), and ssp imports
-# __stack_chk_fail through a BTI-padded PLT entry and adds f_ssp, which
-# calls it behind GCC's canary test.
+# one FDE per function (the bare label has none) or, with fdes=N, for
+# the first N, and ssp imports __stack_chk_fail through a BTI-padded
+# PLT entry and adds f_ssp, which calls it behind GCC's canary test.
 cat >"$T/mkelf.py" <<'EOF'
 import struct, sys
 
@@ -352,6 +352,7 @@ pads = sys.argv[3].split(",")   # entry,init,export,got,plt,ifunc,rel,label,relr
 opts = sys.argv[4:]
 extra = sum(int(o[6:]) for o in opts if o.startswith("extra="))
 go, strip, ssp = "go" in opts, "strip" in opts, "ssp" in opts
+fdes = next((int(o[5:]) for o in opts if o.startswith("fdes=")), None)
 PAD = {"c": 0xd503245f, "j": 0xd503249f, "jc": 0xd50324df,
        "p": 0xd503233f, "n": 0xd503201f}
 RET = 0xd65f03c0
@@ -368,6 +369,7 @@ if ssp:
     names.append("f_ssp")
     funcs.append("f_ssp")
     size["f_ssp"] = SSP_LEN
+fde_funcs = funcs if fdes is None else funcs[:fdes]
 
 # Sections in file order: (name, type, flags, size, link, info, align,
 # entsize). Sizes are fixed up front so one layout pass gives every
@@ -412,7 +414,7 @@ if go:
 if strip:
     # One CIE ("zR", FDE pointers pcrel|sdata4) and a 20-byte FDE per
     # function, then the zero terminator.
-    s_eh = add(".eh_frame", 1, 2, 20 + 20 * len(funcs) + 4, align=8)
+    s_eh = add(".eh_frame", 1, 2, 20 + 20 * len(fde_funcs) + 4, align=8)
 else:
     s_symtab = add(".symtab", 2, 0, 24 * (1 + len(names)), info=1, align=8,
                    entsize=24)
@@ -497,7 +499,7 @@ if strip:
     eh = vaddr(s_eh)
     blob = struct.pack("<II", 16, 0) + bytes([1]) + b"zR\0" + bytes(
         [4, 0x78, 30, 1, 0x1b, 0x0c, 31, 0])
-    for k, n in enumerate(funcs):
+    for k, n in enumerate(fde_funcs):
         here = 20 + 20 * k
         blob += struct.pack("<IIiiB", 16, here + 4, addr[n] - (eh + here + 8),
                             size[n], 0) + b"\0" * 3
@@ -589,7 +591,19 @@ if command -v python3 >/dev/null 2>&1; then
     # init functions).
     mkelf pac_stripped.so none p,p,n,n,n,n,n,n,n extra=2 strip
     run 0 -i pac_stripped.so
+    expect '^  function boundaries: the FDEs of .eh_frame, covering 90.9% of the code$'
     expect '^  pac-ret coverage: 2 of 10 functions sign the return address$'
+    # FDEs for 2 of 38 functions cover 5% of the code: no sample of its
+    # functions. The census says so in place of the per-function lines,
+    # and -b weighs the pads against the exports instead, which have
+    # none here -- where the two FDEs, both padded, would have read as a
+    # lost note.
+    mkelf fde_sparse.so none c,c,n,n,n,n,n,n,n extra=30 strip fdes=2
+    run 0 -i fde_sparse.so
+    expect '^  function boundaries: the FDEs of .eh_frame, covering 5.1% of the code, too little to count functions by$'
+    reject 'pac-ret coverage|frame records|stack protector'
+    run 0 -b fde_sparse.so
+    expect 'but only 0 of 4 functions do -- .*; not a BTI binary$'
     # The hardening fingerprint: f_ssp calls __stack_chk_fail through
     # its BTI-padded PLT entry, decoded from the entry's own ADRP and
     # LDR of the GOT slot its JUMP_SLOT relocation names, behind GCC's

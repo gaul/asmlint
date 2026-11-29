@@ -26325,6 +26325,10 @@ struct armlint_census {
     const uint64_t *stack_chk_sites;
     size_t nstack_chk_sites;
     bool stack_chk_known;
+    // The boundaries' coverage when they are FDE starts
+    // (armlint_census_fde_coverage); fde_code 0 otherwise.
+    uint64_t fde_covered;
+    uint64_t fde_code;
     // LSE atomics behind outline-atomics run-time dispatch, tallied
     // apart from counts[CENSUS_LSE] (see census_lse_dispatched).
     size_t lse_dispatched;
@@ -26389,6 +26393,16 @@ void armlint_census_stack_chk(armlint_census *census,
     census->stack_chk_sites = sites;
     census->nstack_chk_sites = nsites;
     census->stack_chk_known = true;
+}
+
+void armlint_census_fde_coverage(armlint_census *census, uint64_t covered,
+                                 uint64_t code)
+{
+    if (census == NULL) {
+        return;
+    }
+    census->fde_covered += covered < code ? covered : code;
+    census->fde_code += code;
 }
 
 // Whether the LSE instruction at offset o of inst is an outline-atomics
@@ -26899,11 +26913,22 @@ void armlint_census_print(const armlint_census *census, bool verbose)
             census->lse_dispatched);
     }
     census_print_group(census, -1, "branch protection (hint space)");
+    // Where a stripped ELF binary's boundaries came from, and whether
+    // they cover enough of its code to count functions by.
+    bool sparse = false;
+    if (census->fde_code > 0) {
+        sparse = census->fde_covered * 100
+            < census->fde_code * ARMLINT_FDE_MIN_COVERAGE;
+        printf("  function boundaries: the FDEs of .eh_frame, covering "
+            "%.1f%% of the code%s\n",
+            100.0 * (double)census->fde_covered / (double)census->fde_code,
+            sparse ? ", too little to count functions by" : "");
+    }
     // Coverage prints only when function boundaries were supplied --
     // without them there is no denominator, and the line's absence
     // (not a 0-of-0) says so. Unsigned functions are frequently
     // legitimate leaves, so this is a fingerprint, not a target.
-    if (census->functions > 0) {
+    if (census->functions > 0 && !sparse) {
         const armlint_census_hardening *h = &census->hardening;
         printf("  pac-ret coverage: %zu of %zu functions sign the "
             "return address\n",

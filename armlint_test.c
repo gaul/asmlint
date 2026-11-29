@@ -20537,7 +20537,19 @@ static void test_census_hardening(void)
     assert(h.canary == 3 && h.canary_gcc == 0 && h.canary_clang == 1);
     armlint_census_destroy(census);
 
+    // Sparse FDE starts silence the per-function lines of the print but
+    // not the counts.
+    census = armlint_census_create();
+    assert(census != NULL);
+    armlint_census_fde_coverage(census, 1, 100);
+    armlint_census_scan(census, g_handle, code, sizeof(code), BASE, 0,
+                        syms, 5);
+    armlint_census_hardening_get(census, &h);
+    assert(armlint_census_functions(census) == 5 && h.frame == 2);
+    armlint_census_destroy(census);
+
     // NULL-safe.
+    armlint_census_fde_coverage(NULL, 1, 100);
     armlint_census_stack_chk(NULL, targets, 1, NULL, 0);
     armlint_census_hardening_get(NULL, &h);
     assert(h.frame == 0 && h.canary == 0);

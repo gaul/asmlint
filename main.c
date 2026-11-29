@@ -657,16 +657,33 @@ static unsigned eh_cie_encoding(const uint8_t *buf, size_t size, size_t cie)
     return 0x00u;                                       // no 'R': absolute
 }
 
+struct fde_range {
+    uint64_t lo;
+    uint64_t hi;
+};
+
+static int fde_range_cmp(const void *a, const void *b)
+{
+    const struct fde_range *x = a, *y = b;
+    return x->lo < y->lo ? -1 : x->lo > y->lo ? 1 : 0;
+}
+
 // The sorted, deduplicated initial locations of the FDEs in the
-// binary's .eh_frame, found by name. *n is 0 when there is none, and
-// false is returned only on allocation failure. A zero-length FDE or
-// one at address 0 (a discarded function's leftover) is dropped.
+// binary's .eh_frame, found by name, and in *covered (when not NULL)
+// how many bytes their ranges cover together. *n is 0 when there is
+// none, and false is returned only on allocation failure. A
+// zero-length FDE or one at address 0 (a discarded function's
+// leftover) is dropped.
 static bool elf_fde_starts(FILE *f, const Elf64_Shdr *sh, uint64_t shnum,
                            const char *shstr, uint64_t shstrsize,
-                           uint64_t file_size, uint64_t **out, size_t *n)
+                           uint64_t file_size, uint64_t **out, size_t *n,
+                           uint64_t *covered)
 {
     *out = NULL;
     *n = 0;
+    if (covered != NULL) {
+        *covered = 0;
+    }
     if (shstr == NULL) {
         return true;
     }
@@ -686,7 +703,8 @@ static bool elf_fde_starts(FILE *f, const Elf64_Shdr *sh, uint64_t shnum,
         return true;
     }
     size_t size = (size_t)eh->sh_size;
-    size_t cap = 0;
+    struct fde_range *r = NULL;
+    size_t nr = 0, cap = 0;
     size_t off = 0;
     size_t cached_cie = SIZE_MAX;
     unsigned cached_enc = DW_EH_PE_omit;
@@ -726,20 +744,78 @@ static bool elf_fde_starts(FILE *f, const Elf64_Shdr *sh, uint64_t shnum,
                     && eh_pointer(buf, end, &q, cached_enc & 0x0fu, 0,
                                   &range)
                     && range != 0 && begin != 0) {
-                ok = u64_push(out, n, &cap, begin);
+                if (nr == cap) {
+                    size_t ncap = cap == 0 ? 256 : cap * 2;
+                    struct fde_range *nv = realloc(r, ncap * sizeof(*r));
+                    ok = nv != NULL;
+                    if (ok) {
+                        r = nv;
+                        cap = ncap;
+                    }
+                }
+                if (ok) {
+                    r[nr].lo = begin;
+                    r[nr].hi = begin + range < begin ? UINT64_MAX
+                                                     : begin + range;
+                    nr++;
+                }
             }
         }
         off = end;
     }
     free(buf);
+    if (ok && nr > 0) {
+        *out = malloc(nr * sizeof(**out));
+        ok = *out != NULL;
+    }
     if (!ok) {
-        free(*out);
-        *out = NULL;
-        *n = 0;
+        free(r);
         return false;
     }
-    *n = sort_unique_u64(*out, *n);
+    qsort(r, nr, sizeof(*r), fde_range_cmp);
+    uint64_t cov = 0, lo = 0, hi = 0;
+    for (size_t i = 0; i < nr; i++) {
+        if (*n == 0 || r[i].lo != (*out)[*n - 1]) {
+            (*out)[(*n)++] = r[i].lo;
+        }
+        if (i == 0 || r[i].lo > hi) {
+            cov += hi - lo;
+            lo = r[i].lo;
+            hi = r[i].hi;
+        } else if (r[i].hi > hi) {
+            hi = r[i].hi;
+        }
+    }
+    cov += hi - lo;
+    free(r);
+    if (covered != NULL) {
+        *covered = cov;
+    }
     return true;
+}
+
+// Whether a section name is the PLT glue the scans skip: .plt, .iplt,
+// and the CET/BTI-era .plt.* variants.
+static bool elf_is_plt(const char *name)
+{
+    return strcmp(name, ".plt") == 0 || strcmp(name, ".iplt") == 0
+        || strncmp(name, ".plt.", 5) == 0;
+}
+
+// The bytes of code a scan reads: the executable sections' but the
+// PLT's, the denominator of the FDEs' coverage.
+static uint64_t elf_code_bytes(const Elf64_Shdr *sh, uint64_t shnum,
+                               const char *shstr, uint64_t shstrsize)
+{
+    uint64_t total = 0;
+    for (uint64_t i = 0; i < shnum; i++) {
+        if (sh[i].sh_type == SHT_PROGBITS && (sh[i].sh_flags & SHF_EXECINSTR)
+                && !(shstr != NULL && sh[i].sh_name < shstrsize
+                     && elf_is_plt(shstr + sh[i].sh_name))) {
+            total += sh[i].sh_size;
+        }
+    }
+    return total;
 }
 
 // The AArch64 feature word of the GNU property note (an
@@ -1013,11 +1089,22 @@ static int check_elf_bti(FILE *f, const char *path, uint64_t file_size,
     // The function starts the verdicts below weigh the pads against:
     // .symtab's functions, else the FDEs' (a stripped binary), else
     // the exports.
+    // FDEs that cover too little of the code are no sample of its
+    // functions (see ARMLINT_FDE_MIN_COVERAGE), and give way.
     if (nfuncs == 0 && !oom) {
+        uint64_t covered;
         oom |= !elf_fde_starts(f, sh, shnum, shstr, shstrsize, file_size,
-                               &funcs, &nfuncs);
+                               &funcs, &nfuncs, &covered);
+        if (covered * 100 < elf_code_bytes(sh, shnum, shstr, shstrsize)
+                * ARMLINT_FDE_MIN_COVERAGE) {
+            free(funcs);
+            funcs = NULL;
+            nfuncs = 0;
+            funcs_cap = 0;
+        }
     }
-    for (size_t s = 1; s < ndynsym && nfuncs == 0 && !oom; ++s) {
+    bool by_exports = nfuncs == 0;
+    for (size_t s = 1; s < ndynsym && by_exports && !oom; ++s) {
         unsigned st = dynsym[s].st_info & 0xfu;
         if ((st == STT_FUNC || st == STT_GNU_IFUNC)
                 && dynsym[s].st_shndx != SHN_UNDEF && dynsym[s].st_value != 0) {
@@ -1995,8 +2082,7 @@ static bool elf_stack_chk_targets(FILE *f, const Elf64_Shdr *sh,
     for (uint64_t i = 0; i < shnum && ok && nslots > 0; i++) {
         if (sh[i].sh_type != SHT_PROGBITS || !(sh[i].sh_flags & SHF_EXECINSTR)
                 || shstr == NULL || sh[i].sh_name >= shstrsize
-                || (strcmp(shstr + sh[i].sh_name, ".plt") != 0
-                    && strncmp(shstr + sh[i].sh_name, ".plt.", 5) != 0)) {
+                || !elf_is_plt(shstr + sh[i].sh_name)) {
             continue;
         }
         uint8_t *buf = load_section(f, &sh[i], file_size);
@@ -2394,8 +2480,15 @@ static int scan_elf(FILE *f, const char *path, uint64_t file_size, csh handle)
     uint64_t *fstarts = NULL;
     size_t nfstarts = 0;
     if (!have_symtab && ehdr.e_type != ET_REL) {
+        uint64_t covered = 0;
         (void)elf_fde_starts(f, shdrs, ehdr.e_shnum, shstr, shstrsize,
-                             file_size, &fstarts, &nfstarts);
+                             file_size, &fstarts, &nfstarts, &covered);
+        // The census says what the starts cover, and counts no
+        // functions by too few (ARMLINT_FDE_MIN_COVERAGE) -- nor by
+        // .dynsym's exports alone, when there are none.
+        armlint_census_fde_coverage(g_census, covered,
+                                    elf_code_bytes(shdrs, ehdr.e_shnum,
+                                                   shstr, shstrsize));
     }
 
     // The census's canary count needs the failure routine's address: in
@@ -2429,9 +2522,7 @@ static int scan_elf(FILE *f, const char *path, uint64_t file_size, csh handle)
         const char *sname = "";
         if (shstr != NULL && shdr->sh_name < shstrsize) {
             sname = shstr + shdr->sh_name;
-            if (strcmp(sname, ".plt") == 0
-                    || strcmp(sname, ".iplt") == 0
-                    || strncmp(sname, ".plt.", 5) == 0) {
+            if (elf_is_plt(sname)) {
                 continue;
             }
         }

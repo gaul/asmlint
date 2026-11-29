@@ -3804,6 +3804,28 @@ void armlint_census_stack_chk(armlint_census *census,
                               const uint64_t *targets, size_t ntargets,
                               const uint64_t *sites, size_t nsites);
 
+// The share of a binary's code, in percent, that the FDEs of its
+// .eh_frame must cover before their starts stand in for its functions.
+// A stripped ELF binary's FDEs are the best function starts it carries
+// when every function has unwind information, as compiled C, C++ and
+// Rust do; a build that drops most of it leaves a few hundred starts
+// over megabytes of code, and every per-function count is then of a
+// sample nobody chose. Fedora 45 and Ubuntu 26.10 split wide: Go
+// programs (whose own code has no FDEs) and both distributions'
+// Chromium cover 0.0-5.2% -- the Ubuntu snap keeps 782 FDEs in 52.7M
+// instructions -- and every other binary 36% or more, libffi's
+// CFI-less trampoline table being the lowest, nearly all over 90%.
+#define ARMLINT_FDE_MIN_COVERAGE 20
+
+// Tell the census that the boundaries the scans supply are a stripped
+// ELF binary's FDE starts, whose ranges cover `covered` of its `code`
+// bytes. The print then names that source and its coverage, and below
+// ARMLINT_FDE_MIN_COVERAGE percent prints that line in place of the
+// per-function ones (armlint_census_functions and the rest still
+// count).
+void armlint_census_fde_coverage(armlint_census *census, uint64_t covered,
+                                 uint64_t code);
+
 // LSE atomics found behind the outline-atomics dispatch test (see
 // above): counted here, and in neither the LSE tally nor the ladder.
 size_t armlint_census_lse_dispatched(const armlint_census *census);
