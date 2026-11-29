@@ -60,11 +60,14 @@
 //   mem    address arithmetic and the accesses it feeds: immediate,
 //          unscaled and register offsets, pre- and post-indexing,
 //          pairs, zero stores, extends after loads, store-releases,
-//          literal loads from the pool, V8's cage-base ORR
+//          literal loads from the pool, V8's cage-base ORR, a load's
+//          value copied on
 //   arith  multiplies, divides and shifts by constants, NEG/MVN and
 //          their consumers, CSET/CSETM and theirs, bitfield pairs,
 //          funnels, BFI/BFXIL synthesis, MOV chains feeding logic and
-//          compares, identities, copy chains
+//          compares, identities, copy chains, extensions a widening
+//          multiply or a shifted logical op makes redundant, copies of
+//          a live zero
 //   fp     FMUL + FNEG, constants through general registers, FCSEL,
 //          UMOV of lane 0, vector self-ops, compares with zero, EOR3 and
 //          BCAX, extends and loads before a conversion
@@ -72,7 +75,7 @@
 //   frame  leaf functions left by BR x30 or signed and authenticated
 //          with PAC, and SP moved and put back
 // and all plants any shape of any of them -- a family's shapes counted
-// one by one, 81 in all, each drawn between half and twice as often as
+// one by one, 85 in all, each drawn between half and twice as often as
 // an equal share would, by a weight table a calibration made to raise
 // the rare kinds (shape_weights) -- and tests every finding with a
 // rewrite, reporting by finding name. A finding whose edits touch the
@@ -1107,6 +1110,44 @@ static unsigned reg_besides(unsigned a, unsigned b)
     return r;
 }
 
+// A body register outside the mask, which must leave one free.
+static unsigned reg_outside(unsigned mask)
+{
+    unsigned r = body_reg();
+    while ((mask >> r) & 1u) {
+        r = (r + 1u) % 8u;
+    }
+    return r;
+}
+
+// Up to two instructions between a fold's producer and its consumer
+// that neither read nor write the registers in keep, as the folds' gap
+// rules ask -- and none an extension or load, which would open another
+// candidate over the planted one -- and now and then one that reads or
+// writes one of them, which the fold must refuse.
+static void push_clear_gap(unsigned keep)
+{
+    for (unsigned n = rr(3); n > 0; n--) {
+        unsigned g = reg_outside(keep);
+        unsigned m = reg_outside(keep);
+        unsigned q = reg_outside(keep);
+        unsigned k = reg_outside(~keep & 0xFFu);    // one of keep
+        unsigned imm = rr(4096);
+        unsigned how = rr(16);
+        switch (how) {
+        case 0: push_text("add x%u, x%u, #1", k, k); break;
+        case 1: push_text("eor x%u, x%u, x%u", g, m, k); break;
+        case 2: case 3: case 4: case 5:
+            push_text("eor x%u, x%u, x%u", g, m, q); break;
+        case 6: case 7: case 8: case 9:
+            push_text("add w%u, w%u, #%u", g, m, imm); break;
+        case 10: case 11: case 12:
+            push_text("mov x%u, #%u", g, imm); break;
+        default: push_text("cmp x%u, x%u", m, q); break;
+        }
+    }
+}
+
 // An access through base b at byte offset off: a load into a data
 // register or a store from one (now and then the zero register), of any
 // size and either register file. The assembler picks the scaled or the
@@ -1211,9 +1252,12 @@ static unsigned base_step(const access_kind *k)
 static void plant_mem_shape(unsigned shape);
 
 // mem: the accesses go through registers the plant itself sets up, so
-// its slots past the first are no landing place for a branch.
+// its slots past the first are no landing place for a branch -- unless
+// the plant says otherwise (mem_open), its accesses all through x28.
 // plant_mem_shape's shape 13 is its default.
-#define MEM_SHAPES 17u
+#define MEM_SHAPES 18u
+
+static bool mem_open;
 
 static void plant_mem_at(unsigned shape)
 {
@@ -1221,8 +1265,9 @@ static void plant_mem_at(unsigned shape)
         return;
     }
     int first = nbody;
+    mem_open = false;
     plant_mem_shape(shape);
-    for (int i = first + 1; i < nbody; i++) {
+    for (int i = first + 1; i < nbody && !mem_open; i++) {
         body[i].interior = true;
     }
 }
@@ -1486,6 +1531,57 @@ static void plant_mem_shape(unsigned shape)
         mostly_kill(t);
         break;
     }
+    case 17: {
+        // A load whose value a register copy moves on, the loaded
+        // register then dead -- a spill reload into a temporary and a
+        // parallel move home, as ART leaves them: the load writes the
+        // copy's destination and the copy goes. The destination is now
+        // and then the load's base, which the load reads before it
+        // writes Rt; a W copy of an X-writing load the fold refuses.
+        // Through x28 alone, a branch may land anywhere in it, and the
+        // side-entry gate must refuse one into the gap.
+        static const struct { const char *mnem; char reg; unsigned size; }
+            lk[] = {
+            { "ldr", 'x', 8 }, { "ldr", 'w', 4 }, { "ldrh", 'w', 2 },
+            { "ldrb", 'w', 1 }, { "ldrsw", 'x', 4 }, { "ldrsh", 'w', 2 },
+            { "ldrsh", 'x', 2 }, { "ldrsb", 'w', 1 }, { "ldrsb", 'x', 1 },
+        };
+        unsigned j = rr(9);
+        unsigned how = rr(5);
+        unsigned size = lk[j].size;
+        unsigned base = 28u;
+        char addr[48];
+        if (how <= 1) {
+            snprintf(addr, sizeof(addr), "[x28, #%u]", size * rr(64));
+            mem_open = true;
+        } else if (how == 2) {
+            int off = (int)rr(96) - 48;
+            snprintf(addr, sizeof(addr), "[x28, #%d]", off);
+            mem_open = true;
+        } else if (how == 3) {
+            push_base(b);
+            base = b;
+            snprintf(addr, sizeof(addr), "[x%u, #%u]", b, size * rr(32));
+        } else {
+            unsigned v = 8u * rr(64);
+            bool scaled = rr(2) == 0;
+            unsigned s = size == 1u ? 0u : size == 2u ? 1u : size == 4u ? 2u : 3u;
+            push_text("mov x%u, #%u", i, v);
+            base = i;
+            if (scaled) {
+                snprintf(addr, sizeof(addr), "[x28, x%u, lsl #%u]", i, s);
+            } else {
+                snprintf(addr, sizeof(addr), "[x28, x%u]", i);
+            }
+        }
+        unsigned d = base != 28u && rr(5) == 0 ? base : reg_besides(t, t);
+        bool xcopy = rr(4) != 0;
+        push_text("%s %c%u, %s", lk[j].mnem, lk[j].reg, t, addr);
+        push_clear_gap(1u << t | 1u << d);
+        push_text("mov %c%u, %c%u", xcopy ? 'x' : 'w', d, xcopy ? 'x' : 'w', t);
+        mostly_kill(t);
+        break;
+    }
     default: {
         // A word loaded and converted through a general register.
         bool wide = rr(2) == 0;
@@ -1536,8 +1632,8 @@ static void push_chain(char w, unsigned r, uint64_t v)
     }
 }
 
-// arith's shapes: cases 0..30, its default (31), and 32..33.
-#define ARITH_SHAPES 34u
+// arith's shapes: cases 0..30, its default (31), and 32..36.
+#define ARITH_SHAPES 37u
 
 static void plant_arith_at(unsigned shape)
 {
@@ -2199,6 +2295,195 @@ static void plant_arith_at(unsigned shape)
         }
         if (e != d || k == 3) {
             mostly_kill(d);
+        }
+        break;
+    }
+    case 34: {
+        // An extension of a 32-bit value into a 64-bit multiply --
+        // MUL, MNEG, MADD or MSUB -- whose other operand is a 32-bit
+        // value of the same kind: SMULL/UMULL and their accumulating
+        // forms read the source, and the extension goes (ART's (long) a
+        // * (long) b). The other operand is made first or in the gap, by
+        // an extension, a load, a W write, a shift or a constant; now
+        // and then by one of the other kind or not at all, and now and
+        // then it is the accumulator, which the fold must refuse. Both
+        // operands may be the extension, and the extension in place.
+        static const char *const sprod[] = {
+            "sxtw x%u, w%u", "sxth x%u, w%u", "sxtb x%u, w%u",
+            "asr x%u, x%u, #%u", "ldrsw x%u, [x28, #%u]",
+            "ldrsh x%u, [x28, #%u]", "mov x%u, #%d",
+        };
+        static const char *const uprod[] = {
+            "mov w%u, w%u", "add w%u, w%u, w%u", "uxth w%u, w%u",
+            "lsr x%u, x%u, #%u", "ldr w%u, [x28, #%u]",
+            "ldrh w%u, [x28, #%u]", "mov x%u, #%d",
+        };
+        static const char *const mul[] = { "mul", "mneg", "madd", "msub" };
+        bool sgn = rr(2) == 0;
+        unsigned e = a;
+        unsigned s = rr(4) == 0 ? e : b;
+        unsigned o = rr(6) == 0 ? e : c;
+        unsigned how = rr(16);          // 0..13 a producer, else none
+        bool kind = rr(8) == 0 ? !sgn : sgn;   // of the other kind
+        bool before = rr(3) != 0;
+        unsigned p = reg_outside(1u << e);
+        unsigned q = reg_outside(1u << e);
+        unsigned off = 4u * rr(64);
+        unsigned sh = 32u + rr(32);
+        int k = rr(2) == 0 ? (int)rr(48) : -(int)rr(48);
+        unsigned j = rr(4);
+        bool e_first = rr(2) == 0;
+        unsigned acc = rr(8) == 0 ? e : reg_besides(e, e);
+        unsigned dd = rr(3) == 0 ? e : reg_besides(e, e);
+        char prod[64] = "";
+        if (o != e && how < 14) {
+            unsigned f = how % 7u;
+            const char *fmt = kind ? sprod[f] : uprod[f];
+            if (f == 1u && !kind) {
+                snprintf(prod, sizeof(prod), fmt, o, p, q);
+            } else if (f == 3u) {
+                snprintf(prod, sizeof(prod), fmt, o, p, sh);
+            } else if (f == 4u || f == 5u) {
+                snprintf(prod, sizeof(prod), fmt, o, f == 5u ? off / 2u : off);
+            } else if (f == 6u) {
+                snprintf(prod, sizeof(prod), fmt, o, kind ? k : (int)rr(0x10000));
+            } else {
+                snprintf(prod, sizeof(prod), fmt, o, p);
+            }
+        }
+        if (before && prod[0] != '\0') {
+            push_text("%s", prod);
+        }
+        if (sgn) {
+            push_text("sxtw x%u, w%u", e, s);
+        } else if (rr(2) == 0) {
+            push_text("mov w%u, w%u", e, s);
+        } else {
+            push_text("ubfx x%u, x%u, #0, #32", e, s);
+        }
+        if (!before && prod[0] != '\0') {
+            push_text("%s", prod);
+        }
+        push_clear_gap(1u << e | 1u << s | 1u << o);
+        unsigned n1 = e_first ? e : o, n2 = e_first ? o : e;
+        if (j < 2) {
+            push_text("%s x%u, x%u, x%u", mul[j], dd, n1, n2);
+        } else {
+            push_text("%s x%u, x%u, x%u, x%u", mul[j], dd, n1, n2, acc);
+        }
+        if (dd != e) {
+            mostly_kill(e);
+        }
+        break;
+    }
+    case 35: {
+        // An extension and a logical op whose LSL shifts every bit the
+        // extension made out of its Rm: the op reads the source, and the
+        // extension goes. Kotlin's packInts in ART is the first form:
+        //   sxtw x0, w0 ; sxtw x1, w2 ; and x1, x1, #0xffffffff ;
+        //   orr x0, x1, x0, lsl #32
+        // The op's width is the extension's or not, and now and then
+        // its shift leaves an extended bit in, which the fold must
+        // refuse. A live extension leaves the op alone rewritten.
+        static const struct { const char *mnem; char reg; unsigned bits; }
+            ext[] = {
+            { "sxtb", 'w', 8 }, { "sxth", 'w', 16 }, { "uxtb", 'w', 8 },
+            { "uxth", 'w', 16 }, { "sxtb", 'x', 8 }, { "sxth", 'x', 16 },
+            { "sxtw", 'x', 32 }, { "ubfx", 'w', 0 }, { "sbfx", 'x', 0 },
+            { "ubfx", 'x', 0 },
+        };
+        static const char *const lop[] = {
+            "and", "orr", "eor", "ands", "bic", "orn", "eon", "bics",
+        };
+        unsigned e = a;
+        unsigned s = rr(4) == 0 ? e : b;
+        bool pack = rr(4) == 0;
+        unsigned j = pack ? 6u : rr(10);
+        unsigned bits = ext[j].bits;
+        unsigned ew = ext[j].reg == 'x' ? 64u : 32u;
+        if (bits == 0) {
+            bits = 1u + rr(ew - 1u);
+        }
+        bool cx = rr(2) == 0;
+        unsigned cw = cx ? 64u : 32u;
+        unsigned lo = bits >= cw ? 1u : cw - bits;
+        unsigned how = rr(16);
+        unsigned under = rr(2) == 0 ? 0u : rr(lo > 4u ? 4u : lo);
+        unsigned lsl;
+        if (how < 3u && lo > under + 1u) {
+            // Just short: an extended bit left in, or a few.
+            lsl = lo - 1u - under;
+        } else if (how == 3u) {
+            lsl = 1u + rr(cw - 1u);
+        } else {
+            lsl = lo + rr(cw - lo);
+        }
+        bool wide = rr(2) == 0;
+        unsigned woff = 8u * rr(64);
+        unsigned op = rr(8);
+        bool zr = rr(8) == 0;
+        unsigned n = reg_besides(e, e);
+        unsigned g = reg_besides(e, s);
+        unsigned dd = rr(3) != 0 ? e : reg_besides(e, e);
+        if (wide) {
+            // A source of random bits, not the edges the registers lean
+            // on, whose extension changes it: a fold that keeps an
+            // extended bit then reads a different one.
+            push_text("ldr x%u, [x28, #%u]", s, woff);
+        }
+        if (ext[j].mnem[1] == 'b') {    // ubfx/sbfx #0
+            push_text("%s %c%u, %c%u, #0, #%u", ext[j].mnem, ext[j].reg, e,
+                      ext[j].reg, s, bits);
+        } else {
+            push_text("%s %c%u, w%u", ext[j].mnem, ext[j].reg, e, s);
+        }
+        char rn[8];
+        if (pack) {
+            // The other half extended and masked in the gap.
+            n = g;
+            push_text("sxtw x%u, w%u", n, reg_besides(e, n));
+            push_text("and x%u, x%u, #0xffffffff", n, n);
+            cx = true;
+            lsl = 32u;
+            op = 1u;
+            zr = false;
+            dd = rr(4) != 0 ? e : n;
+        } else {
+            push_clear_gap(1u << e | 1u << s | 1u << n);
+        }
+        char c_reg = cx ? 'x' : 'w';
+        if (zr) {
+            snprintf(rn, sizeof(rn), "%czr", c_reg);
+        } else {
+            snprintf(rn, sizeof(rn), "%c%u", c_reg, n);
+        }
+        push_text("%s %c%u, %s, %c%u, lsl #%u", lop[op], c_reg, dd, rn, c_reg,
+                  e, lsl);
+        if (dd != e) {
+            mostly_kill(e);
+        }
+        break;
+    }
+    case 36: {
+        // A zero made by MOV #0 and copied to another register while it
+        // stays live -- one of ART's parallel moves, the zero another
+        // argument: the copy reads ZR, and the MOV stays. Now and then
+        // the zero dies or is read again, or comes as a MOVZ + MOVK
+        // chain, or the copy is of another width.
+        char cw = rr(4) == 0 ? (x ? 'w' : 'x') : w;
+        unsigned e = reg_besides(a, a);
+        unsigned after = rr(8);
+        if (rr(8) == 0) {
+            push_text("movz %c%u, #0", w, a);
+            push_text("movk %c%u, #0, lsl #16", w, a);
+        } else {
+            push_text("mov %c%u, #0", w, a);
+        }
+        push_text("mov %c%u, %c%u", cw, e, cw, a);
+        if (after == 0) {
+            push_text("mov x%u, #%u", a, 0xD1Eu + rr(16));
+        } else if (after == 1) {
+            push_text("add x%u, x%u, x%u", c, c, a);
         }
         break;
     }
@@ -4237,16 +4522,17 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 106, 120, 50, 50, 150, 50, 50, 50, 50, 50, 105, 50,
-    // mem 0..16
-    50, 186, 200, 192, 82, 64, 200, 50, 62, 130, 56, 114,
-    200, 67, 50, 50, 50,
-    // arith 0..33
-    198, 200, 101, 104, 200, 148, 125, 50, 100, 200, 200, 200,
-    103, 200, 50, 200, 200, 116, 179, 178, 169, 171, 139, 50,
-    108, 50, 104, 50, 50, 128, 50, 50, 106, 50,
+    50, 113, 121, 50, 50, 161, 50, 50, 50, 50, 50, 110, 51,
+    // mem 0..17
+    50, 194, 200, 195, 71, 67, 200, 50, 62, 138, 59, 119,
+    200, 69, 50, 50, 50, 67,
+    // arith 0..36
+    200, 200, 108, 109, 200, 158, 134, 52, 105, 200, 200, 200,
+    109, 200, 50, 200, 200, 116, 189, 183, 168, 170, 142, 50,
+    119, 50, 109, 50, 50, 139, 50, 50, 111, 50, 62, 54,
+    60,
     // fp 0..9
-    64, 76, 50, 102, 50, 50, 128, 65, 50, 50,
+    66, 79, 50, 106, 50, 50, 136, 67, 50, 50,
     // lse 0..2
     50, 50, 50,
     // frame 0..3
