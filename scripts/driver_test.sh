@@ -415,8 +415,9 @@ expect '^BTI: relocatable object; no BTI in the property note and no BTI landing
 # the first N, ssp imports __stack_chk_fail through a BTI-padded PLT
 # entry and adds f_ssp, which calls it behind GCC's canary test,
 # needed=A,B, runpath=P and soname=S write a .dynamic with those
-# DT_NEEDED, DT_RUNPATH and DT_SONAME entries, and machine=N sets
-# e_machine.
+# DT_NEEDED, DT_RUNPATH and DT_SONAME entries, machine=N sets
+# e_machine, and static drops the PT_INTERP (the program header that
+# remains is a PT_NULL).
 cat >"$T/mkelf.py" <<'EOF'
 import struct, sys
 
@@ -425,6 +426,7 @@ pads = sys.argv[3].split(",")   # entry,init,export,got,plt,ifunc,rel,label,relr
 opts = sys.argv[4:]
 extra = sum(int(o[6:]) for o in opts if o.startswith("extra="))
 go, strip, ssp = "go" in opts, "strip" in opts, "ssp" in opts
+static = "static" in opts
 fdes = next((int(o[5:]) for o in opts if o.startswith("fdes=")), None)
 needed = next((o[7:].split(",") for o in opts if o.startswith("needed=")), [])
 runpath = next((o[8:] for o in opts if o.startswith("runpath=")), None)
@@ -611,7 +613,8 @@ for i, sec in enumerate(secs):
 ehdr = (b"\x7fELF" + bytes([2, 1, 1, 0]) + b"\0" * 8
         + struct.pack("<HHIQQQIHHHHHH", 3, machine, 1, addr["f_entry"], 64, shoff,
                       0, 64, 56, 1, 64, len(secs) + 1, s_shstrtab))
-phdr = struct.pack("<IIQQQQQQ", 3, 4, layout[s_interp - 1], vaddr(s_interp),
+phdr = struct.pack("<IIQQQQQQ", 0 if static else 3, 4, layout[s_interp - 1],
+                   vaddr(s_interp),
                    vaddr(s_interp), len(interp), len(interp), 1)
 body[0:64 + 56] = ehdr + phdr
 open(out, "wb").write(bytes(body) + shdrs)
@@ -740,12 +743,24 @@ if command -v python3 >/dev/null 2>&1; then
         needed=libalias.so,libback.so
     mkelf libs/libback.so 0x7 n,n,n,n,n,n,n,n,n soname=libback.so \
         needed=libcyc.so.1,libalias.so.2
-    mkelf libs/libalias.so 0x3 n,n,n,n,n,n,n,n,n soname=libalias.so.2
+    mkelf libs/libalias.so 0x2 n,n,n,n,n,n,n,n,n soname=libalias.so.2
     run 0 -b -v -L libs libs/libcyc.so.1
     expect '^Libraries: 3 loaded, all found under the library path$'
-    expect '^GCS: 1 of the 4 objects, itself included, '
     reject '^  libcyc\.so\.1 =>'
     reject '^  libalias\.so\.2 =>'
+    # The lines agree in number: one object lacks, and an object that
+    # is the only one found, or the only one at all, is that.
+    expect '^GCS: 1 of the 4 objects, itself included, lacks the GCS marker, which keeps GCS off for a process that maps it: libalias\.so$'
+    expect '^BTI: 1 of the 4 objects, itself included, lacks the BTI marker and is mapped without PROT_BTI: libalias\.so$'
+    run 0 -b -L other libs/libcyc.so.1
+    expect '^Libraries: 3 loaded, none found under the library path; missing: ld-linux-aarch64\.so\.1, libalias\.so, libback\.so$'
+    expect '^GCS: the only object found, itself, carries the GCS marker$'
+    expect '^BTI: the only object found, itself, carries the BTI marker$'
+    mkelf static.so 0x3 c,c,c,c,c,c,c,n,c static
+    run 0 -b -L libs static.so
+    expect '^Libraries: none loaded$'
+    expect '^GCS: the only object, itself, lacks the GCS marker, which keeps GCS off for a process that maps it$'
+    expect '^BTI: the only object, itself, carries the BTI marker$'
     run 0 -b prog.so
     reject '^Libraries'
     run 2 -L libs prog.so

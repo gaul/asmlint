@@ -1290,25 +1290,35 @@ static bool lib_load(struct lib_walk *w, const char *name, size_t needer)
     return true;
 }
 
-// One closure line: how many of the objects lack bit, and which.
+// One closure line: how many of the objects lack bit, and which. one
+// and many follow "lacks the marker" and "lack the marker": what
+// that means for one object and for several.
 static void print_lacking(const char *label, const char *self,
                           uint32_t self_feat, const struct loaded_lib *libs,
                           size_t n, size_t found, uint32_t bit,
-                          const char *consequence)
+                          const char *one, const char *many)
 {
-    const char *objects = found == n ? "objects" : "objects found";
+    const char *objects = found == n ? "" : " found";
     size_t lacking = (self_feat & bit) == 0;
     for (size_t i = 0; i < n; i++) {
         lacking += libs[i].path != NULL && (libs[i].feat & bit) == 0;
     }
-    if (lacking == 0) {
-        printf("%s: all %zu %s, itself included, carry the %s marker\n",
-            label, found + 1, objects, label);
+    if (found == 0) {
+        // A static program, ld.so, or a program none of whose
+        // libraries were found: its own marker is the whole answer.
+        printf("%s: the only object%s, itself, %s the %s marker%s\n",
+            label, objects, lacking == 0 ? "carries" : "lacks", label,
+            lacking == 0 ? "" : one);
         return;
     }
-    printf("%s: %zu of the %zu %s, itself included, lack the %s "
-        "marker, %s:", label, lacking, found + 1, objects, label,
-        consequence);
+    if (lacking == 0) {
+        printf("%s: all %zu objects%s, itself included, carry the %s "
+            "marker\n", label, found + 1, objects, label);
+        return;
+    }
+    printf("%s: %zu of the %zu objects%s, itself included, %s the %s "
+        "marker%s:", label, lacking, found + 1, objects,
+        lacking == 1 ? "lacks" : "lack", label, lacking == 1 ? one : many);
     const char *sep = " ";
     if ((self_feat & bit) == 0) {
         printf("%s%s (itself)", sep, self);
@@ -1357,19 +1367,23 @@ static bool report_libraries(FILE *f, const char *path, uint64_t file_size,
     if (ok) {
         const char *self = strrchr(path, '/');
         self = self != NULL ? self + 1 : path;
-        printf("Libraries: %zu loaded, %s found under the library path",
-            n, found == n ? "all" : "not all");
-        if (found < n) {
-            printf("; missing:");
-            const char *sep = " ";
-            for (size_t i = 0; i < n; i++) {
-                if (libs[i].path == NULL) {
-                    printf("%s%s", sep, libs[i].name);
-                    sep = ", ";
+        if (n == 0) {
+            printf("Libraries: none loaded\n");
+        } else {
+            printf("Libraries: %zu loaded, %s found under the library path",
+                n, found == n ? "all" : found == 0 ? "none" : "not all");
+            if (found < n) {
+                printf("; missing:");
+                const char *sep = " ";
+                for (size_t i = 0; i < n; i++) {
+                    if (libs[i].path == NULL) {
+                        printf("%s%s", sep, libs[i].name);
+                        sep = ", ";
+                    }
                 }
             }
+            printf("\n");
         }
-        printf("\n");
         if (verbose) {
             for (size_t i = 0; i < n; i++) {
                 uint32_t b = libs[i].feat;
@@ -1388,10 +1402,12 @@ static bool report_libraries(FILE *f, const char *path, uint64_t file_size,
         }
         print_lacking("GCS", self, feat, libs, n, found,
                       GNU_PROPERTY_AARCH64_FEATURE_1_GCS,
-                      "which keeps GCS off for a process that maps them");
+                      ", which keeps GCS off for a process that maps it",
+                      ", which keeps GCS off for a process that maps them");
         print_lacking("BTI", self, feat, libs, n, found,
                       GNU_PROPERTY_AARCH64_FEATURE_1_BTI,
-                      "each mapped without PROT_BTI");
+                      " and is mapped without PROT_BTI",
+                      ", each mapped without PROT_BTI");
     }
     for (size_t i = 0; i < n; i++) {
         free(libs[i].name);
