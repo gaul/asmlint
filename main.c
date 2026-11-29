@@ -866,7 +866,10 @@ static const char *bti_sym_name(const Elf64_Sym *dynsym, size_t ndynsym,
 // inputs, so one object built without -mbranch-protection silently
 // disarms the whole binary), one finding, with the per-target detail
 // behind -v; no declaration and no pads -- not a BTI binary, no
-// findings. Returns the finding count, or -1 on tool failure.
+// findings. Pads at the targets with few in the functions -- startup
+// objects built for BTI linked into code that was not -- and a Go
+// program are not BTI binaries either (see the verdict below).
+// Returns the finding count, or -1 on tool failure.
 static int check_elf_bti(FILE *f, const char *path, uint64_t file_size,
                          bool verbose)
 {
@@ -901,6 +904,9 @@ static int check_elf_bti(FILE *f, const char *path, uint64_t file_size,
     uint64_t *fentry = NULL;
     size_t nfentry = 0;
     size_t fentry_cap = 0;
+    uint64_t *funcs = NULL;     // the function starts, for the pad share
+    size_t nfuncs = 0;
+    size_t funcs_cap = 0;
 
     Elf64_Shdr *sh = malloc(shnum * sizeof(*sh));
     if (sh == NULL
@@ -970,6 +976,8 @@ static int check_elf_bti(FILE *f, const char *path, uint64_t file_size,
                     && syms[s].st_value != 0) {
                 oom |= !u64_push(&fentry, &nfentry, &fentry_cap,
                     syms[s].st_value);
+                oom |= !u64_push(&funcs, &nfuncs, &funcs_cap,
+                    syms[s].st_value);
             }
         }
         free(syms);
@@ -984,6 +992,32 @@ static int check_elf_bti(FILE *f, const char *path, uint64_t file_size,
     }
     if (nfentry != 0) {
         qsort(fentry, nfentry, sizeof(*fentry), u64_cmp);
+    }
+    // The function starts the verdicts below weigh the pads against:
+    // .symtab's functions, else the FDEs' (a stripped binary), else
+    // the exports.
+    if (nfuncs == 0 && !oom) {
+        oom |= !elf_fde_starts(f, sh, shnum, shstr, shstrsize, file_size,
+                               &funcs, &nfuncs);
+    }
+    for (size_t s = 1; s < ndynsym && nfuncs == 0 && !oom; ++s) {
+        unsigned st = dynsym[s].st_info & 0xfu;
+        if ((st == STT_FUNC || st == STT_GNU_IFUNC)
+                && dynsym[s].st_shndx != SHN_UNDEF && dynsym[s].st_value != 0) {
+            oom |= !u64_push(&funcs, &nfuncs, &funcs_cap, dynsym[s].st_value);
+        }
+    }
+    nfuncs = sort_unique_u64(funcs, nfuncs);
+    // A Go program: its linker writes .go.buildinfo (and the build ID
+    // note) into every binary.
+    bool go = false;
+    for (uint64_t i = 0; i < shnum && shstr != NULL; ++i) {
+        if (sh[i].sh_name < shstrsize
+                && (strcmp(shstr + sh[i].sh_name, ".go.buildinfo") == 0
+                    || strcmp(shstr + sh[i].sh_name,
+                              ".note.go.buildid") == 0)) {
+            go = true;
+        }
     }
 
     // The entry point is an indirect branch target only for a program
@@ -1230,6 +1264,46 @@ static int check_elf_bti(FILE *f, const char *path, uint64_t file_size,
         }
     }
 
+    // How much of the code itself has landing pads: the function starts
+    // that begin with one a call may land on.
+    size_t padded_funcs = 0;
+    size_t counted_funcs = 0;
+    uint64_t fsec = shnum;
+    for (size_t k = 0; k < nfuncs; ++k) {
+        uint64_t va = funcs[k];
+        if (fsec >= shnum || va < sh[fsec].sh_addr
+                || va - sh[fsec].sh_addr >= sh[fsec].sh_size) {
+            fsec = shnum;
+            for (uint64_t i = 0; i < shnum; ++i) {
+                if (exec_bufs[i] != NULL && va >= sh[i].sh_addr
+                        && va - sh[i].sh_addr < sh[i].sh_size) {
+                    fsec = i;
+                    break;
+                }
+            }
+            if (fsec == shnum) {
+                continue;
+            }
+        }
+        counted_funcs++;
+        padded_funcs += (armlint_bti_landing(exec_bufs[fsec],
+            sh[fsec].sh_size, va - sh[fsec].sh_addr) & ARMLINT_BTI_CALL) != 0;
+    }
+    // Pads at some targets do not make a lost annotation when the code
+    // never had them: the C startup files (crt1.o's _start, crti.o's
+    // .init and .fini, crtbegin.o's frame_dummy) and the static
+    // runtime pieces (libgcc's outline-atomics and CPU-feature
+    // constructors) arrive built for BTI in every link a BTI-built
+    // distribution makes, so a Rust program's entry point and init
+    // arrays have pads its own code lacks. On Fedora 45 and Ubuntu
+    // 26.10 such programs carry pads at under 2% of their functions,
+    // and C code whose note was lost at 58% or more (13% in a libnode
+    // whose V8 was built without); the verdict splits at 10%. A Go
+    // program's own code has no FDEs, so in a stripped one the
+    // functions counted are its C's: it is recognized by its section
+    // instead, the Go toolchain emitting no landing pads.
+    bool sparse = counted_funcs > 0 && padded_funcs * 10 < counted_funcs;
+    bool lost = !bti && checked != 0 && misses < checked && !go && !sparse;
     if (checked == 0) {
         printf("BTI: no indirect branch targets evidenced; nothing to check\n");
         rc = 0;
@@ -1244,7 +1318,7 @@ static int check_elf_bti(FILE *f, const char *path, uint64_t file_size,
                 wrong != 0 ? ", some carrying a BTI j" : "");
         }
         rc = (int)misses;
-    } else if (misses < checked) {
+    } else if (lost) {
         printf("BTI: no BTI in the property note, but %zu of %zu indirect "
             "branch targets begin with a BTI c (BTI annotation lost at "
             "link?)\n", checked - misses, checked);
@@ -1253,6 +1327,19 @@ static int check_elf_bti(FILE *f, const char *path, uint64_t file_size,
                 misses);
         }
         rc = (int)misses + 1;
+    } else if (misses < checked && go) {
+        printf("BTI: no BTI in the property note; %zu of %zu indirect "
+            "branch targets begin with a BTI c, in the C linked into a Go "
+            "program, whose own code has none (Go emits no landing pads); "
+            "not a BTI binary\n", checked - misses, checked);
+        rc = 0;
+    } else if (misses < checked) {
+        printf("BTI: no BTI in the property note; %zu of %zu indirect "
+            "branch targets begin with a BTI c, but only %zu of %zu "
+            "functions do -- startup or runtime objects built for BTI, "
+            "linked into code that was not; not a BTI binary\n",
+            checked - misses, checked, padded_funcs, counted_funcs);
+        rc = 0;
     } else {
         printf("BTI: no BTI in the property note and no BTI landing pads; "
             "not a BTI binary\n");
@@ -1279,7 +1366,7 @@ static int check_elf_bti(FILE *f, const char *path, uint64_t file_size,
     } else if (pac) {
         printf("PAC: pac-ret declared without BTI (pac-ret-only asm in the "
             "link, or -mbranch-protection=pac-ret?)\n");
-    } else if (checked != 0 && misses < checked) {
+    } else if (lost) {
         printf("PAC: no pac-ret in the property note\n");
     }
     if (gcs) {
@@ -1294,6 +1381,7 @@ out:
     }
     free(exec_bufs);
     free(fentry);
+    free(funcs);
     free(dynstr);
     free(dynsym);
     free(shstr);

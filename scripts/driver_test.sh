@@ -318,9 +318,9 @@ reject 'relocated words? excluded' "a relocation-free object masks nothing"
 # to a bare label (address-taken only, which must not count), a
 # packed RELR slot, and a GNU property note when asked for. The pad
 # letters are c, j, jc, p (paciasp) and n (none). Options after the
-# pads: extra=N adds N more functions without a pad, and strip drops
-# .symtab for an .eh_frame with one FDE per function (the bare label
-# has none).
+# pads: extra=N adds N more functions without a pad, go a
+# .go.buildinfo section, and strip drops .symtab for an .eh_frame with
+# one FDE per function (the bare label has none).
 cat >"$T/mkelf.py" <<'EOF'
 import struct, sys
 
@@ -328,7 +328,7 @@ out, note = sys.argv[1], sys.argv[2]
 pads = sys.argv[3].split(",")   # entry,init,export,got,plt,ifunc,rel,label,relr
 opts = sys.argv[4:]
 extra = sum(int(o[6:]) for o in opts if o.startswith("extra="))
-strip = "strip" in opts
+go, strip = "go" in opts, "strip" in opts
 PAD = {"c": 0xd503245f, "j": 0xd503249f, "jc": 0xd50324df,
        "p": 0xd503233f, "n": 0xd503201f}
 RET = 0xd65f03c0
@@ -373,6 +373,8 @@ if note != "none":
     desc = struct.pack("<IIII", 0xc0000000, 4, int(note, 0), 0)
     notedata = struct.pack("<III", 4, len(desc), 5) + b"GNU\0" + desc
     s_note = add(".note.gnu.property", 7, 2, len(notedata), align=8)
+if go:
+    s_go = add(".go.buildinfo", 1, 3, 16, align=16)
 if strip:
     # One CIE ("zR", FDE pointers pcrel|sdata4) and a 20-byte FDE per
     # function, then the zero terminator.
@@ -426,6 +428,8 @@ payload = {
 }
 if notedata:
     payload[s_note] = notedata
+if go:
+    payload[s_go] = b"\0" * 16
 if strip:
     eh = vaddr(s_eh)
     blob = struct.pack("<II", 16, 0) + bytes([1]) + b"zR\0" + bytes(
@@ -487,6 +491,21 @@ if command -v python3 >/dev/null 2>&1; then
     run 1 -b lost.so
     expect '^BTI: no BTI in the property note, but 8 of 8 indirect branch targets begin with a BTI c \(BTI annotation lost at link\?\)$'
     expect '^PAC: no pac-ret in the property note$'
+    # Pads at the startup targets alone -- the entry point and the init
+    # array, as crt1.o and crtbegin.o bring them to a Rust program --
+    # and at 2 of 38 functions: not a BTI binary, and no finding. The
+    # same from the FDEs of a stripped object, and from a Go program
+    # however many of its (C) functions have pads.
+    mkelf sparse.so none c,c,n,n,n,n,n,n,n extra=30
+    run 0 -b sparse.so
+    expect '^BTI: no BTI in the property note; 2 of 8 indirect branch targets begin with a BTI c, but only 2 of 38 functions do -- startup or runtime objects built for BTI, linked into code that was not; not a BTI binary$'
+    reject '^PAC:'
+    mkelf sparse_stripped.so none c,c,n,n,n,n,n,n,n extra=30 strip
+    run 0 -b sparse_stripped.so
+    expect 'but only 2 of 38 functions do'
+    mkelf go.so none c,c,c,c,c,c,c,n,c go
+    run 0 -b go.so
+    expect '^BTI: no BTI in the property note; 8 of 8 indirect branch targets begin with a BTI c, in the C linked into a Go program, whose own code has none \(Go emits no landing pads\); not a BTI binary$'
     # Neither: not a BTI binary, nothing to hold it to.
     mkelf none.so none n,n,n,n,n,n,n,n,n
     run 0 -b none.so

@@ -767,6 +767,30 @@ Four verdicts, reconciling the pads against the note:
 * no declaration, no pads -- not a BTI binary; nothing to hold it
   to, no findings.
 
+Pads at the targets alone do not make the third verdict. A
+distribution built for BTI ships its C startup files (`_start`,
+`.init`/`.fini`, `frame_dummy`) and static runtime pieces (libgcc's
+outline-atomics and CPU-feature constructors) with pads, and links
+them into everything, so a Rust program's entry point and init
+arrays have pads that its own code never had. `-b` therefore also
+counts the functions -- from `.symtab`, else from the FDEs in
+`.eh_frame` (a stripped binary), else the exports -- that begin with
+a pad a call admits. Where fewer than 10% do, the verdict is not a BTI
+binary, with both counts, and no finding:
+
+```
+BTI: no BTI in the property note; 7 of 8 indirect branch targets begin with a BTI c, but only 28 of 5152 functions do -- startup or runtime objects built for BTI, linked into code that was not; not a BTI binary
+```
+
+On Fedora 45 and Ubuntu 26.10 the split is wide: the Rust programs,
+Ubuntu's clang-built libxul and its perf have pads at under 2% of
+their functions, and every C binary whose note was really lost has
+them at 58% or more (13% in Ubuntu's libnode, whose V8 was built
+without). A Go program is recognized by its `.go.buildinfo`: Go code
+has no landing pads and no FDEs, so a stripped one's function count
+covers only the C it links, and the verdict is again not a BTI
+binary.
+
 The same word carries the pac-ret and GCS bits, so `-b` reports them
 in the same pass: `-mbranch-protection=standard` emits BTI and
 pac-ret together, and an asymmetric declaration earns a line. Those
