@@ -80,5 +80,21 @@ _main:
     movk    x16, #2, lsl #16
     mov     x16, #3
     stp     x3, x16, [x0]
+    ret
+
+    // 11) GCC's stack-protector clears: the prologue's and the
+    //     epilogue's, each wiping the guard from the register that
+    //     carried it, stay even where the next write makes them dead.
+    ldr     x1, [x0]
+    str     x1, [sp, #40]
+    mov     x1, #0
+    mov     w1, #0x28
+    str     w1, [x0]
+    ldr     x2, [sp, #40]
+    ldr     x3, [x1]
+    subs    x2, x2, x3
+    mov     x3, #0
+    mov     x3, #5
+    str     x3, [x0]
 9:
     ret

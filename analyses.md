@@ -2645,7 +2645,19 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   RegExp 36, Other 23. go 80; rustc 3, clang 3, libcrypto 2 (OpenSSL's
   AES-XTS perlasm: `mov w6, w5 ; ld1 ; subs ; add w6, w5, #2`). About
   3% more scan time.
-* **Verification.** `test_dead_write` (22 word-level cases and the
+* **GCC's stack-protector clear stays.** GCC's canary templates end by
+  wiping the guard from the register that carried it -- `ldr xN,
+  <guard> ; str xN, [sp, #slot] ; mov xN, #0` in the prologue, `ldr
+  xN, <guard> ; subs xA, xA, xN ; mov xN, #0` before the epilogue's
+  `b.ne` -- so that no later spill or core dump holds it. The
+  prologue's clear is usually dead, the register being the next
+  statement's scratch, and deleting it would undo what
+  `-fstack-protector` asked for, so the three adjacent words exclude
+  the MOV. On Fedora 45 that MOV was 80,004 findings, 6.8% of all in
+  its linked binaries and 91% of this check's (87,471 to 7,467); on
+  Ubuntu 26.10 57,892 (64,013 to 6,121). Every dead write in Fedora's
+  bash (99) and git (911) was one.
+* **Verification.** `test_dead_write` (27 word-level cases and the
   window at 15 and 16), `fixtures/dead_write.s`, and `tools/rwfuzz
   dead`, which plants a write, a gap and an overwrite that may or may
   not read it first: 100,000 programs, 420,845 deletions executed, 0

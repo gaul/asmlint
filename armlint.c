@@ -14169,6 +14169,38 @@ static bool dw_ends_scan(uint32_t op)
              || (op & 0xFFFFF01Fu) == 0xD503301Fu);
 }
 
+// Whether the MOV #0 at offset is GCC's stack-protector clear, which
+// wipes the guard value from the register that carried it so that no
+// later code, spill or core dump finds it there. Both of GCC's
+// sequences are one RTL insn printed from a fixed template, so the
+// three words are adjacent:
+//   ldr xN, <guard> ; str xN, <canary slot>  ; mov xN, #0   (set)
+//   ldr xN, <guard> ; subs xA, xA, xN        ; mov xN, #0   (test)
+// The guard load and the slot store may be either offset form; the
+// width is the pointer's, X, or W under ILP32. The clear is often
+// dead -- the set's register is the next statement's scratch -- but
+// deleting it would leave the guard in a register, which is what
+// -fstack-protector asked the compiler not to do.
+static bool gcc_ssp_clear(const armlint_state *state, size_t offset,
+                          uint32_t op)
+{
+    if ((op & 0x7FFFFFE0u) != 0x52800000u || state->buf == NULL
+            || offset < 8u || offset + 4u > state->buf_len) {
+        return false;
+    }
+    uint32_t n = op & 0x1Fu;
+    uint32_t sz = op & 0x80000000u ? 0x40000000u : 0u;  // X: size 11
+    uint32_t prev = buf_word_at(state->buf, offset - 4u);
+    uint32_t load = buf_word_at(state->buf, offset - 8u);
+    bool ldr = (load & 0xFFC0001Fu) == (0xB9400000u | sz | n)
+        || (load & 0xFFE00C1Fu) == (0xB8400000u | sz | n);
+    bool str = (prev & 0xFFC0001Fu) == (0xB9000000u | sz | n)
+        || (prev & 0xFFE00C1Fu) == (0xB8000000u | sz | n);
+    bool subs = (prev & 0xFFFFFC00u) == ((op & 0x80000000u) | 0x6B000000u
+                                         | n << 16);
+    return ldr && (str || subs);
+}
+
 // Detect a pure register write overwritten before any read; see
 // armlint.h.
 bool check_dead_write(armlint_state *state, const cs_insn *insn,
@@ -14245,9 +14277,11 @@ bool check_dead_write(armlint_state *state, const cs_insn *insn,
     // Open: a pure GPR write -- not SP, and not x29/x30 (the frame
     // record, which a signal-time unwinder or profiler reads between any
     // two instructions); not a flag setter (its flags would need their
-    // own proof), not a recompute (the other check's), and not a
-    // move-wide instruction that may be a JIT's patch site.
-    if (p != NULL && p->out < 29u && !p->sets_flags && !same && !p->movk) {
+    // own proof), not a recompute (the other check's), not a move-wide
+    // instruction that may be a JIT's patch site, and not GCC's
+    // stack-protector clear.
+    if (p != NULL && p->out < 29u && !p->sets_flags && !same && !p->movk
+            && !gcc_ssp_clear(state, offset, op)) {
         bool patch = false;
         if (p->move_wide && state->buf != NULL
                 && offset + 8u <= state->buf_len) {

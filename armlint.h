@@ -1734,8 +1734,11 @@ bool check_value_recompute(armlint_state *state, const cs_insn *insn,
 // write of x29 or x30 (the frame record: an asynchronous unwinder or
 // profiler reads it between any two instructions, and gc's prologue
 // sets x29 twice on purpose), a MOVK or the MOVZ/MOVN its next word
-// continues (a JIT's patch site), and a recompute of the value the
-// register already holds (check_value_recompute deletes that one).
+// continues (a JIT's patch site), a recompute of the value the
+// register already holds (check_value_recompute deletes that one), and
+// GCC's stack-protector clear -- the MOV #0 its canary templates end
+// with (ldr xN, <guard> ; str xN, <slot> | subs xA, xA, xN ;
+// mov xN, #0), which wipes the guard from the register on purpose.
 // The scan behind it is the forward register-liveness scan the
 // deferred folds use, per register: a read keeps the value live, an
 // overwrite that does not read it proves it dead, and anything that

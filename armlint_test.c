@@ -10251,7 +10251,7 @@ static void test_dead_write(void)
 {
     char detail[ARMLINT_FINDING_DETAIL_LEN];
     static const struct {
-        uint32_t words[4];
+        uint32_t words[5];
         unsigned n;
         int expect;
         const char *detail;
@@ -10302,6 +10302,21 @@ static void test_dead_write(void)
         // the producer (mov x3, #7 ; str x3 ; mov x3, #7 ; mov x3, #8).
         { { 0x91032324u, 0xF85D03A2u, 0x91032324u }, 3, 0, NULL },
         { { 0xD28000E3u, 0xF9000003u, 0xD28000E3u, 0xD2800103u }, 4, 0, NULL },
+        // GCC's stack-protector clears, dead or not, stay: the set
+        // (ldr x1, [x0] ; str x1, [sp, #40] ; mov x1, #0 ; mov w1,
+        // #0x28) and the test (ldr x2, [sp, #40] ; ldr x3, [x1] ;
+        // subs x2, x2, x3 ; mov x3, #0 ; mov x3, #5), and the set's
+        // ILP32 form (ldr w1 ; str w1 ; mov w1, #0 ; mov w1, #0x28).
+        { { 0xF9400001u, 0xF90017E1u, 0xD2800001u, 0x52800501u }, 4, 0, NULL },
+        { { 0xF94017E2u, 0xF9400023u, 0xEB030042u, 0xD2800003u,
+            0xD28000A3u }, 5, 0, NULL },
+        { { 0xB9400001u, 0xB9002BE1u, 0x52800001u, 0x52800501u }, 4, 0, NULL },
+        // Not the template: the stored register is not the one loaded
+        // (ldr x2, [x0] ; str x1, [sp, #40] ; mov x1, #0 ; mov w1,
+        // #0x28), or a NOP sits before the MOV.
+        { { 0xF9400002u, 0xF90017E1u, 0xD2800001u, 0x52800501u }, 4, 1, NULL },
+        { { 0xF9400001u, 0xF90017E1u, 0xD503201Fu, 0xD2800001u,
+            0x52800501u }, 5, 1, NULL },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         detail[0] = '\0';
