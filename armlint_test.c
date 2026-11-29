@@ -20347,6 +20347,32 @@ static void test_census(void)
 
     armlint_census_destroy(census);
 
+    // An outline-atomics helper: adrp x16, <have_lse> ; ldrb w16,
+    // [x16] ; cbz w16, <LL/SC> ; ldadd w1, w2, [x0] ; ret. Its LSE is
+    // tallied apart and raises nothing; the same words testing another
+    // register than the ADRP formed (ldrb w17 ; cbz w17) are not the
+    // dispatch, and count as plain LSE.
+    static const uint32_t helper[] = {
+        0x90000010u, 0x39400210u, 0x34000050u, 0xB8210002u, 0xD65F03C0u,
+        0x90000010u, 0x39400211u, 0x34000051u, 0xB8210002u, 0xD65F03C0u,
+    };
+    uint8_t hcode[sizeof(helper)];
+    for (size_t i = 0; i < sizeof(helper) / sizeof(helper[0]); i++) {
+        write_le32(&hcode[i * 4], helper[i]);
+    }
+    census = armlint_census_create();
+    assert(census != NULL);
+    armlint_census_scan(census, g_handle, hcode, 20, 0x1000, 0, NULL, 0);
+    assert(armlint_census_lse_dispatched(census) == 1);
+    assert(armlint_census_feature_count(census, "LSE") == 0);
+    assert(armlint_census_highest_mandatory(census) == 80);
+    armlint_census_scan(census, g_handle, hcode + 20, 20, 0x2000, 0, NULL, 0);
+    assert(armlint_census_lse_dispatched(census) == 1);
+    assert(armlint_census_feature_count(census, "LSE") == 1);
+    assert(armlint_census_highest_mandatory(census) == 81);
+    armlint_census_destroy(census);
+    assert(armlint_census_lse_dispatched(NULL) == 0);
+
     // NULL is accepted everywhere.
     armlint_census_scan(NULL, g_handle, code, 4, 0, 0, NULL, 0);
     assert(armlint_census_instructions(NULL) == 0);

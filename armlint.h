@@ -3694,8 +3694,17 @@ int check_instructions(csh handle, const uint8_t *inst, size_t len,
 // this Capstone build cannot decode, so the skipped count bounds what
 // the census could have missed.
 //
-// The census reports presence, not requirement: glibc's LSE atomics sit
-// behind outline-atomics runtime dispatch and count all the same.
+// The census reports presence, not requirement, with one exception the
+// instruction stream itself proves: an LSE atomic right after the
+// outline-atomics dispatch test (adrp xT ; ldrb wT, [xT, #lo12] ;
+// cbz wT -- the libgcc, compiler-rt and Rust compiler_builtins
+// helpers' shared macro) runs only on a core that has LSE, so it is
+// tallied apart, on a line of its own, and raises nothing: every
+// -moutline-atomics build links those helpers, and on Fedora 45 and
+// Ubuntu 26.10 they alone put 53 and 49 Armv8.0 binaries at Armv8.1.
+// Other run-time dispatch -- an ifunc choosing a function, or the test
+// Go inlines, with a TBZ and a gap, before each of its atomics -- counts
+// all the same.
 // Opaque; NULL is accepted everywhere.
 typedef struct armlint_census armlint_census;
 
@@ -3741,6 +3750,10 @@ size_t armlint_census_skipped(const armlint_census *census);
 // line in that case, since 0-of-0 and "unknown" must not look alike).
 size_t armlint_census_functions(const armlint_census *census);
 size_t armlint_census_functions_signed(const armlint_census *census);
+
+// LSE atomics found behind the outline-atomics dispatch test (see
+// above): counted here, and in neither the LSE tally nor the ladder.
+size_t armlint_census_lse_dispatched(const armlint_census *census);
 
 // Tally for one feature by its display name ("LSE", "DotProd", "BTI",
 // ...); 0 for an unknown name or NULL census.

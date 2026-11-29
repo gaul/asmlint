@@ -26316,6 +26316,11 @@ struct armlint_census {
     // a return-address signing.
     size_t functions;
     size_t functions_signed;
+    // LSE atomics behind outline-atomics run-time dispatch, tallied
+    // apart from counts[CENSUS_LSE] (see census_lse_dispatched).
+    size_t lse_dispatched;
+    uint64_t lse_dispatched_samples[ARMLINT_CENSUS_SAMPLES];
+    uint8_t nlse_dispatched_samples;
 };
 
 armlint_census *armlint_census_create(void)
@@ -26346,6 +26351,34 @@ size_t armlint_census_functions(const armlint_census *census)
 size_t armlint_census_functions_signed(const armlint_census *census)
 {
     return census == NULL ? 0 : census->functions_signed;
+}
+
+size_t armlint_census_lse_dispatched(const armlint_census *census)
+{
+    return census == NULL ? 0 : census->lse_dispatched;
+}
+
+// Whether the LSE instruction at offset o of inst is an outline-atomics
+// helper's fast path: the word after the helper's dispatch test,
+//   adrp xT, <have_lse> ; ldrb wT, [xT, #lo12] ; cbz wT, <LL/SC loop>
+// which GCC's libgcc (lse.S), LLVM's compiler-rt and Rust's
+// compiler_builtins all spell with this one macro, T = x16. Every
+// -moutline-atomics build links the helpers -- the GCC default on
+// AArch64 Linux since GCC 10 -- so a v8.0 binary carries LSE that only
+// runs on a core with it. Any register T is accepted; the three words
+// must be the ones right before.
+static bool census_lse_dispatched(const uint8_t *inst, size_t o)
+{
+    if (o < 12) {
+        return false;
+    }
+    uint32_t adrp = buf_word_at(inst, o - 12);
+    uint32_t ldrb = buf_word_at(inst, o - 8);
+    uint32_t cbz = buf_word_at(inst, o - 4);
+    uint32_t t = adrp & 0x1Fu;
+    return (adrp & 0x9F000000u) == 0x90000000u
+        && (ldrb & 0xFFC003FFu) == (0x39400000u | t << 5 | t)
+        && (cbz & 0xFF00001Fu) == (0x34000000u | t);
 }
 
 size_t armlint_census_feature_count(const armlint_census *census,
@@ -26597,6 +26630,16 @@ void armlint_census_scan(armlint_census *census, csh handle,
             census->baseline++;
             continue;
         }
+        if (feature == CENSUS_LSE
+                && census_lse_dispatched(inst,
+                                         (size_t)(insn_addr - base_addr))) {
+            census->lse_dispatched++;
+            if (census->nlse_dispatched_samples < ARMLINT_CENSUS_SAMPLES) {
+                census->lse_dispatched_samples
+                    [census->nlse_dispatched_samples++] = insn_addr;
+            }
+            continue;
+        }
         census->counts[feature]++;
         if (census->nsamples[feature] < ARMLINT_CENSUS_SAMPLES) {
             census->samples[feature][census->nsamples[feature]++] =
@@ -26664,6 +26707,12 @@ void armlint_census_print(const armlint_census *census, bool verbose)
     census_print_group(census, 87, "mandatory from Armv8.7");
     census_print_group(census, 88, "mandatory from Armv8.8");
     census_print_group(census, 0, "optional features");
+    // The outline-atomics helpers' LSE runs only where the core has it,
+    // so it says nothing about the target either.
+    if (census->lse_dispatched > 0) {
+        printf("  behind run-time dispatch (outline atomics): LSE (%zu)\n",
+            census->lse_dispatched);
+    }
     census_print_group(census, -1, "branch protection (hint space)");
     // Coverage prints only when function boundaries were supplied --
     // without them there is no denominator, and the line's absence
@@ -26696,6 +26745,18 @@ void armlint_census_print(const armlint_census *census, bool verbose)
         }
         if (census->counts[i] > census->nsamples[i]) {
             printf(" (+%zu more)", census->counts[i] - census->nsamples[i]);
+        }
+        printf("\n");
+    }
+    if (census->lse_dispatched > 0) {
+        printf("    dispatched LSE at");
+        for (uint8_t k = 0; k < census->nlse_dispatched_samples; k++) {
+            printf("%s 0x%" PRIx64, k == 0 ? "" : ",",
+                census->lse_dispatched_samples[k]);
+        }
+        if (census->lse_dispatched > census->nlse_dispatched_samples) {
+            printf(" (+%zu more)",
+                census->lse_dispatched - census->nlse_dispatched_samples);
         }
         printf("\n");
     }

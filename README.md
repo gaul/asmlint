@@ -780,21 +780,23 @@ register-form PAC at 8.3, DotProd/LRCPC2/FlagM at 8.4, up through the
 MOPS memcpy instructions at 8.8. The resulting ladder answers "what was
 this binary compiled for": a `-march=armv8.1-a` build shows LSE atomics
 woven through every mutex, a baseline build shows LDXR/STXR loops with
-LSE only inside runtime-dispatched thunks (glibc's outline atomics).
+LSE only inside the outline-atomics helpers, which the census lists on
+a line of their own.
 
 ```console
 $ ./armlint -i libc.so.6
 ISA census: 275103 instructions, 1 undecodable words skipped
   Armv8.0 baseline: 275043
-  mandatory from Armv8.1: LSE (21)
+  mandatory from Armv8.1: none
   mandatory from Armv8.3: none
   ...
   optional features: none
+  behind run-time dispatch (outline atomics): LSE (21)
   branch protection (hint space): BTI (21), PAC (18)
-  highest mandatory-from level: Armv8.1
+  highest mandatory-from level: Armv8.0 baseline
 ```
 
-Three groups never raise the ladder, each for a soundness reason of its
+Four groups never raise the ladder, each for a soundness reason of its
 own. Features that never become mandatory in the v8 line (the crypto
 extensions, FP16, SVE, MTE) are listed as *optional*: any of them can
 be bolted onto an old target with a single `+feature` flag, so their
@@ -803,12 +805,22 @@ forms (PACIASP/AUTIASP/BTI/XPACLRI) execute as NOPs on cores without
 the extension -- `-mbranch-protection=standard` emits them precisely so
 the binary stays v8.0-compatible -- so they get their own line and no
 version claim; only the register-form PAC instructions (PACIA, RETAA,
-BRAA, ...) evidence a real Armv8.3 target. And an undecodable word is
-either data in text or an extension this Capstone build cannot decode,
-so the skipped count bounds what the census could have missed.
+BRAA, ...) evidence a real Armv8.3 target. The outline-atomics helpers
+(`__aarch64_cas4_acq` and the rest, which every `-moutline-atomics`
+build links -- GCC's default on AArch64 Linux since GCC 10) test for LSE
+before using it, with one macro that libgcc, compiler-rt and Rust's
+compiler_builtins share: `adrp xT ; ldrb wT, [xT, #lo12] ; cbz wT` and
+the LSE instruction. An LSE instruction right after those three words
+runs only on a core that has it, so it is listed as *behind run-time
+dispatch*: on Fedora 45 and Ubuntu 26.10 the helpers alone put 53 and 49
+Armv8.0 binaries at Armv8.1. And an undecodable word is either data in
+text or an extension this Capstone build cannot decode, so the skipped
+count bounds what the census could have missed.
 
-The census reports presence, not requirement: dispatched fast paths
-count even though the binary runs without them. Treat small exotic
+Otherwise the census reports presence, not requirement: other
+dispatched fast paths -- an ifunc choosing a function, or the test Go
+inlines before each of its atomics -- count even though the binary runs
+without them. Treat small exotic
 tallies in a binary with many skipped words with suspicion -- string
 pools embedded in text sometimes decode as valid SVE or atomics -- and
 use `-v`, which prints up to four sample addresses per feature, to
