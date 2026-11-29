@@ -342,8 +342,10 @@ fi
 # pads: extra=N adds N more functions without a pad, go a
 # .go.buildinfo section, strip drops .symtab for an .eh_frame with
 # one FDE per function (the bare label has none) or, with fdes=N, for
-# the first N, and ssp imports __stack_chk_fail through a BTI-padded
-# PLT entry and adds f_ssp, which calls it behind GCC's canary test.
+# the first N, ssp imports __stack_chk_fail through a BTI-padded PLT
+# entry and adds f_ssp, which calls it behind GCC's canary test,
+# needed=A,B and runpath=P write a .dynamic with those DT_NEEDED and
+# DT_RUNPATH entries, and machine=N sets e_machine.
 cat >"$T/mkelf.py" <<'EOF'
 import struct, sys
 
@@ -353,6 +355,9 @@ opts = sys.argv[4:]
 extra = sum(int(o[6:]) for o in opts if o.startswith("extra="))
 go, strip, ssp = "go" in opts, "strip" in opts, "ssp" in opts
 fdes = next((int(o[5:]) for o in opts if o.startswith("fdes=")), None)
+needed = next((o[7:].split(",") for o in opts if o.startswith("needed=")), [])
+runpath = next((o[8:] for o in opts if o.startswith("runpath=")), None)
+machine = next((int(o[8:]) for o in opts if o.startswith("machine=")), 183)
 PAD = {"c": 0xd503245f, "j": 0xd503249f, "jc": 0xd50324df,
        "p": 0xd503233f, "n": 0xd503201f}
 RET = 0xd65f03c0
@@ -388,7 +393,8 @@ def table(strings):
     return blob, offs
 
 interp = b"/lib/ld-linux-aarch64.so.1\0"
-dynstr, dyn_off = table([n for n, _ in exported] + list(imports))
+dynstr, dyn_off = table([n for n, _ in exported] + list(imports) + needed
+                        + ([runpath] if runpath else []))
 strtab, str_off = table(names)
 s_interp = add(".interp", 1, 2, len(interp), align=1)
 s_text = add(".text", 1, 6, sum(size[n] for n in names))
@@ -404,6 +410,9 @@ s_init = add(".init_array", 14, 3, 8, align=8, entsize=8)
 s_rela = add(".rela.dyn", 4, 2, (5 + len(imports)) * 24, link=s_dynsym,
              align=8, entsize=24)
 s_relr = add(".relr.dyn", 19, 2, 8, align=8, entsize=8)
+ndyn = len(needed) + (runpath is not None) + 1
+s_dynamic = add(".dynamic", 6, 3, 16 * ndyn, link=s_dynstr, align=8,
+                entsize=16)
 notedata = b""
 if note != "none":
     desc = struct.pack("<IIII", 0xc0000000, 4, int(note, 0), 0)
@@ -486,6 +495,9 @@ payload = {
              + rela(got_slot, 1027, 0, addr["f_rel"])
              + rela(got_slot, 1027, 0, addr["f_label"]) + import_relas),
     s_relr: struct.pack("<Q", data_addr),
+    s_dynamic: b"".join(struct.pack("<qQ", 1, dyn_off[n]) for n in needed)
+        + (struct.pack("<qQ", 29, dyn_off[runpath]) if runpath else b"")
+        + struct.pack("<qQ", 0, 0),
     s_shstrtab: shstr,
 }
 if ssp:
@@ -523,7 +535,7 @@ for i, sec in enumerate(secs):
                          vaddr(i + 1) if flags & 2 else 0, layout[i], size,
                          link, info, align, entsize)
 ehdr = (b"\x7fELF" + bytes([2, 1, 1, 0]) + b"\0" * 8
-        + struct.pack("<HHIQQQIHHHHHH", 3, 183, 1, addr["f_entry"], 64, shoff,
+        + struct.pack("<HHIQQQIHHHHHH", 3, machine, 1, addr["f_entry"], 64, shoff,
                       0, 64, 56, 1, 64, len(secs) + 1, s_shstrtab))
 phdr = struct.pack("<IIQQQQQQ", 3, 4, layout[s_interp - 1], vaddr(s_interp),
                    vaddr(s_interp), len(interp), len(interp), 1)
@@ -621,6 +633,33 @@ if command -v python3 >/dev/null 2>&1; then
     # Without the import there is nothing to call: a resolved 0.
     run 0 -i good.so
     expect '^  stack protector: 0 of 9 functions call __stack_chk_fail$'
+    # -L: the objects the loader maps beside the program, breadth-first
+    # from its DT_NEEDED and interpreter. libgcs.so finds libdeep.so
+    # through its $ORIGIN run path; the first libdep.so under the path
+    # is an x86-64 file, which the search skips as ld.so does; and
+    # libmissing.so is nowhere. libdep.so (BTI and PAC) and libdeep.so
+    # (BTI alone) keep GCS off, and every object has BTI.
+    mkdir -p "$T/libs/sub" "$T/other"
+    mkelf libs/ld-linux-aarch64.so.1 0x7 n,n,n,n,n,n,n,n,n
+    mkelf libs/libgcs.so 0x7 n,n,n,n,n,n,n,n,n needed=libdeep.so \
+        'runpath=$ORIGIN/sub'
+    mkelf libs/sub/libdeep.so 0x1 n,n,n,n,n,n,n,n,n
+    mkelf libs/libdep.so 0x3 n,n,n,n,n,n,n,n,n
+    mkelf other/libdep.so 0x7 n,n,n,n,n,n,n,n,n machine=62
+    mkelf prog.so 0x7 c,c,c,c,c,c,c,n,c \
+        needed=libgcs.so,libdep.so,libmissing.so
+    run 0 -b -L other -L libs prog.so
+    expect '^Libraries: 5 loaded, not all found under the library path; missing: libmissing.so$'
+    expect '^GCS: 2 of the 5 objects found, itself included, lack the GCS marker, which keeps GCS off for a process that maps them: libdep.so, libdeep.so$'
+    expect '^BTI: all 5 objects found, itself included, carry the BTI marker$'
+    run 0 -b -v --library-path=other --library-path libs prog.so
+    expect '^  libdep.so => libs/libdep.so \(BTI, PAC\)$'
+    expect '^  libdeep.so => libs/sub/libdeep.so \(BTI\)$'
+    expect '^  libmissing.so => not found$'
+    run 0 -b prog.so
+    reject '^Libraries'
+    run 2 -L libs prog.so
+    expect_err 'needs --bti'
     # Refusals: a relocatable object, and --json.
     run 2 -b two.o
     expect_err 'requires a linked executable or shared object'

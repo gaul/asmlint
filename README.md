@@ -443,6 +443,7 @@ next argument or joined with `=` (`--function=_main`).
 | `-m FEATURE`, `--assume FEATURE` | the target has FEATURE: `cssc`, `lrcpc2`, `pauth`, `lse`, `cmpbr`, `sha3` or `fp16`; `v8` and `spidermonkey` name a JIT dump |
 | `-a AUDIT`, `--enable AUDIT` | also run the `pac`, `imm` or `const` audit |
 | `-s SLICE`, `--slice SLICE` | the slice of a universal binary: `all`, INDEX or NAME |
+| `-L DIR`, `--library-path DIR` | with `-b`, find the libraries it loads in DIR (repeatable) and report their BTI and GCS markers |
 | `-h`, `--help` | print this table |
 
 The sections below name each mode by its letter, which is how the
@@ -801,6 +802,37 @@ function legitimately never signs; the `-a pac` audit judges that
 function by function). In the annotation-lost verdict the pads
 evidence branch protection only, so the line states the bit's
 absence without claiming a loss.
+
+A binary's own note settles neither protection for the process it
+runs in. glibc maps each object `PROT_BTI` by that object's note, so a
+library without the BTI marker runs unguarded beside guarded ones. GCS
+is the whole process's: under `glibc.cpu.aarch64_gcs=2` ("optional")
+one object without the marker keeps it off for everything, and `=1`
+("enforced") refuses to start. Given where its libraries are, `-b`
+answers both, following `DT_NEEDED` breadth-first as ld.so does. It
+searches each needing object's `$ORIGIN` run-path entries first, then
+each `-L DIR` in order, and looks up the program interpreter by its
+base name. The first AArch64 ELF64 file of a name wins, and any other
+file of that name is skipped, as ld.so skips an x86-64 library in the
+wrong directory. Fedora 45's qemu, with its libraries copied out of
+the distribution:
+
+```
+$ armlint -b -L lib bin/qemu
+...
+Libraries: 70 loaded, all found under the library path
+GCS: 6 of the 71 objects, itself included, lack the GCS marker, which keeps GCS off for a process that maps them: libgnutls.so.30, libpixman-1.so.0, libnettle.so.9, libgmp.so.10, libffi.so.8, libcrypto.so.4
+BTI: 2 of the 71 objects, itself included, lack the BTI marker, each mapped without PROT_BTI: libgnutls.so.30, libnettle.so.9
+```
+
+`-v` lists each object, where it was found and its markers, as ldd
+does. A run-path entry not relative to `$ORIGIN` names a directory on
+the system the binary was built for, not necessarily the one armlint
+runs on, and is not searched. A library that cannot be found is
+named, and the counts then cover the objects found. Like the PAC and
+GCS lines, these never set the exit status. On the survey's programs
+they match its count from ldd and `readelf -n` exactly: qemu 6 of 71,
+NetworkManager 5 of 55, cc1 1 of 9 (libgmp).
 
 Relocatable objects are rejected: their address-taken evidence
 dissolves into the final link, so the question is only answerable

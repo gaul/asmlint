@@ -948,6 +948,428 @@ static const char *bti_sym_name(const Elf64_Sym *dynsym, size_t ndynsym,
     return dynstr + dynsym[symi].st_name;
 }
 
+// === The libraries a program loads, -L ===
+//
+// glibc maps each object PROT_BTI by its own property note, so a
+// library without the BTI marker runs unguarded beside guarded ones.
+// GCS is the process's: the kernel enables one shadow stack per thread,
+// and under glibc.cpu.aarch64_gcs=2 ("optional") a single object
+// without the GCS marker keeps it off for everything, while =1
+// ("enforced") refuses to start. Whether a program could run under
+// GCS is therefore a question about every object the loader maps,
+// which the survey answered with ldd and readelf -n: 67 of Fedora 45's
+// 117 user-space binaries lacked the marker or loaded an object that
+// did. Given the directories to look in, -b answers it itself,
+// following DT_NEEDED breadth-first as ld.so does: the needing
+// object's DT_RUNPATH (or, without one, DT_RPATH) entries that start
+// with $ORIGIN, expanded to its own directory, then each -L directory,
+// taking the first AArch64 ELF64 file of that name and skipping any
+// other (an x86-64 host's /usr/lib64 holds the wrong architecture's
+// libraries under the same names, which ld.so skips too). The program
+// interpreter (PT_INTERP) is looked up by its base name the same way.
+// A name is loaded once, as ld.so loads a soname once. A run-path
+// entry that is not relative to $ORIGIN names a directory of the system
+// the binary was built for, not necessarily of this one, and is not
+// searched: -L says where that system's libraries are.
+
+#define SHT_DYNAMIC 6
+#define DT_NULL     0
+#define DT_NEEDED   1
+#define DT_RPATH    15
+#define DT_RUNPATH  29
+
+// The -L directories, in command-line order.
+static const char **g_libpath = NULL;
+static size_t g_nlibpath = 0;
+
+struct elf_deps {
+    char **needed;      // DT_NEEDED names, in order
+    size_t nneeded;
+    char *runpath;      // DT_RUNPATH, else DT_RPATH; NULL for none
+    char *interp;       // PT_INTERP, NULL for none
+};
+
+static void elf_deps_free(struct elf_deps *d)
+{
+    for (size_t i = 0; i < d->nneeded; i++) {
+        free(d->needed[i]);
+    }
+    free(d->needed);
+    free(d->runpath);
+    free(d->interp);
+    memset(d, 0, sizeof(*d));
+}
+
+static char *str_dup(const char *s)
+{
+    size_t n = strlen(s) + 1;
+    char *p = malloc(n);
+    if (p != NULL) {
+        memcpy(p, s, n);
+    }
+    return p;
+}
+
+// Read an AArch64 ELF64 file's dependencies and AArch64 feature word.
+// False when f is not one (wrong class, byte order or machine), which a
+// search then skips; an unreadable .dynamic yields no dependencies.
+static bool elf_read_deps(FILE *f, uint64_t file_size, struct elf_deps *d,
+                          uint32_t *feat)
+{
+    memset(d, 0, sizeof(*d));
+    *feat = 0;
+    Elf64_Ehdr eh;
+    if (!read_at(f, 0, &eh, sizeof(eh))
+            || memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0
+            || eh.e_ident[EI_CLASS] != ELFCLASS64
+            || eh.e_ident[EI_DATA] != ELFDATA2LSB
+            || eh.e_machine != EM_AARCH64) {
+        return false;
+    }
+    if (eh.e_shnum == 0 || eh.e_shoff > file_size
+            || eh.e_shnum > (file_size - eh.e_shoff) / sizeof(Elf64_Shdr)) {
+        return true;
+    }
+    Elf64_Shdr *sh = malloc((size_t)eh.e_shnum * sizeof(*sh));
+    if (sh == NULL || !read_at(f, (long)eh.e_shoff, sh,
+                               (size_t)eh.e_shnum * sizeof(*sh))) {
+        free(sh);
+        return true;
+    }
+    *feat = elf_aarch64_feature_1_and(f, sh, eh.e_shnum, file_size);
+    for (uint16_t i = 0; i < eh.e_shnum; i++) {
+        if (sh[i].sh_type != SHT_DYNAMIC || sh[i].sh_link >= eh.e_shnum) {
+            continue;
+        }
+        uint8_t *dyn = load_section(f, &sh[i], file_size);
+        char *str = (char *)load_section(f, &sh[sh[i].sh_link], file_size);
+        uint64_t strsz = sh[sh[i].sh_link].sh_size;
+        if (dyn != NULL && str != NULL && strsz > 0) {
+            str[strsz - 1] = '\0';
+            const char *rpath = NULL, *runpath = NULL;
+            size_t cap = 0;
+            for (uint64_t o = 0; o + 16 <= sh[i].sh_size; o += 16) {
+                int64_t tag;
+                uint64_t val;
+                memcpy(&tag, dyn + o, 8);
+                memcpy(&val, dyn + o + 8, 8);
+                if (tag == DT_NULL) {
+                    break;
+                }
+                if (val >= strsz) {
+                    continue;
+                }
+                if (tag == DT_NEEDED) {
+                    if (d->nneeded == cap) {
+                        size_t ncap = cap == 0 ? 8 : cap * 2;
+                        char **nv = realloc(d->needed, ncap * sizeof(*nv));
+                        if (nv == NULL) {
+                            break;
+                        }
+                        d->needed = nv;
+                        cap = ncap;
+                    }
+                    char *name = str_dup(str + val);
+                    if (name == NULL) {
+                        break;
+                    }
+                    d->needed[d->nneeded++] = name;
+                } else if (tag == DT_RUNPATH) {
+                    runpath = str + val;
+                } else if (tag == DT_RPATH) {
+                    rpath = str + val;
+                }
+            }
+            const char *rp = runpath != NULL ? runpath : rpath;
+            if (rp != NULL) {
+                d->runpath = str_dup(rp);
+            }
+        }
+        free(dyn);
+        free(str);
+        break;
+    }
+    free(sh);
+    if (eh.e_phoff != 0 && eh.e_phentsize == sizeof(Elf64_Phdr)
+            && eh.e_phoff <= file_size
+            && eh.e_phnum <= (file_size - eh.e_phoff) / sizeof(Elf64_Phdr)) {
+        for (uint16_t i = 0; i < eh.e_phnum; i++) {
+            Elf64_Phdr ph;
+            if (!read_at(f, (long)(eh.e_phoff + i * sizeof(ph)), &ph,
+                         sizeof(ph))) {
+                break;
+            }
+            if (ph.p_type == PT_INTERP && ph.p_filesz > 1
+                    && ph.p_filesz < 4096 && ph.p_offset <= file_size
+                    && ph.p_filesz <= file_size - ph.p_offset) {
+                d->interp = malloc(ph.p_filesz + 1);
+                if (d->interp != NULL
+                        && !read_at(f, (long)ph.p_offset, d->interp,
+                                    ph.p_filesz)) {
+                    free(d->interp);
+                    d->interp = NULL;
+                } else if (d->interp != NULL) {
+                    d->interp[ph.p_filesz] = '\0';
+                }
+                break;
+            }
+        }
+    }
+    return true;
+}
+
+// One object the walk reached: name as the needing object spelled it,
+// path where it was found (NULL when nowhere), and its feature word.
+struct loaded_lib {
+    char *name;
+    char *path;
+    uint32_t feat;
+    struct elf_deps deps;
+    size_t needer;      // index of the object that needs it; SIZE_MAX:
+                        // the program
+};
+
+// Open path if it is an AArch64 ELF64 file, reading its dependencies.
+static bool lib_try(const char *path, struct elf_deps *deps, uint32_t *feat)
+{
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) {
+        return false;
+    }
+    bool ok = false;
+    if (fseek(f, 0, SEEK_END) == 0) {
+        long size = ftell(f);
+        ok = size > 0 && elf_read_deps(f, (uint64_t)size, deps, feat);
+    }
+    fclose(f);
+    return ok;
+}
+
+// dir + "/" + name, with a leading $ORIGIN or ${ORIGIN} in dir replaced
+// by origin (the needing object's directory). NULL on allocation
+// failure.
+static char *lib_join(const char *dir, size_t dirlen, const char *origin,
+                      const char *name)
+{
+    const char *rest = dir;
+    size_t restlen = dirlen, olen = 0;
+    if (dirlen >= 7 && strncmp(dir, "$ORIGIN", 7) == 0) {
+        rest = dir + 7;
+        restlen = dirlen - 7;
+        olen = strlen(origin);
+    } else if (dirlen >= 9 && strncmp(dir, "${ORIGIN}", 9) == 0) {
+        rest = dir + 9;
+        restlen = dirlen - 9;
+        olen = strlen(origin);
+    }
+    size_t n = olen + restlen + 1 + strlen(name) + 1;
+    char *p = malloc(n);
+    if (p != NULL) {
+        snprintf(p, n, "%.*s%.*s/%s", (int)olen, olen != 0 ? origin : "",
+            (int)restlen, rest, name);
+    }
+    return p;
+}
+
+// Find name for the object at needer (a path) with the given run path:
+// the run path's $ORIGIN entries, then the -L directories. The found
+// path, malloc'd, with its dependencies in *deps; NULL when no
+// candidate is an AArch64 ELF64 file.
+static char *lib_find(const char *name, const char *needer,
+                      const char *runpath, struct elf_deps *deps,
+                      uint32_t *feat)
+{
+    const char *base = strrchr(name, '/');
+    if (base != NULL) {
+        name = base + 1;    // a path names the system's file: search it
+    }
+    char origin[4096];
+    const char *slash = strrchr(needer, '/');
+    if (slash == NULL) {
+        snprintf(origin, sizeof origin, ".");
+    } else {
+        snprintf(origin, sizeof origin, "%.*s", (int)(slash - needer),
+            needer);
+    }
+    for (const char *p = runpath; p != NULL && *p != '\0';) {
+        const char *colon = strchr(p, ':');
+        size_t len = colon != NULL ? (size_t)(colon - p) : strlen(p);
+        if ((len >= 7 && strncmp(p, "$ORIGIN", 7) == 0)
+                || (len >= 9 && strncmp(p, "${ORIGIN}", 9) == 0)) {
+            char *cand = lib_join(p, len, origin, name);
+            if (cand != NULL && lib_try(cand, deps, feat)) {
+                return cand;
+            }
+            free(cand);
+        }
+        p = colon != NULL ? colon + 1 : NULL;
+    }
+    for (size_t i = 0; i < g_nlibpath; i++) {
+        char *cand = lib_join(g_libpath[i], strlen(g_libpath[i]), origin,
+                              name);
+        if (cand != NULL && lib_try(cand, deps, feat)) {
+            return cand;
+        }
+        free(cand);
+    }
+    return NULL;
+}
+
+// Add name to the walk, needed by object needer (SIZE_MAX: the
+// program), unless an earlier object already brought it in. False on
+// allocation failure.
+static bool lib_queue(struct loaded_lib **libs, size_t *n, size_t *cap,
+                      const char *name, size_t needer)
+{
+    for (size_t q = 0; q < *n; q++) {
+        if (strcmp((*libs)[q].name, name) == 0) {
+            return true;
+        }
+    }
+    if (*n == *cap) {
+        size_t ncap = *cap == 0 ? 32 : *cap * 2;
+        struct loaded_lib *nv = realloc(*libs, ncap * sizeof(*nv));
+        if (nv == NULL) {
+            return false;
+        }
+        *libs = nv;
+        *cap = ncap;
+    }
+    struct loaded_lib *l = &(*libs)[*n];
+    memset(l, 0, sizeof(*l));
+    l->needer = needer;
+    l->name = str_dup(name);
+    if (l->name == NULL) {
+        return false;
+    }
+    (*n)++;
+    return true;
+}
+
+// One closure line: how many of the objects lack bit, and which.
+static void print_lacking(const char *label, const char *self,
+                          uint32_t self_feat, const struct loaded_lib *libs,
+                          size_t n, size_t found, uint32_t bit,
+                          const char *consequence)
+{
+    const char *objects = found == n ? "objects" : "objects found";
+    size_t lacking = (self_feat & bit) == 0;
+    for (size_t i = 0; i < n; i++) {
+        lacking += libs[i].path != NULL && (libs[i].feat & bit) == 0;
+    }
+    if (lacking == 0) {
+        printf("%s: all %zu %s, itself included, carry the %s marker\n",
+            label, found + 1, objects, label);
+        return;
+    }
+    printf("%s: %zu of the %zu %s, itself included, lack the %s "
+        "marker, %s:", label, lacking, found + 1, objects, label,
+        consequence);
+    const char *sep = " ";
+    if ((self_feat & bit) == 0) {
+        printf("%s%s (itself)", sep, self);
+        sep = ", ";
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (libs[i].path != NULL && (libs[i].feat & bit) == 0) {
+            printf("%s%s", sep, libs[i].name);
+            sep = ", ";
+        }
+    }
+    printf("\n");
+}
+
+// The -L report: every object the program at path (open as f) has the
+// loader map, and which of them lack the BTI and GCS markers.
+// Informational, like the PAC and GCS lines before it. False on
+// allocation failure.
+static bool report_libraries(FILE *f, const char *path, uint64_t file_size,
+                             bool verbose)
+{
+    struct elf_deps root;
+    uint32_t feat;
+    if (!elf_read_deps(f, file_size, &root, &feat)) {
+        return true;
+    }
+    struct loaded_lib *libs = NULL;
+    size_t n = 0, cap = 0;
+    bool ok = true;
+    // The interpreter first, then the program's DT_NEEDED, then each
+    // found object's in turn: ld.so's breadth-first order.
+    if (root.interp != NULL) {
+        const char *base = strrchr(root.interp, '/');
+        ok = lib_queue(&libs, &n, &cap, base != NULL ? base + 1 : root.interp,
+                       SIZE_MAX);
+    }
+    for (size_t k = 0; k < root.nneeded && ok; k++) {
+        ok = lib_queue(&libs, &n, &cap, root.needed[k], SIZE_MAX);
+    }
+    size_t found = 0;
+    for (size_t i = 0; i < n && ok; i++) {
+        size_t up = libs[i].needer;
+        const char *needer = up == SIZE_MAX ? path : libs[up].path;
+        const char *runpath = up == SIZE_MAX ? root.runpath
+                                             : libs[up].deps.runpath;
+        libs[i].path = lib_find(libs[i].name, needer, runpath,
+                                &libs[i].deps, &libs[i].feat);
+        if (libs[i].path == NULL) {
+            continue;
+        }
+        found++;
+        // lib_queue may move libs: index it afresh each time.
+        for (size_t k = 0; k < libs[i].deps.nneeded && ok; k++) {
+            ok = lib_queue(&libs, &n, &cap, libs[i].deps.needed[k], i);
+        }
+    }
+    if (ok) {
+        const char *self = strrchr(path, '/');
+        self = self != NULL ? self + 1 : path;
+        printf("Libraries: %zu loaded, %s found under the library path",
+            n, found == n ? "all" : "not all");
+        if (found < n) {
+            printf("; missing:");
+            const char *sep = " ";
+            for (size_t i = 0; i < n; i++) {
+                if (libs[i].path == NULL) {
+                    printf("%s%s", sep, libs[i].name);
+                    sep = ", ";
+                }
+            }
+        }
+        printf("\n");
+        if (verbose) {
+            for (size_t i = 0; i < n; i++) {
+                uint32_t b = libs[i].feat;
+                if (libs[i].path == NULL) {
+                    printf("  %s => not found\n", libs[i].name);
+                    continue;
+                }
+                printf("  %s => %s (%s%s%s%s)\n", libs[i].name, libs[i].path,
+                    b & GNU_PROPERTY_AARCH64_FEATURE_1_BTI ? "BTI" : "",
+                    b & GNU_PROPERTY_AARCH64_FEATURE_1_PAC
+                        ? (b & 1u ? ", PAC" : "PAC") : "",
+                    b & GNU_PROPERTY_AARCH64_FEATURE_1_GCS
+                        ? (b & 3u ? ", GCS" : "GCS") : "",
+                    (b & 7u) == 0 ? "no marker" : "");
+            }
+        }
+        print_lacking("GCS", self, feat, libs, n, found,
+                      GNU_PROPERTY_AARCH64_FEATURE_1_GCS,
+                      "which keeps GCS off for a process that maps them");
+        print_lacking("BTI", self, feat, libs, n, found,
+                      GNU_PROPERTY_AARCH64_FEATURE_1_BTI,
+                      "each mapped without PROT_BTI");
+    }
+    for (size_t i = 0; i < n; i++) {
+        free(libs[i].name);
+        free(libs[i].path);
+        elf_deps_free(&libs[i].deps);
+    }
+    free(libs);
+    elf_deps_free(&root);
+    return ok;
+}
+
 // Verify that every indirect branch target the ELF metadata evidences
 // begins with a landing pad that admits a call (armlint_bti_landing),
 // and reconcile the result with the binary's property note. Four
@@ -1475,6 +1897,11 @@ static int check_elf_bti(FILE *f, const char *path, uint64_t file_size,
     }
     if (gcs) {
         printf("GCS: guarded control stack declared\n");
+    }
+    // -L: the objects the loader maps beside it.
+    if (g_nlibpath > 0 && !report_libraries(f, path, file_size, verbose)) {
+        fprintf(stderr, "%s: failed to allocate the library list\n", path);
+        rc = -1;
     }
 
 out:
@@ -3455,6 +3882,7 @@ enum option_id {
     OPT_ASSUME,
     OPT_ENABLE,
     OPT_SLICE,
+    OPT_LIBPATH,
     OPT_HELP,
 };
 
@@ -3492,6 +3920,9 @@ static const struct option_spec options[] = {
      "also run the pac, imm or const audit"},
     {OPT_SLICE, "-s", "--slice", "SLICE",
      "the slice of a universal binary: all, INDEX or NAME"},
+    {OPT_LIBPATH, "-L", "--library-path", "DIR",
+     "with -b, find the libraries it loads in DIR\n"
+     "(repeatable) and report their BTI and GCS markers"},
     {OPT_HELP, "-h", "--help", NULL,
      "print this help"},
 };
@@ -3676,6 +4107,19 @@ int main(int argc, char **argv)
             // ignored for a thin Mach-O or ELF file, which has one.
             g_slice = value;
             break;
+        case OPT_LIBPATH: {
+            // Where -b looks for the libraries the binary loads, in
+            // order (see report_libraries).
+            const char **v = realloc(g_libpath,
+                                     (g_nlibpath + 1) * sizeof(*v));
+            if (v == NULL) {
+                fprintf(stderr, "%s: out of memory\n", argv[0]);
+                return 2;
+            }
+            g_libpath = v;
+            g_libpath[g_nlibpath++] = value;
+            break;
+        }
         case OPT_HELP:
             usage(stdout, argv[0]);
             return 0;
@@ -3686,6 +4130,12 @@ int main(int argc, char **argv)
         return 2;
     }
 
+    // The library walk reports beside the BTI verification, which
+    // reads the same notes.
+    if (g_nlibpath > 0 && !g_bti) {
+        fprintf(stderr, "%s: --library-path needs --bti\n", argv[0]);
+        return 2;
+    }
     // --all-bytes widens the scan to every byte and --function narrows
     // it to one function; combining them has no coherent meaning.
     if (g_func != NULL && g_scan_all) {
