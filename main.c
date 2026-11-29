@@ -977,14 +977,22 @@ static const char *bti_sym_name(const Elf64_Sym *dynsym, size_t ndynsym,
 // other (an x86-64 host's /usr/lib64 holds the wrong architecture's
 // libraries under the same names, which ld.so skips too). The program
 // interpreter (PT_INTERP) is looked up by its base name the same way.
-// A name is loaded once, as ld.so loads a soname once. A run-path
-// entry that is not relative to $ORIGIN names a directory of the system
-// the binary was built for, not necessarily of this one, and is not
-// searched: -L says where that system's libraries are.
+// A name is loaded once: like _dl_map_object, the walk takes a name
+// that an object already loaded answers to -- the one it was needed
+// by, or its DT_SONAME, the program's own included -- to be that
+// object. On Fedora 45, libharfbuzz.so.0 and libfreetype.so.6 need
+// each other, and -L on either lists the other once and not itself:
+// 12 libraries, as ldd lists. Each object is searched for when a name
+// first reaches it, so its soname answers every later name, as in
+// ld.so. A run-path entry that is not relative to $ORIGIN names a
+// directory of the system the binary was built for, not necessarily
+// of this one, and is not searched: -L says where that system's
+// libraries are.
 
 #define SHT_DYNAMIC 6
 #define DT_NULL     0
 #define DT_NEEDED   1
+#define DT_SONAME   14
 #define DT_RPATH    15
 #define DT_RUNPATH  29
 
@@ -997,6 +1005,7 @@ struct elf_deps {
     size_t nneeded;
     char *runpath;      // DT_RUNPATH, else DT_RPATH; NULL for none
     char *interp;       // PT_INTERP, NULL for none
+    char *soname;       // DT_SONAME, NULL for none
 };
 
 static void elf_deps_free(struct elf_deps *d)
@@ -1007,6 +1016,7 @@ static void elf_deps_free(struct elf_deps *d)
     free(d->needed);
     free(d->runpath);
     free(d->interp);
+    free(d->soname);
     memset(d, 0, sizeof(*d));
 }
 
@@ -1056,7 +1066,7 @@ static bool elf_read_deps(FILE *f, uint64_t file_size, struct elf_deps *d,
         uint64_t strsz = sh[sh[i].sh_link].sh_size;
         if (dyn != NULL && str != NULL && strsz > 0) {
             str[strsz - 1] = '\0';
-            const char *rpath = NULL, *runpath = NULL;
+            const char *rpath = NULL, *runpath = NULL, *soname = NULL;
             size_t cap = 0;
             for (uint64_t o = 0; o + 16 <= sh[i].sh_size; o += 16) {
                 int64_t tag;
@@ -1088,11 +1098,16 @@ static bool elf_read_deps(FILE *f, uint64_t file_size, struct elf_deps *d,
                     runpath = str + val;
                 } else if (tag == DT_RPATH) {
                     rpath = str + val;
+                } else if (tag == DT_SONAME) {
+                    soname = str + val;
                 }
             }
             const char *rp = runpath != NULL ? runpath : rpath;
             if (rp != NULL) {
                 d->runpath = str_dup(rp);
+            }
+            if (soname != NULL) {
+                d->soname = str_dup(soname);
             }
         }
         free(dyn);
@@ -1225,34 +1240,53 @@ static char *lib_find(const char *name, const char *needer,
     return NULL;
 }
 
-// Add name to the walk, needed by object needer (SIZE_MAX: the
-// program), unless an earlier object already brought it in. False on
-// allocation failure.
-static bool lib_queue(struct loaded_lib **libs, size_t *n, size_t *cap,
-                      const char *name, size_t needer)
+// The walk so far: every object loaded, in ld.so's order.
+struct lib_walk {
+    struct loaded_lib *libs;
+    size_t n, cap;
+    size_t found;                   // how many of them were found
+    const char *path;               // the program
+    const struct elf_deps *root;    // its dependencies
+};
+
+// Load name, needed by object needer (SIZE_MAX: the program), unless an
+// object already loaded answers to it by the name it was needed by or
+// by its DT_SONAME. False on allocation failure.
+static bool lib_load(struct lib_walk *w, const char *name, size_t needer)
 {
-    for (size_t q = 0; q < *n; q++) {
-        if (strcmp((*libs)[q].name, name) == 0) {
+    if (w->root->soname != NULL && strcmp(w->root->soname, name) == 0) {
+        return true;
+    }
+    for (size_t q = 0; q < w->n; q++) {
+        const struct loaded_lib *l = &w->libs[q];
+        if (strcmp(l->name, name) == 0
+                || (l->deps.soname != NULL
+                    && strcmp(l->deps.soname, name) == 0)) {
             return true;
         }
     }
-    if (*n == *cap) {
-        size_t ncap = *cap == 0 ? 32 : *cap * 2;
-        struct loaded_lib *nv = realloc(*libs, ncap * sizeof(*nv));
+    if (w->n == w->cap) {
+        size_t ncap = w->cap == 0 ? 32 : w->cap * 2;
+        struct loaded_lib *nv = realloc(w->libs, ncap * sizeof(*nv));
         if (nv == NULL) {
             return false;
         }
-        *libs = nv;
-        *cap = ncap;
+        w->libs = nv;
+        w->cap = ncap;
     }
-    struct loaded_lib *l = &(*libs)[*n];
+    struct loaded_lib *l = &w->libs[w->n];
     memset(l, 0, sizeof(*l));
     l->needer = needer;
     l->name = str_dup(name);
     if (l->name == NULL) {
         return false;
     }
-    (*n)++;
+    w->n++;
+    const char *by = needer == SIZE_MAX ? w->path : w->libs[needer].path;
+    const char *runpath = needer == SIZE_MAX ? w->root->runpath
+                                             : w->libs[needer].deps.runpath;
+    l->path = lib_find(name, by, runpath, &l->deps, &l->feat);
+    w->found += l->path != NULL;
     return true;
 }
 
@@ -1301,36 +1335,25 @@ static bool report_libraries(FILE *f, const char *path, uint64_t file_size,
     if (!elf_read_deps(f, file_size, &root, &feat)) {
         return true;
     }
-    struct loaded_lib *libs = NULL;
-    size_t n = 0, cap = 0;
+    struct lib_walk w = { .path = path, .root = &root };
     bool ok = true;
     // The interpreter first, then the program's DT_NEEDED, then each
     // found object's in turn: ld.so's breadth-first order.
     if (root.interp != NULL) {
         const char *base = strrchr(root.interp, '/');
-        ok = lib_queue(&libs, &n, &cap, base != NULL ? base + 1 : root.interp,
-                       SIZE_MAX);
+        ok = lib_load(&w, base != NULL ? base + 1 : root.interp, SIZE_MAX);
     }
     for (size_t k = 0; k < root.nneeded && ok; k++) {
-        ok = lib_queue(&libs, &n, &cap, root.needed[k], SIZE_MAX);
+        ok = lib_load(&w, root.needed[k], SIZE_MAX);
     }
-    size_t found = 0;
-    for (size_t i = 0; i < n && ok; i++) {
-        size_t up = libs[i].needer;
-        const char *needer = up == SIZE_MAX ? path : libs[up].path;
-        const char *runpath = up == SIZE_MAX ? root.runpath
-                                             : libs[up].deps.runpath;
-        libs[i].path = lib_find(libs[i].name, needer, runpath,
-                                &libs[i].deps, &libs[i].feat);
-        if (libs[i].path == NULL) {
-            continue;
-        }
-        found++;
-        // lib_queue may move libs: index it afresh each time.
-        for (size_t k = 0; k < libs[i].deps.nneeded && ok; k++) {
-            ok = lib_queue(&libs, &n, &cap, libs[i].deps.needed[k], i);
+    for (size_t i = 0; i < w.n && ok; i++) {
+        // lib_load may move w.libs: index it afresh each time.
+        for (size_t k = 0; k < w.libs[i].deps.nneeded && ok; k++) {
+            ok = lib_load(&w, w.libs[i].deps.needed[k], i);
         }
     }
+    struct loaded_lib *libs = w.libs;
+    size_t n = w.n, found = w.found;
     if (ok) {
         const char *self = strrchr(path, '/');
         self = self != NULL ? self + 1 : path;

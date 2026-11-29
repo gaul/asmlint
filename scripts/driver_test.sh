@@ -414,8 +414,9 @@ expect '^BTI: relocatable object; no BTI in the property note and no BTI landing
 # one FDE per function (the bare label has none) or, with fdes=N, for
 # the first N, ssp imports __stack_chk_fail through a BTI-padded PLT
 # entry and adds f_ssp, which calls it behind GCC's canary test,
-# needed=A,B and runpath=P write a .dynamic with those DT_NEEDED and
-# DT_RUNPATH entries, and machine=N sets e_machine.
+# needed=A,B, runpath=P and soname=S write a .dynamic with those
+# DT_NEEDED, DT_RUNPATH and DT_SONAME entries, and machine=N sets
+# e_machine.
 cat >"$T/mkelf.py" <<'EOF'
 import struct, sys
 
@@ -427,6 +428,7 @@ go, strip, ssp = "go" in opts, "strip" in opts, "ssp" in opts
 fdes = next((int(o[5:]) for o in opts if o.startswith("fdes=")), None)
 needed = next((o[7:].split(",") for o in opts if o.startswith("needed=")), [])
 runpath = next((o[8:] for o in opts if o.startswith("runpath=")), None)
+soname = next((o[7:] for o in opts if o.startswith("soname=")), None)
 machine = next((int(o[8:]) for o in opts if o.startswith("machine=")), 183)
 PAD = {"c": 0xd503245f, "j": 0xd503249f, "jc": 0xd50324df,
        "p": 0xd503233f, "n": 0xd503201f}
@@ -464,7 +466,8 @@ def table(strings):
 
 interp = b"/lib/ld-linux-aarch64.so.1\0"
 dynstr, dyn_off = table([n for n, _ in exported] + list(imports) + needed
-                        + ([runpath] if runpath else []))
+                        + ([runpath] if runpath else [])
+                        + ([soname] if soname else []))
 strtab, str_off = table(names)
 s_interp = add(".interp", 1, 2, len(interp), align=1)
 s_text = add(".text", 1, 6, sum(size[n] for n in names))
@@ -480,7 +483,7 @@ s_init = add(".init_array", 14, 3, 8, align=8, entsize=8)
 s_rela = add(".rela.dyn", 4, 2, (5 + len(imports)) * 24, link=s_dynsym,
              align=8, entsize=24)
 s_relr = add(".relr.dyn", 19, 2, 8, align=8, entsize=8)
-ndyn = len(needed) + (runpath is not None) + 1
+ndyn = len(needed) + (runpath is not None) + (soname is not None) + 1
 s_dynamic = add(".dynamic", 6, 3, 16 * ndyn, link=s_dynstr, align=8,
                 entsize=16)
 notedata = b""
@@ -567,6 +570,7 @@ payload = {
     s_relr: struct.pack("<Q", data_addr),
     s_dynamic: b"".join(struct.pack("<qQ", 1, dyn_off[n]) for n in needed)
         + (struct.pack("<qQ", 29, dyn_off[runpath]) if runpath else b"")
+        + (struct.pack("<qQ", 14, dyn_off[soname]) if soname else b"")
         + struct.pack("<qQ", 0, 0),
     s_shstrtab: shstr,
 }
@@ -726,6 +730,22 @@ if command -v python3 >/dev/null 2>&1; then
     expect '^  libdep.so => libs/libdep.so \(BTI, PAC\)$'
     expect '^  libdeep.so => libs/sub/libdeep.so \(BTI\)$'
     expect '^  libmissing.so => not found$'
+    # A name answers to the object it is the DT_SONAME of, the
+    # program's own included, as in ld.so: libcyc.so.1 and libback.so
+    # need each other, so -L on libcyc.so.1 lists libback.so once and
+    # not itself again, and libback.so's need for libalias.so.2, the
+    # soname of the libalias.so the program loaded first, is that
+    # library and not a missing one.
+    mkelf libs/libcyc.so.1 0x7 c,c,c,c,c,c,c,n,c soname=libcyc.so.1 \
+        needed=libalias.so,libback.so
+    mkelf libs/libback.so 0x7 n,n,n,n,n,n,n,n,n soname=libback.so \
+        needed=libcyc.so.1,libalias.so.2
+    mkelf libs/libalias.so 0x3 n,n,n,n,n,n,n,n,n soname=libalias.so.2
+    run 0 -b -v -L libs libs/libcyc.so.1
+    expect '^Libraries: 3 loaded, all found under the library path$'
+    expect '^GCS: 1 of the 4 objects, itself included, '
+    reject '^  libcyc\.so\.1 =>'
+    reject '^  libalias\.so\.2 =>'
     run 0 -b prog.so
     reject '^Libraries'
     run 2 -L libs prog.so
