@@ -58,4 +58,16 @@ _main:
     movk    w9, #7, lsl #16
     ldr     x8, [x0, x9]
     str     x9, [x0]
+    // 9) A one-instruction index past the one immediate's reach: an
+    //    ADD and the access are two instructions as well.
+    mov     w9, #0x8008
+    ldr     x8, [x0, x9]
+    mov     x9, #0
+    // 10) Two accesses share the chain, as a compiler leaves it when
+    //     the constant stays in its register: the second reads it.
+    movz    w9, #0xa3e8
+    movk    w9, #7, lsl #16
+    ldr     x8, [x0, x9]
+    ldr     x10, [x1, x9]
+    mov     x9, #0
     ret

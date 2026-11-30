@@ -11042,6 +11042,13 @@ static void test_mov_reg_offset_split(void)
           5, 0, NULL },
         { { 0x52947D09u, 0x72A000E9u, 0xF8696808u, 0xF9000009u, 0xD65F03C0u },
           5, 0, NULL },
+        // mov w9, #0x8008 is one instruction, past the one immediate's
+        // reach: an ADD and the access are two as well.
+        { { 0x52900109u, 0xF8696808u, 0xD29A3DA9u, 0xD65F03C0u }, 4, 0,
+          NULL },
+        // Two accesses share the chain: the second still reads it.
+        { { 0x52947D09u, 0x72A000E9u, 0xF8696808u, 0xF869682Au, 0xD29A3DA9u,
+            0xD65F03C0u }, 6, 0, NULL },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         detail[0] = '\0';

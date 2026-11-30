@@ -43,12 +43,16 @@ register write overwritten unread at offset: 0x84 <_main+0x84>: -> delete; x9 is
   mov x9, #0
   mov w9, #0xa3e8
 
+register write overwritten unread at offset: 0xa0 <_main+0xa0>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #0
+  mov w9, #0xa3e8
+
 Optimization opportunities by type:
        5  MOV chain + register-offset LDR/STR foldable to ADD + immediate offset
-       4  register write overwritten unread
+       5  register write overwritten unread
        1  MOV + register-offset LDR/STR foldable to immediate offset
 
 Optimization opportunities by function:
-      10  _main
+      11  _main
 
-10 optimization opportunities in 39 instructions
+11 optimization opportunities in 47 instructions

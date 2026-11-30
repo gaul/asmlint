@@ -4876,7 +4876,18 @@ there, so they would want the pool bit alone.
   **1,750**, nearly all the one field (a raw scan counts 2,878 such
   accesses; the rest keep the constant register live, mostly into a
   call); Firefox XUL (30.3M) **3**.
-* **Verification.** `test_mov_reg_offset_split` (11 word-level cases)
+* **What the two conditions are worth to a compiler.** A chain of one
+  link is left alone -- an ADD and the access are two instructions as
+  well -- and so is a constant register that is read again. V8's
+  TurboFan was taught this split at instruction selection in November
+  2026, where neither is visible in the output yet. Splitting every
+  constant index removed 93,720 instructions from JetStream 3's wasm
+  code but grew 110 functions: a one-MOVZ index that several accesses
+  had shared in a register became an ADD at each. Keeping to indexes
+  of two or more links left 58 functions growing, by up to 35
+  instructions, where a longer chain had been shared; the saving was
+  92,308 instructions, 0.69%.
+* **Verification.** `test_mov_reg_offset_split` (13 word-level cases)
   and `fixtures/mov_reg_offset_split.s`.
 
 ## MUL + ADD/SUB foldable to MADD/MSUB
