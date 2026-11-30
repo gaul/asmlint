@@ -9570,38 +9570,48 @@ static void test_mov_add_sub_split(void)
     } cases[] = {
         // The ADD overwrites the constant register: emitted at once.
         { { MOVZ_W, MOVK_W, 0x8B090009u }, 3, 1,
-          "-> add x9, x0, #0x1d, lsl #12 ; add x9, x9, #0xeb8" },
+          "-> add x9, x0, #0x1d, lsl #12 ; add x9, x9, #0xeb8 "
+          "(a cycle more: x0 passes two dependent adds)" },
         // Into another register, once x9 is overwritten unread; not
         // when it is read again, nor when nothing proves it dead.
         { { MOVZ_W, MOVK_W, 0x8B090015u, KILL }, 4, 1,
-          "-> add x21, x0, #0x1d, lsl #12 ; add x21, x21, #0xeb8" },
+          "-> add x21, x0, #0x1d, lsl #12 ; add x21, x21, #0xeb8 "
+          "(a cycle more: x0 passes two dependent adds)" },
         { { MOVZ_W, MOVK_W, 0x8B090015u, 0x8B090036u }, 4, 0, NULL },
         { { MOVZ_W, MOVK_W, 0x8B090015u }, 3, 0, NULL },
         // ADD takes the constant in either operand, SUB only in Rm.
         { { MOVZ_W, MOVK_W, 0x8B000135u, KILL }, 4, 1,
-          "-> add x21, x0, #0x1d, lsl #12 ; add x21, x21, #0xeb8" },
+          "-> add x21, x0, #0x1d, lsl #12 ; add x21, x21, #0xeb8 "
+          "(a cycle more: x0 passes two dependent adds)" },
         { { MOVZ_W, MOVK_W, 0xCB090015u, KILL }, 4, 1,
-          "-> sub x21, x0, #0x1d, lsl #12 ; sub x21, x21, #0xeb8" },
+          "-> sub x21, x0, #0x1d, lsl #12 ; sub x21, x21, #0xeb8 "
+          "(a cycle more: x0 passes two dependent subs)" },
         { { MOVZ_W, MOVK_W, 0xCB000135u, KILL }, 4, 0, NULL },
         // mov x9, #-0x1deb8: a negative constant splits into the
         // opposite operation.
         { { 0x929BD6E9u, 0xF2BFFFC9u, 0x8B090015u, KILL }, 4, 1,
-          "-> sub x21, x0, #0x1d, lsl #12 ; sub x21, x21, #0xeb8" },
+          "-> sub x21, x0, #0x1d, lsl #12 ; sub x21, x21, #0xeb8 "
+          "(a cycle more: x0 passes two dependent subs)" },
         { { 0x929BD6E9u, 0xF2BFFFC9u, 0xCB090015u, KILL }, 4, 1,
-          "-> add x21, x0, #0x1d, lsl #12 ; add x21, x21, #0xeb8" },
+          "-> add x21, x0, #0x1d, lsl #12 ; add x21, x21, #0xeb8 "
+          "(a cycle more: x0 passes two dependent adds)" },
         // mov w9, #-0x1deb8 is negative to a W ADD, but an X ADD reads
         // it zero-extended: 0xfffe2148, which no two immediates reach.
         { { 0x129BD6E9u, 0x72BFFFC9u, 0x0B090015u, KILL }, 4, 1,
-          "-> sub w21, w0, #0x1d, lsl #12 ; sub w21, w21, #0xeb8" },
+          "-> sub w21, w0, #0x1d, lsl #12 ; sub w21, w21, #0xeb8 "
+          "(a cycle more: w0 passes two dependent subs)" },
         { { 0x129BD6E9u, 0x72BFFFC9u, 0x8B090015u, KILL }, 4, 0, NULL },
         // A W ADD reads an X chain's low half: all three MOVs go.
         { { 0xD29BD709u, 0xF2A00029u, 0xF2C24689u, 0x0B090015u, KILL }, 5,
-          1, "-> add w21, w0, #0x1d, lsl #12 ; add w21, w21, #0xeb8" },
+          1, "-> add w21, w0, #0x1d, lsl #12 ; add w21, w21, #0xeb8 "
+          "(a cycle more: w0 passes two dependent adds)" },
         // mov w9, #0x125678, into a W ADD in place and a W SUB.
         { { 0x528ACF09u, 0x72A00249u, 0x0B090000u, KILL }, 4, 1,
-          "-> add w0, w0, #0x125, lsl #12 ; add w0, w0, #0x678" },
+          "-> add w0, w0, #0x125, lsl #12 ; add w0, w0, #0x678 "
+          "(a cycle more: w0 passes two dependent adds)" },
         { { 0x528ACF09u, 0x72A00249u, 0x4B090015u, KILL }, 4, 1,
-          "-> sub w21, w0, #0x125, lsl #12 ; sub w21, w21, #0x678" },
+          "-> sub w21, w0, #0x125, lsl #12 ; sub w21, w21, #0x678 "
+          "(a cycle more: w0 passes two dependent subs)" },
         // The flag-setting forms set the flags of the whole sum.
         { { MOVZ_W, MOVK_W, 0xAB090015u, KILL }, 4, 0, NULL },
         // mov w9, #0x1234 is one instruction: two ADDs save nothing.

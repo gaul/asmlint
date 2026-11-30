@@ -2116,6 +2116,23 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   overwrites it (`add x8, x0, x8`), and otherwise when a later write
   meets it before any read or control transfer -- the forward scan
   every MOV fold shares.
+* **It saves an instruction, not always time.** The chain builds the
+  constant beside the other operand, which then waits on one ADD/SUB.
+  The rewrite's two are in series, so that operand reaches the result
+  a cycle later. Where it is the late input -- an index a loop has
+  just computed -- the fold trades a cycle of the dependency chain for
+  the instruction and the register; where it is a base that has long
+  been ready, the fold is free. The finding cannot tell which, so each
+  one says what it costs, for example `(a cycle more: x0 passes two
+  dependent adds)`; its name and count do not change. The sibling
+  [register-offset fold](#mov-chain--register-offset-ldrstr-foldable-to-add--immediate-offset)
+  moves one ADD in front of the access the same way, and carries no
+  note: its base is the object or memory start, seldom the late input.
+  In a 2026-11-29 perf profile of JetStream 3 on a Cortex-A76, the 483
+  sites of this finding in the V8 code that ran held 0.17% of the
+  cycles: 871 samples at 18 of them, 755 at one site in
+  8bitbench-wasm. Whether the two-ADD form is faster there was not
+  measured.
 * **Corpus, 2026-09-29:** librustc_driver 696, Firefox libxul.so 109,
   go 70, uutils 28, clang 4, HotSpot's javac run 2, SpiderMonkey's
   Octane run 1; V8's Octane run, bash, dyld, ssh and libcrypto none.

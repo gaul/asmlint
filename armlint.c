@@ -12438,6 +12438,14 @@ bool check_mov_add_sub_split(armlint_state *state, const cs_insn *insn,
         "-> %s %c%u, %c%u, #0x%x, lsl #12 ; %s %c%u, %c%u, #0x%x",
         mnem, w_or_x, rd, w_or_x, other, hi,
         mnem, w_or_x, rd, w_or_x, rd, lo);
+    // The chain built the constant beside the other operand, which then
+    // waited on one ADD/SUB; the rewrite's two are in series. Say so:
+    // the fold saves an instruction and a register, not time, where
+    // that operand is the late one.
+    size_t n = strlen(out->detail);
+    snprintf(out->detail + n, sizeof(out->detail) - n,
+        " (a cycle more: %c%u passes two dependent %ss)",
+        w_or_x, other, mnem);
     finding_rewrite_tail(out);
 
     char chain_w_or_x = state->mov_is_64bit ? 'x' : 'w';
