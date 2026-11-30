@@ -413,6 +413,7 @@ Mach-O, or universal/fat Mach-O) directly:
 ./armlint /bin/ls
 ./armlint -m cssc /bin/ls   # also suggest CSSC instructions
 ./armlint -m v8 jit.elf     # a V8 JIT dump from tools/v8dump2elf.py
+                            # or a perf jitdump from tools/perfjit2elf.py
 ./armlint -s all /bin/bash  # every ARM64 slice of a universal binary
 ./armlint -A libfoo.so      # every byte, not only the function symbols' ranges
 ./armlint -f _main /bin/foo # lint just the one function
@@ -1449,6 +1450,65 @@ Limitations:
   is one function per section, which makes every repeated value in a
   section a rebuild.
 * With `-s all`, every slice feeds one table.
+
+## Ranking findings by a profile
+
+A count of findings says how often a compiler emits a shape, not how
+often the shape runs. Two tools weigh the findings by a `perf` profile
+instead, so that the checks worth a compiler patch come first.
+
+`tools/perfjit2elf.py` converts a perf jitdump -- the `jit-<pid>.dump`
+file a JIT writes for `perf record`, as V8 does under `--perf-prof` --
+into ELF objects for armlint, and attributes the profile's samples to
+the code object that was live at each address when the sample was
+taken. `tools/weigh_findings.py` then sums, per check, the samples on
+the instructions its findings name:
+
+```console
+$ perf record -k mono -e cycles:u d8 --perf-prof cli.js
+$ perf script -F time,ip --ns > samples.txt
+$ tools/perfjit2elf.py jit-1613573.dump --samples samples.txt \
+      -o jit.elf --weights jit.weights
+522976 samples, 309354 (59.2%) in 15268 of 89687 code objects
+$ ./armlint -m v8 --json jit.elf > findings.json
+$ tools/weigh_findings.py findings.json jit.weights
+10258 samples on 455357 findings, 1.96% of 522976 (a sample under two findings counts twice)
+
+Optimization opportunities by samples:
+  samples  share  sampled   sites  check
+     1854  0.35%      534   31903  adjacent LDRs foldable into LDP
+     1289  0.25%      215    5626  LDR literal foldable to MOV/FMOV immediate
+     1238  0.24%      302   30671  adjacent STRs foldable into STP (reverse order)
+      906  0.17%       53    5138  MOV chain + register-offset LDR/STR foldable to ADD + immediate offset
+      871  0.17%       18     483  MOV + ADD/SUB foldable to two immediate ADD/SUBs
+...
+```
+
+That is V8 running JetStream 3 on a Cortex-A76, in November 2026. By
+count the list is led by "redundant zero-extension after zeroing op",
+with 75,455 findings; it is seventh here. The two-ADD fold has 483
+findings and 18 of them hold its samples. `--check TEXT` lists a
+check's hottest sites with their rewrites, which is where a patch
+starts.
+
+Both tools test themselves with `--selftest`, which `make tools-test`
+runs. `perf record -k mono` puts the samples on the clock the jitdump's
+timestamps use; without it nothing lines up. A JIT reuses the memory
+of code it throws away, so the converter lays the objects out back to
+back at addresses of its own rather than at the JIT's, and writes
+only the sampled ones unless given `--all`. The weights file is
+plain text, `ADDRESS SAMPLES` a line with an optional `total N`, in
+the address space of the JSON's `vaddr`, so a profile of a binary on
+disk can be weighed too once its addresses have the load bias taken
+off.
+
+Two cautions. A finding's weight is an upper bound on what its
+rewrite touches, not the time it would save: a sample lands on the
+instruction that was waiting to retire, which is often the one after
+a cache-missing load or a taken branch. And the profile shows what
+the findings do not cover: in the run above the hottest avoidable
+sequence, a double-to-int32 conversion with its slow-path call
+inline, was no finding at all.
 
 ## Mining tools
 

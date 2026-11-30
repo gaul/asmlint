@@ -78,6 +78,12 @@ tools/rwfuzz: tools/rwfuzz.c libarmlint.a armlint.h
 tools/tblgen_probe: tools/tblgen_probe.c libarmlint.a armlint.h
 	$(CC) $(CFLAGS) $(CAPSTONE_CFLAGS) -I. $< libarmlint.a $(CAPSTONE_LIBS) -o $@
 
+# The self-tests of the profile tools (tools/perfjit2elf.py and
+# tools/weigh_findings.py), which need only python3.
+tools-test:
+	python3 tools/perfjit2elf.py --selftest
+	python3 tools/weigh_findings.py --selftest
+
 # The default goal: everything that ships, without running the suites.
 build: lib armlint
 
@@ -95,4 +101,4 @@ clean:
 		*.o
 
 .PHONY: all build clean lib test integration-test integration-test-regen \
-	rwfuzz-test tools
+	rwfuzz-test tools tools-test
