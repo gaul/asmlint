@@ -14327,6 +14327,80 @@ static void test_sxtw_ldr_fold(void)
     assert(run_x0_dead(code, 12) == 0);
 }
 
+static void test_index_offset_fold(void)
+{
+    const char *name = "index shift + ADD + register-offset LDR/STR "
+                       "foldable to scaled register offset";
+    char detail[ARMLINT_FINDING_DETAIL_LEN];
+    // KILL overwrites x9: mov x9, #0xd1ed.
+    enum { KILL = 0xD29A3DA9u };
+    static const struct {
+        uint32_t words[5];
+        size_t n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // ubfiz x22, x15, #3, #32 ; add x22, x22, #7 ;
+        // ldr d1, [x23, x22] ; mov x22, #0 -- V8's FixedDoubleArray
+        // load. Without the MOV nothing proves x22 dead.
+        { { 0xD37D7DF6u, 0x91001ED6u, 0xFC766AE1u, 0xD2800016u }, 4, 1,
+          "-> add x22, x23, #0x7 ; ldr d1, [x22, w15, uxtw #3]" },
+        { { 0xD37D7DF6u, 0x91001ED6u, 0xFC766AE1u }, 3, 0, NULL },
+        // lsl x12, x13, #2 ; sub x12, x12, #1, lsl #12 ;
+        // ldr w12, [x11, x12]: the load kills the index register.
+        { { 0xD37EF5ACu, 0xD140058Cu, 0xB86C696Cu }, 3, 1,
+          "-> sub x12, x11, #0x1, lsl #12 ; ldr w12, [x12, x13, lsl #2]" },
+        // sbfiz x9, x13, #1, #32 ; add x9, x9, #15 ; strh w0, [sp, x9]
+        { { 0x937F7DA9u, 0x91003D29u, 0x78296BE0u, KILL }, 4, 1,
+          "-> add x9, sp, #0xf ; strh w0, [x9, w13, sxtw #1]" },
+        // ubfiz x9, x1, #4, #32 ; add x9, x9, #16 ; ldr q0, [x2, x9]
+        { { 0xD37C7C29u, 0x91004129u, 0x3CE96840u, KILL }, 4, 1,
+          "-> add x9, x2, #0x10 ; ldr q0, [x9, w1, uxtw #4]" },
+        // ubfiz x9, x1, #2, #32 ; add x9, x9, #8 ; ldrsw x3, [x1, x9]
+        { { 0xD37E7C29u, 0x91002129u, 0xB8A96823u, KILL }, 4, 1,
+          "-> add x9, x1, #0x8 ; ldrsw x3, [x9, w1, uxtw #2]" },
+        // A shift of 2 under an 8-byte load.
+        { { 0xD37E7C29u, 0x91001D29u, 0xF8696840u, KILL }, 4, 0, NULL },
+        // ubfiz x9, x9: the index shifted in place.
+        { { 0xD37E7D29u, 0x91001D29u, 0xB8696840u, KILL }, 4, 0, NULL },
+        // ldr w0, [x9, x9]: the base is the index register.
+        { { 0xD37EF429u, 0x91001D29u, 0xB8696920u, KILL }, 4, 0, NULL },
+        // str x9, [x2, x9]: the store writes the sum.
+        { { 0xD37DF029u, 0x91001D29u, 0xF8296849u, KILL }, 4, 0, NULL },
+        // add x3, x3, x9 reads the sum afterwards.
+        { { 0xD37E7C29u, 0x91001D29u, 0xB8696840u, 0x8B090063u, KILL }, 5, 0,
+          NULL },
+        // An EOR between the ADD and the load.
+        { { 0xD37E7C29u, 0x91001D29u, 0xCA050084u, 0xB8696840u, KILL }, 5, 0,
+          NULL },
+        // ADDS, and an ADD of another register.
+        { { 0xD37E7C29u, 0xB1001D29u, 0xB8696840u, KILL }, 4, 0, NULL },
+        { { 0xD37E7C29u, 0x91001CC9u, 0xB8696840u, KILL }, 4, 0, NULL },
+        // ldr w0, [x2, x9, lsl #2]: the access scales the sum.
+        { { 0xD37EF429u, 0x91001D29u, 0xB8697840u, KILL }, 4, 0, NULL },
+        // lsl w9, w1, #2 wraps at 32 bits.
+        { { 0x531E7429u, 0x91001D29u, 0xB8696840u, KILL }, 4, 0, NULL },
+        // prfm pldl1keep, [x2, x9]
+        { { 0xD37DF029u, 0x91002129u, 0xF8A96840u, KILL }, 4, 0, NULL },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint8_t code[20];
+        for (size_t k = 0; k < cases[i].n; k++) {
+            write_le32(&code[4 * k], cases[i].words[k]);
+        }
+        detail[0] = '\0';
+        int got = run_named_buffer_check(code, cases[i].n * 4u, name,
+                                         detail, sizeof(detail));
+        if (got != cases[i].expect
+                || (cases[i].detail != NULL
+                    && strcmp(detail, cases[i].detail) != 0)) {
+            fprintf(stderr, "index_offset_fold case %zu: %d findings, "
+                    "detail \"%s\"\n", i, got, detail);
+            assert(0);
+        }
+    }
+}
+
 static void test_ldr_sext_fold(void)
 {
     uint8_t code[12];
@@ -21408,6 +21482,7 @@ int main(void)
     test_extend_add_sub_fold();
     test_add_ldr_register_offset();
     test_sxtw_ldr_fold();
+    test_index_offset_fold();
     test_ldr_sext_fold();
     test_add_ldr_imm_offset();
     test_add_ldr_str_multi_fold();

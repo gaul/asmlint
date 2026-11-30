@@ -1255,7 +1255,7 @@ static void plant_mem_shape(unsigned shape);
 // its slots past the first are no landing place for a branch -- unless
 // the plant says otherwise (mem_open), its accesses all through x28.
 // plant_mem_shape's shape 13 is its default.
-#define MEM_SHAPES 18u
+#define MEM_SHAPES 19u
 
 static bool mem_open;
 
@@ -1579,6 +1579,45 @@ static void plant_mem_shape(unsigned shape)
         push_text("%s %c%u, %s", lk[j].mnem, lk[j].reg, t, addr);
         push_clear_gap(1u << t | 1u << d);
         push_text("mov %c%u, %c%u", xcopy ? 'x' : 'w', d, xcopy ? 'x' : 'w', t);
+        mostly_kill(t);
+        break;
+    }
+    case 18: {
+        // An element behind a header: the index scaled into a
+        // temporary, the header's size added to it, and the sum a
+        // plain register offset. The fold moves the offset to the base
+        // and has the access scale -- and, for a word index, extend --
+        // the index itself. A UBFIZ's index carries bits above the
+        // word that the access must not read; an SBFIZ's and an LSL's
+        // are now and then negative.
+        static const struct { const char *ld, *st; char reg; unsigned s; }
+            ak[] = {
+            { "ldr", "str", 'x', 3 }, { "ldr", "str", 'w', 2 },
+            { "ldrh", "strh", 'w', 1 }, { "ldrsw", NULL, 'x', 2 },
+            { "ldrsh", NULL, 'x', 1 }, { "ldr", "str", 'd', 3 },
+            { "ldr", "str", 's', 2 },
+        };
+        unsigned j = rr(7);
+        unsigned how = rr(3);       // LSL, UBFIZ, SBFIZ
+        bool st = !load && ak[j].st != NULL;
+        bool fp = ak[j].reg == 'd' || ak[j].reg == 's';
+        // The shift the access scales by, or now and then another.
+        unsigned sh = rr(8) == 0 ? 1u + rr(3) : ak[j].s;
+        int v = how == 1 ? (int)rr(32) : (int)rr(64) - 32;
+        unsigned off = rr(4) == 0 ? rr(200) : 8u * rr(16);
+        push_text("mov x%u, #%d", i, v);
+        if (how == 1) {
+            push_text("movk x%u, #0x%x, lsl #32", i, 1u + rr(0xFFFFu));
+        }
+        push_text(how == 0 ? "lsl x%u, x%u, #%u"
+                  : how == 1 ? "ubfiz x%u, x%u, #%u, #32"
+                  : "sbfiz x%u, x%u, #%u, #32", t, i, sh);
+        push_text("%s x%u, x%u, #%u", rr(4) == 0 ? "sub" : "add", t, t, off);
+        // The value register: its own, or for a load now and then the
+        // temporary, which the load then kills.
+        unsigned d = fp ? rr(8) : !st && rr(3) == 0 ? t : reg_besides(t, t);
+        push_text("%s %c%u, [x28, x%u]", st ? ak[j].st : ak[j].ld,
+                  ak[j].reg, d, t);
         mostly_kill(t);
         break;
     }
@@ -4522,21 +4561,21 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 113, 121, 50, 50, 161, 50, 50, 50, 50, 50, 110, 51,
-    // mem 0..17
-    50, 194, 200, 195, 71, 67, 200, 50, 62, 138, 59, 119,
-    200, 69, 50, 50, 50, 67,
+    50, 113, 123, 50, 50, 166, 50, 50, 50, 50, 50, 109, 51,
+    // mem 0..18
+    50, 193, 200, 199, 73, 68, 200, 50, 61, 140, 59, 122,
+    200, 70, 50, 50, 50, 66, 54,
     // arith 0..36
-    200, 200, 108, 109, 200, 158, 134, 52, 105, 200, 200, 200,
-    109, 200, 50, 200, 200, 116, 189, 183, 168, 170, 142, 50,
-    119, 50, 109, 50, 50, 139, 50, 50, 111, 50, 62, 54,
+    200, 200, 110, 110, 200, 158, 134, 52, 109, 200, 200, 200,
+    109, 200, 50, 200, 200, 122, 189, 195, 166, 183, 133, 50,
+    117, 50, 108, 50, 50, 139, 50, 50, 112, 50, 61, 55,
     60,
     // fp 0..9
-    66, 79, 50, 106, 50, 50, 136, 67, 50, 50,
+    68, 80, 50, 108, 50, 50, 135, 69, 50, 50,
     // lse 0..2
     50, 50, 50,
     // frame 0..3
-    50, 50, 50, 50,
+    50, 50, 50, 51,
 };
 
 // The weights all draws its shapes by, as running totals: shape_weights,

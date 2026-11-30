@@ -2921,6 +2921,26 @@ bool check_add_ldr_register_offset(armlint_state *state,
 bool check_sxtw_ldr_fold(armlint_state *state, const cs_insn *insn,
                          size_t offset, armlint_finding *out);
 
+// Detect a scaled index, an offset added to it in place, and a
+// register-offset load or store that reads the sum:
+//   ubfiz Xt, Xs, #k, #32 ; add Xt, Xt, #imm ; ldr Rd, [Xn, Xt]
+//     -> add Xt, Xn, #imm ; ldr Rd, [Xt, Ws, uxtw #k]
+// The offset moves to the base and the access scales the index itself,
+// extending a word index with UXTW (UBFIZ) or SXTW (SBFIZ); an LSL of
+// a full register becomes "[Xt, Xs, lsl #k]". The shift must be the
+// one the access scales by (the log2 of its size, so byte accesses
+// never match), the ADD or SUB an immediate one in place without
+// flags, and the access an unscaled LSL/UXTX register offset of Xt:
+// an integer or FP/SIMD LDR or STR, not PRFM. The three must be
+// adjacent. Xt ends holding Xn + imm rather than the scaled index
+// plus imm, so it must be dead afterwards: an integer load into Xt
+// reports at once and anything else defers through the forward
+// register-liveness scan. Xs is not Xt (the rewrite's ADD would
+// overwrite the index before the access reads it), the base is not Xt,
+// and a store does not write Xt.
+bool check_index_offset_fold(armlint_state *state, const cs_insn *insn,
+                             size_t offset, armlint_finding *out);
+
 // Detect an unsigned-offset load immediately followed by an in-place
 // sign-extend (SXTB/SXTH/SXTW) of the loaded register; the pair folds
 // to the matching sign-extending load. Two producer families:

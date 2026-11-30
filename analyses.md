@@ -5137,6 +5137,64 @@ there, so they would want the pool bit alone.
   standalone 32->64 zero-extend is normally a `W`-register `MOV`, not a
   literal `UXTW` instruction.
 
+## index shift + ADD + register-offset LDR/STR foldable to scaled register offset
+
+* An element of an array that sits behind a header. The index is
+  scaled into a temporary, the header's size is added to it, and the
+  sum is used as a plain register offset; moving the offset to the
+  base lets the access scale, and extend, the index itself:
+
+  ```
+  ubfiz x22, x15, #3, #32      ; V8's TurboFan: a double out of a
+  add   x22, x22, #0x7         ; FixedDoubleArray, 8 bytes of header
+  ldr   d1, [x23, x22]         ; less the pointer's tag
+                               ->  add x22, x23, #0x7
+                                   ldr d1, [x22, w15, uxtw #3]
+  ```
+
+  A UBFIZ of a word becomes `uxtw #k`, an SBFIZ `sxtw #k`, and an LSL
+  of a full register `lsl #k`. The ADD may be a SUB, and either may
+  carry `lsl #12`. Integer loads and stores of two bytes and up, the
+  sign-extending loads, and the FP/SIMD registers through `q` (which
+  scales by 16) all fold; a byte access has no scale to fold into.
+* Why it helps: one fewer instruction, and the index reaches the
+  address without passing a shift and an add first. The ADD that
+  remains reads the base, which in a loop over one array is ready long
+  before the index is.
+* Soundness. The address is the same sum modulo 2^64: `base + ((index
+  << k) + offset)` against `(base + offset) + (index << k)`, with the
+  word extended the way the bitfield insert extended it. The shift
+  must be exactly the access's scale, the ADD or SUB an immediate one
+  in place and without flags, and the access an unscaled LSL/UXTX
+  offset of the temporary, the three adjacent. What changes is the
+  temporary, which ends holding `base + offset`: it must be dead
+  afterwards. An integer load into it proves that and reports at
+  once; everything else defers through the forward register-liveness
+  scan. The index is not shifted in place (the rewrite's ADD would
+  overwrite it before the access read it), the base is not the
+  temporary, and a store does not write the temporary. A 32-bit `lsl
+  w, w, #k` is left alone, since it wraps at 32 bits where the
+  access's scaling does not, and so is PRFM.
+* **Where it comes from.** arm64 has no `[base, index, lsl #k, #offset]`
+  form, so a compiler must put the offset on one side. V8 lowers an
+  element access to base plus one computed index before instruction
+  selection, with the header offset already folded into the index,
+  and its selector then sees an ADD where it looks for a shift. clang
+  adds the offset to the base: its own binary (LLVM 24) and bash have
+  no finding.
+* **Corpus, 2026-11-29.** The code V8 ran for JetStream 3 on a
+  Cortex-A76 (the 15,268 sampled code objects of a perf jitdump,
+  12.9M instructions, `-m v8`): **7,584** findings, in TurboFan's
+  JavaScript and wasm code and in the builtins. Weighed by the
+  profile with `tools/weigh_findings.py` they hold 1,110 of 522,976
+  samples, 0.21%, at 286 sites, the fourth check by samples. No other
+  check's count moved.
+* **Verification.** `test_index_offset_fold` (17 word-level cases),
+  `fixtures/index_offset_fold.s`, and `tools/rwfuzz`'s mem shape 18,
+  which builds the three instructions over each shift kind, with
+  word indexes that carry high bits and signed ones that are
+  negative, and runs the rewrite against the original.
+
 ## load + sign-extend foldable to LDRSB/LDRSH/LDRSW
 
 * A zero-extending load immediately re-extended with the sign is the

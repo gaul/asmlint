@@ -1158,6 +1158,25 @@ struct armlint_state {
     size_t sxl_offset;
     char sxl_disasm[ARMLINT_FINDING_LINE_LEN];
 
+    // A scaled index, then the offset added to it, awaiting the
+    // register-offset access that reads the sum (check_index_offset_
+    // fold). ixo_stage is 0 with nothing pending, 1 after the shift
+    // (LSL, UBFIZ or SBFIZ of a word into ixo_rd by ixo_shift) and 2
+    // after the ADD/SUB #imm of ixo_rd in place. ixo_ext names the
+    // shift: 0 LSL, 1 UBFIZ (the access extends with UXTW), 2 SBFIZ
+    // (SXTW).
+    unsigned ixo_stage;
+    unsigned ixo_rd;
+    unsigned ixo_rs;
+    unsigned ixo_shift;
+    unsigned ixo_ext;
+    bool ixo_sub;
+    unsigned ixo_imm;      // the ADD/SUB's imm12
+    bool ixo_imm_lsl12;
+    size_t ixo_offset;
+    char ixo_shift_disasm[ARMLINT_FINDING_LINE_LEN];
+    char ixo_add_disasm[ARMLINT_FINDING_LINE_LEN];
+
     // Pending unsigned-offset load awaiting an adjacent in-place
     // sign-extend (SXTB/SXTH/SXTW) of the loaded register -- the pair
     // folds to the matching sign-extending load LDRSB/LDRSH/LDRSW.
@@ -2606,6 +2625,7 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     state->ao_pending = false;
     state->ext_pending = false;
     state->sxl_pending = false;
+    state->ixo_stage = 0;
     state->lsx_active = false;
     state->lcf_active = false;
     state->add_pending = false;
@@ -22130,6 +22150,166 @@ bool check_sxtw_ldr_fold(armlint_state *state, const cs_insn *insn,
     return produced;
 }
 
+// === index shift + ADD #imm + register-offset access -> scaled index ===
+//
+// An element of an array behind a header: the index is scaled, the
+// header's size added to it, and the sum used as a plain register
+// offset.
+//   ubfiz x22, x15, #3, #32        add x22, x23, #0x7
+//   add   x22, x22, #0x7       ->  ldr d1, [x22, w15, uxtw #3]
+//   ldr   d1, [x23, x22]
+// The offset moves to the base, which leaves the index to the access's
+// own scaled (and extending) register offset. The address is the same
+// sum modulo 2^64; the index register ends holding base + offset in
+// place of index + offset, so it must be dead afterwards.
+bool check_index_offset_fold(armlint_state *state, const cs_insn *insn,
+                             size_t offset, armlint_finding *out)
+{
+    if (insn->size != 4) {
+        state->ixo_stage = 0;
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+    bool produced = false;
+
+    if (state->ixo_stage == 2) {
+        state->ixo_stage = 0;
+        // A register-offset load or store, integer or FP/SIMD:
+        //   size 111 V 00 opc 1 Rm option S 10 Rn Rt
+        unsigned size = (op >> 30) & 0x3u;
+        unsigned opc = (op >> 22) & 0x3u;
+        unsigned rm = (op >> 16) & 0x1Fu;
+        unsigned option = (op >> 13) & 0x7u;
+        unsigned s = (op >> 12) & 0x1u;
+        unsigned rn = (op >> 5) & 0x1Fu;
+        unsigned rt = op & 0x1Fu;
+        bool is_fp = ((op >> 26) & 1u) != 0;
+        bool is_store = false;
+        bool classified = false;
+        unsigned scale = size;
+        const char *mnem = NULL;
+        char rt_buf[8];
+        if ((op & 0x3B200C00u) != 0x38200800u) {
+            // Not a register-offset access.
+        } else if (is_fp) {
+            // opc<1> with size 00 is the 128-bit register.
+            static const char fp_reg[4] = { 'b', 'h', 's', 'd' };
+            char reg = fp_reg[size];
+            if ((opc & 2u) != 0) {
+                classified = size == 0;
+                reg = 'q';
+                scale = 4;
+            } else {
+                classified = true;
+            }
+            is_store = (opc & 1u) == 0;
+            mnem = is_store ? "str" : "ldr";
+            snprintf(rt_buf, sizeof(rt_buf), "%c%u", reg, rt);
+        } else {
+            char rt_wx;
+            classified = classify_int_load(size, opc, &mnem, &rt_wx);
+            if (!classified && classify_int_store(size, opc, &mnem, &rt_wx)) {
+                classified = true;
+                is_store = true;
+            }
+            if (classified) {
+                format_reg(rt_buf, sizeof(rt_buf), rt_wx, rt);
+            }
+        }
+        // The access reads the sum as a full, unscaled offset, and the
+        // shift is the one its own scaling applies. The base is not
+        // the index register (the rewrite's ADD overwrites it), and a
+        // store does not write the sum itself.
+        if (classified
+                && option == 3u && s == 0
+                && rm == state->ixo_rd && rn != state->ixo_rd
+                && scale == state->ixo_shift
+                && !(is_store && !is_fp && rt == state->ixo_rd)) {
+            char base_buf[8];
+            if (rn == 31) {
+                snprintf(base_buf, sizeof(base_buf), "sp");
+            } else {
+                snprintf(base_buf, sizeof(base_buf), "x%u", rn);
+            }
+            char index_buf[24];
+            if (state->ixo_ext == 0) {
+                snprintf(index_buf, sizeof(index_buf), "x%u, lsl #%u",
+                    state->ixo_rs, state->ixo_shift);
+            } else {
+                snprintf(index_buf, sizeof(index_buf), "w%u, %s #%u",
+                    state->ixo_rs, state->ixo_ext == 1 ? "uxtw" : "sxtw",
+                    state->ixo_shift);
+            }
+            out->name = "index shift + ADD + register-offset LDR/STR "
+                        "foldable to scaled register offset";
+            out->start_offset = state->ixo_offset;
+            out->insn_count = 3;
+            clear_finding_strings(out);
+            snprintf(out->detail, sizeof(out->detail),
+                "-> %s x%u, %s, #0x%x%s ; %s %s, [x%u, %s]",
+                state->ixo_sub ? "sub" : "add", state->ixo_rd, base_buf,
+                state->ixo_imm, state->ixo_imm_lsl12 ? ", lsl #12" : "",
+                mnem, rt_buf, state->ixo_rd, index_buf);
+            finding_rewrite_tail(out);
+            snprintf(out->lines[0], sizeof(out->lines[0]),
+                "%s", state->ixo_shift_disasm);
+            snprintf(out->lines[1], sizeof(out->lines[1]),
+                "%s", state->ixo_add_disasm);
+            snprintf(out->lines[2], sizeof(out->lines[2]),
+                "%s %s", insn->mnemonic, insn->op_str);
+            // An integer load into the index register kills it here;
+            // otherwise a later instruction must.
+            if (!is_store && !is_fp && rt == state->ixo_rd) {
+                produced = true;
+            } else {
+                defer_dead_mov(state, out, state->ixo_rd);
+            }
+        }
+    } else if (state->ixo_stage == 1) {
+        state->ixo_stage = 0;
+        // ADD/SUB Xd, Xd, #imm12{, LSL #12}, without flags.
+        if ((op & 0xBF800000u) == 0x91000000u
+                && (op & 0x1Fu) == state->ixo_rd
+                && ((op >> 5) & 0x1Fu) == state->ixo_rd) {
+            state->ixo_stage = 2;
+            state->ixo_sub = ((op >> 30) & 1u) != 0;
+            state->ixo_imm = (op >> 10) & 0xFFFu;
+            state->ixo_imm_lsl12 = ((op >> 22) & 1u) != 0;
+            snprintf(state->ixo_add_disasm, sizeof(state->ixo_add_disasm),
+                "%s %s", insn->mnemonic, insn->op_str);
+            return false;
+        }
+    }
+
+    // Open: LSL Xd, Xn, #k, or UBFIZ/SBFIZ Xd, Xn, #k, #32, for the k
+    // a register offset can scale by. All three are UBFM/SBFM with
+    // immr = 64 - k; imms is 63 - k for the LSL and 31 for a word.
+    // Xd is not Xn, which the rewrite's ADD would overwrite before the
+    // access reads it.
+    bool is_ubfm = (op & 0xFFC00000u) == 0xD3400000u;
+    bool is_sbfm = (op & 0xFFC00000u) == 0x93400000u;
+    if (is_ubfm || is_sbfm) {
+        unsigned immr = (op >> 16) & 0x3Fu;
+        unsigned imms = (op >> 10) & 0x3Fu;
+        unsigned rn = (op >> 5) & 0x1Fu;
+        unsigned rd = op & 0x1Fu;
+        unsigned k = 64u - immr;
+        if (k >= 1 && k <= 4 && rd != 31 && rn != 31 && rd != rn
+                && (imms == 31u || (is_ubfm && imms == 63u - k))) {
+            state->ixo_stage = 1;
+            state->ixo_rd = rd;
+            state->ixo_rs = rn;
+            state->ixo_shift = k;
+            state->ixo_ext = imms != 31u ? 0u : (is_ubfm ? 1u : 2u);
+            state->ixo_offset = offset;
+            snprintf(state->ixo_shift_disasm,
+                sizeof(state->ixo_shift_disasm), "%s %s",
+                insn->mnemonic, insn->op_str);
+        }
+    }
+    return produced;
+}
+
 // Map an accepted load/store mnemonic to its unscaled (LDUR/STUR
 // family) counterpart, used when the folded byte offset is negative or
 // misaligned and only the signed-9-bit unscaled form encodes it.
@@ -26106,6 +26286,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_ext_shift_discard,
     check_add_ldr_register_offset,
     check_sxtw_ldr_fold,
+    check_index_offset_fold,
     check_ldr_sext_fold,
     check_add_ldr_imm_offset,
     check_add_ldr_str_multi_fold,
