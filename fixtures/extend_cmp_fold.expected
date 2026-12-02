@@ -1,0 +1,100 @@
+extend + ADD/SUB foldable to extended-register form at offset: 0x0 <_main>: -> add x12, x8, w11, uxtw (2 instructions)
+  mov w11, w11
+  add x12, x8, x11
+
+extend + ADD/SUB foldable to extended-register form at offset: 0xc <_main+0xc>: -> add x9, x2, w1, uxtw (2 instructions)
+  mov w9, w1
+  add x9, x2, x9
+
+register write overwritten unread at offset: 0x10 <_main+0x10>: -> delete; x9 is overwritten before any read (1 instructions)
+  add x9, x2, x9
+  ubfx x9, x1, #0, #0x20
+
+low-32 zero-extension foldable to MOV Wd, Wn at offset: 0x14 <_main+0x14>: -> mov w9, w1 (1 instructions)
+  ubfx x9, x1, #0, #0x20
+
+extend + ADD/SUB foldable to extended-register form at offset: 0x14 <_main+0x14>: -> sub x9, x2, w1, uxtw #2 (2 instructions)
+  ubfx x9, x1, #0, #0x20
+  sub x9, x2, x9, lsl #2
+
+register write overwritten unread at offset: 0x18 <_main+0x18>: -> delete; x9 is overwritten before any read (1 instructions)
+  sub x9, x2, x9, lsl #2
+  mov w9, w1
+
+extend + ADD/SUB foldable to extended-register form at offset: 0x1c <_main+0x1c>: -> cmp x2, w1, uxtw (2 instructions)
+  mov w9, w1
+  cmp x2, x9
+
+register write overwritten unread at offset: 0x24 <_main+0x24>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #2
+  sxtw x9, w1
+
+compare whose flags are overwritten unread at offset: 0x20 <_main+0x20>: -> delete; NZCV overwritten unread by cmp x2, x9 (1 instructions)
+  cmp x2, x9
+
+extend + ADD/SUB foldable to extended-register form at offset: 0x28 <_main+0x28>: -> cmp x2, w1, sxtw (2 instructions)
+  sxtw x9, w1
+  cmp x2, x9
+
+register write overwritten unread at offset: 0x30 <_main+0x30>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #3
+  sxtw x9, w1
+
+compare whose flags are overwritten unread at offset: 0x2c <_main+0x2c>: -> delete; NZCV overwritten unread by cmn x9, x2 (1 instructions)
+  cmp x2, x9
+
+extend + ADD/SUB foldable to extended-register form at offset: 0x34 <_main+0x34>: -> cmn x2, w1, sxtw (2 instructions)
+  sxtw x9, w1
+  cmn x9, x2
+
+register write overwritten unread at offset: 0x3c <_main+0x3c>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #4
+  uxtb w9, w1
+
+compare whose flags are overwritten unread at offset: 0x38 <_main+0x38>: -> delete; NZCV overwritten unread by cmp w2, w9 (1 instructions)
+  cmn x9, x2
+
+extend + ADD/SUB foldable to extended-register form at offset: 0x40 <_main+0x40>: -> cmp w2, w1, uxtb (2 instructions)
+  uxtb w9, w1
+  cmp w2, w9
+
+register write overwritten unread at offset: 0x48 <_main+0x48>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #5
+  mov w9, w1
+
+compare whose flags are overwritten unread at offset: 0x44 <_main+0x44>: -> delete; NZCV overwritten unread by cmp x9, x2 (1 instructions)
+  cmp w2, w9
+
+register write overwritten unread at offset: 0x54 <_main+0x54>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #6
+  mov w9, w1
+
+compare whose flags are overwritten unread at offset: 0x50 <_main+0x50>: -> delete; NZCV overwritten unread by cmp x2, x9 (1 instructions)
+  cmp x9, x2
+
+register write overwritten unread at offset: 0x64 <_main+0x64>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #7
+  mov w9, w1
+
+register write overwritten unread at offset: 0x6c <_main+0x6c>: -> delete; w9 is overwritten before any read (1 instructions)
+  add w9, w2, w9
+  sxtw x9, w1
+
+compare whose flags are overwritten unread at offset: 0x5c <_main+0x5c>: -> delete; NZCV overwritten unread by cmp x2, x9 (1 instructions)
+  cmp x2, x9
+
+ADD/SUB of a live extend foldable to extended-register form at offset: 0x70 <_main+0x70>: -> cmp x2, w1, sxtw (extend stays) (2 instructions)
+  sxtw x9, w1
+  cmp x2, x9
+
+Optimization opportunities by type:
+       9  register write overwritten unread
+       7  extend + ADD/SUB foldable to extended-register form
+       6  compare whose flags are overwritten unread
+       1  ADD/SUB of a live extend foldable to extended-register form
+       1  low-32 zero-extension foldable to MOV Wd, Wn
+
+Optimization opportunities by function:
+      24  _main
+
+24 optimization opportunities in 32 instructions

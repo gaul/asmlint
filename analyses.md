@@ -185,6 +185,21 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   * `uxtb w0, w1 ; sub w0, w3, w0` -> `sub w0, w3, w1, uxtb`
   The extended operand is always rendered as a `W` register, since
   these extends source 32 bits or fewer.
+* The 32-bit zero-extend folds too, as `uxtw`, in both its spellings:
+  a `W`-register `MOV` (whose write clears the top half) and `UBFX
+  Xd, Xn, #0, #32`. It may be in place:
+  * `mov w11, w11 ; add x12, x8, x11` -> `add x12, x8, w11, uxtw`
+  * `ubfx x9, x1, #0, #32 ; sub x9, x2, x9, lsl #2`
+    -> `sub x9, x2, w1, uxtw #2`
+* `CMP` and `CMN` are consumers as well. They are `SUBS`/`ADDS` into
+  ZR, and unlike the flagless forms keep `Rd = 31` as ZR in the
+  extended-register encoding, where they have spellings of their own:
+  * `sxtw x9, w1 ; cmp x2, x9` -> `cmp x2, w1, sxtw`
+  * `mov w9, w1 ; cmp x2, x9` -> `cmp x2, w1, uxtw`
+  * `uxtb w9, w1 ; cmp w2, w9` -> `cmp w2, w1, uxtb`
+  A compare overwrites nothing, so these always wait for the liveness
+  scan. `CMN` commutes; `CMP` folds only with the extension as its
+  second operand.
 * What you actually save: one instruction (4 bytes, a decode slot,
   I-cache), and -- unlike the pre-/post-index LDR/STR folds, which are
   backend-neutral -- usually a cycle of latency. The extended-register
@@ -215,9 +230,23 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   extended-register option computes. The W-form sign-extends do not
   get the relaxation: they too zero the high half, where the X-form
   `SXT` option would replicate the sign. Extend of, or
-  into, ZR is excluded. The standalone 32->64 zero-extend `UXTW` is not
-  matched as a producer: it is normally a `W`-register `MOV` (a `W`
-  write already zeros the upper half), not a literal instruction.
+  into, ZR is excluded.
+* When the extension cannot be shown dead, a sign- or sub-word
+  extension still gets the consumer-only finding ("ADD/SUB of a live
+  extend ..."), which takes the extension off the consumer's path. A
+  32-bit zero-extend does not: left in place it is a register copy,
+  free to read through on most cores, so there is nothing to report
+  unless it can go.
+* **Corpus, 2026-12-02**, what the zero-extend producers and the
+  compare consumers add. The code V8 ran for JetStream 3: **2,423**
+  folds (96 -> 2,519), nearly all the in-place `mov w11, w11` in
+  front of an address `add`. SpiderMonkey's Ion code: 1,366, every
+  one a consumer-only finding, `sxtw x7, w7 ; cmp x3, x7` with the
+  extension used again. Its wasm code 445 folds and 126
+  consumer-only, its Baseline code 143 folds; librustc_driver 248
+  and 37, Firefox's libxul 97 and 33, clang 89 and 18. Other checks
+  lose 55 findings across the seven corpora to the single deferral
+  slot, 30 of them in Ion.
 
 ## extension discarded by logical-op shift
 

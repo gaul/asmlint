@@ -1810,8 +1810,8 @@ static void push_chain(char w, unsigned r, uint64_t v)
     }
 }
 
-// arith's shapes: cases 0..30, its default (31), and 32..36.
-#define ARITH_SHAPES 37u
+// arith's shapes: cases 0..30, its default (31), and 32..37.
+#define ARITH_SHAPES 38u
 
 static void plant_arith_at(unsigned shape)
 {
@@ -2662,6 +2662,46 @@ static void plant_arith_at(unsigned shape)
             push_text("mov x%u, #%u", a, 0xD1Eu + rr(16));
         } else if (after == 1) {
             push_text("add x%u, x%u, x%u", c, c, a);
+        }
+        break;
+    }
+    case 37: {
+        // An extension, then the ADD, SUB, CMP or CMN of its result:
+        // the extended-register form. The 32-bit zero extension is a
+        // W-register MOV or a UBFX; the source's high bits are
+        // whatever the body left there. A compare's flags are caught
+        // by a CSET into the extension's register, which also ends it.
+        static const struct { const char *text; bool x; } ex[] = {
+            { "mov w%u, w%u", true }, { "ubfx x%u, x%u, #0, #32", true },
+            { "sxtw x%u, w%u", true }, { "sxtb x%u, w%u", true },
+            { "sxth x%u, w%u", true }, { "sxtb w%u, w%u", false },
+            { "sxth w%u, w%u", false }, { "uxtb w%u, w%u", false },
+            { "uxth w%u, w%u", false },
+        };
+        static const char *const use[] = { "add", "sub", "adds", "subs",
+                                           "cmp", "cmn" };
+        unsigned j = rr(9);
+        unsigned u = rr(6);
+        // A W-form zero extension also feeds an X consumer.
+        bool cx = ex[j].x || (j >= 7 && rr(3) == 0);
+        char cw = cx ? 'x' : 'w';
+        bool first = rr(3) == 0;    // the extension as the first source
+        unsigned sh = rr(4) == 0 ? 1u + rr(5) : 0;
+        char tail[16] = "";
+        if (sh != 0 && !first) {
+            snprintf(tail, sizeof(tail), ", lsl #%u", sh);
+        }
+        push_text(ex[j].text, a, rr(4) == 0 ? a : b);
+        if (u >= 4) {
+            push_text("%s %c%u, %c%u%s", use[u], cw, first ? a : c, cw,
+                      first ? c : a, tail);
+            push_text("cset w%u, %s", a, cc);
+        } else {
+            push_text("%s %c%u, %c%u, %c%u%s", use[u], cw, d, cw,
+                      first ? a : c, cw, first ? c : a, tail);
+            if (d != a) {
+                mostly_kill(a);
+            }
         }
         break;
     }
@@ -4700,21 +4740,21 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 115, 127, 50, 50, 163, 50, 50, 50, 50, 50, 113, 52,
+    50, 118, 135, 50, 50, 165, 50, 50, 50, 50, 50, 121, 54,
     // mem 0..20
-    50, 197, 200, 51, 74, 69, 200, 50, 64, 140, 60, 124,
-    200, 72, 50, 50, 50, 68, 57, 200, 60,
-    // arith 0..36
-    200, 200, 112, 112, 200, 162, 135, 53, 112, 200, 200, 200,
-    114, 200, 50, 200, 200, 124, 196, 188, 174, 185, 133, 50,
-    120, 50, 116, 50, 50, 144, 50, 50, 114, 50, 61, 56,
-    61,
+    51, 200, 200, 57, 74, 70, 200, 50, 66, 145, 61, 126,
+    200, 72, 50, 50, 50, 70, 56, 200, 61,
+    // arith 0..37
+    200, 200, 112, 116, 200, 164, 140, 54, 80, 200, 200, 200,
+    114, 200, 50, 200, 200, 130, 199, 187, 169, 184, 134, 50,
+    124, 50, 116, 50, 50, 143, 50, 50, 116, 50, 62, 57,
+    63, 50,
     // fp 0..9
-    69, 83, 50, 110, 51, 50, 136, 70, 50, 50,
+    70, 84, 50, 111, 51, 50, 141, 72, 50, 50,
     // lse 0..2
     50, 50, 50,
     // frame 0..3
-    50, 50, 50, 51,
+    50, 50, 50, 53,
 };
 
 // The weights all draws its shapes by, as running totals: shape_weights,

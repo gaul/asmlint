@@ -14593,6 +14593,98 @@ static void test_load_narrow(void)
     }
 }
 
+static void test_extend_cmp_zext_fold(void)
+{
+    static const char *const E =
+        "extend + ADD/SUB foldable to extended-register form";
+    static const char *const LV =
+        "ADD/SUB of a live extend foldable to extended-register form";
+    char detail[ARMLINT_FINDING_DETAIL_LEN];
+    const struct {
+        const char *name;
+        uint32_t words[4];
+        size_t n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // mov w11, w11 ; add x12, x8, x11 ; mov x11, #1: V8 extends an
+        // index in place
+        { E, { 0x2A0B03EBu, 0x8B0B010Cu, 0xD280002Bu }, 3, 1,
+          "-> add x12, x8, w11, uxtw" },
+        // mov w9, w1 ; add x9, x2, x9: the ADD overwrites the extension
+        { E, { 0x2A0103E9u, 0x8B090049u }, 2, 1,
+          "-> add x9, x2, w1, uxtw" },
+        // ubfx x9, x1, #0, #32 ; sub x9, x2, x9, lsl #2
+        { E, { 0xD3407C29u, 0xCB090849u }, 2, 1,
+          "-> sub x9, x2, w1, uxtw #2" },
+        // mov w9, w1 ; add x9, x9, x2: ADD commutes
+        { E, { 0x2A0103E9u, 0x8B020129u }, 2, 1,
+          "-> add x9, x2, w1, uxtw" },
+        // mov w9, w1 ; cmp x2, x9 ; mov x9, #0xd1ed
+        { E, { 0x2A0103E9u, 0xEB09005Fu, 0xD29A3DA9u }, 3, 1,
+          "-> cmp x2, w1, uxtw" },
+        // sxtw x9, w1 ; cmp x2, x9 ; mov x9, #0xd1ed
+        { E, { 0x93407C29u, 0xEB09005Fu, 0xD29A3DA9u }, 3, 1,
+          "-> cmp x2, w1, sxtw" },
+        // sxtw x9, w1 ; cmn x9, x2 ; mov x9, #0xd1ed: CMN commutes
+        { E, { 0x93407C29u, 0xAB02013Fu, 0xD29A3DA9u }, 3, 1,
+          "-> cmn x2, w1, sxtw" },
+        // uxtb w9, w1 ; cmp w2, w9 ; mov x9, #0xd1ed
+        { E, { 0x53001C29u, 0x6B09005Fu, 0xD29A3DA9u }, 3, 1,
+          "-> cmp w2, w1, uxtb" },
+        // sxth x9, w1 ; cmp x2, x9, lsl #1 ; mov x9, #0xd1ed
+        { E, { 0x93403C29u, 0xEB09045Fu, 0xD29A3DA9u }, 3, 1,
+          "-> cmp x2, w1, sxth #1" },
+        // mov w9, w1 ; cmp x9, x2 ; mov x9, #0xd1ed: CMP does not
+        // commute
+        { E, { 0x2A0103E9u, 0xEB02013Fu, 0xD29A3DA9u }, 3, 0, NULL },
+        // mov w9, w1 ; sub x9, x9, x2: nor does SUB
+        { E, { 0x2A0103E9u, 0xCB020129u }, 2, 0, NULL },
+        // mov w9, w1 ; add w9, w2, w9: a 32-bit ADD never saw the
+        // extension
+        { E, { 0x2A0103E9u, 0x0B090049u }, 2, 0, NULL },
+        // mov x9, x1 ; add x9, x2, x9: a 64-bit copy extends nothing
+        { E, { 0xAA0103E9u, 0x8B090049u }, 2, 0, NULL },
+        // mov w9, wzr ; add x9, x2, x9: a zero
+        { E, { 0x2A1F03E9u, 0x8B090049u }, 2, 0, NULL },
+        // mov w9, w1 ; cmp x2, x9, lsl #5 ; mov x9, #0xd1ed: an extended
+        // operand shifts by at most 4
+        { E, { 0x2A0103E9u, 0xEB09145Fu, 0xD29A3DA9u }, 3, 0, NULL },
+        // mov w9, w1 ; cmp xzr, x9 ; mov x9, #0xd1ed: the first operand
+        // would become SP
+        { E, { 0x2A0103E9u, 0xEB0903FFu, 0xD29A3DA9u }, 3, 0, NULL },
+        // mov w9, w1 ; cmp x2, x9: nothing proves x9 dead
+        { E, { 0x2A0103E9u, 0xEB09005Fu }, 2, 0, NULL },
+        // mov w9, w1 ; cmp x2, x9 ; ret: and a zero-extend left in place
+        // is no finding
+        { LV, { 0x2A0103E9u, 0xEB09005Fu, 0xD65F03C0u }, 3, 0, NULL },
+        // sxtw x9, w1 ; cmp x2, x9 ; ret: a sign-extend left in place is
+        // one
+        { LV, { 0x93407C29u, 0xEB09005Fu, 0xD65F03C0u }, 3, 1,
+          "-> cmp x2, w1, sxtw (extend stays)" },
+        // mov w9, w1 ; add x3, x2, x9 ; add x4, x4, x9 ; mov x9,
+        // #0xd1ed: x9 is read again
+        { E, { 0x2A0103E9u, 0x8B090043u, 0x8B090084u, 0xD29A3DA9u }, 4, 0, NULL },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint8_t code[16];
+        for (size_t k = 0; k < cases[i].n; k++) {
+            write_le32(&code[4 * k], cases[i].words[k]);
+        }
+        detail[0] = '\0';
+        int got = run_named_buffer_check(code, cases[i].n * 4u,
+                                         cases[i].name, detail,
+                                         sizeof(detail));
+        if (got != cases[i].expect
+                || (cases[i].detail != NULL
+                    && strcmp(detail, cases[i].detail) != 0)) {
+            fprintf(stderr, "test_extend_cmp_zext_fold case %zu: %d findings, "
+                    "detail \"%s\"\n", i, got, detail);
+            assert(0);
+        }
+    }
+}
+
 static void test_index_offset_fold(void)
 {
     const char *name = "index shift + ADD + register-offset LDR/STR "
@@ -21750,6 +21842,7 @@ int main(void)
     test_sxtw_ldr_fold();
     test_index_ldr_fold_kinds();
     test_load_narrow();
+    test_extend_cmp_zext_fold();
     test_index_offset_fold();
     test_ldr_sext_fold();
     test_add_ldr_imm_offset();

@@ -20187,9 +20187,9 @@ static const char *const extend_option_name[8] = {
 // (W=false, X=true; it must match the consumer), and Rd/Rn (Rn is the
 // source, always read as a W register by these extends).
 //
-// A standalone 32->64 zero-extend (UXTW) is normally a W-register MOV,
-// not a literal instruction, so the X-form UBFM zero-extend is not
-// matched; only the W-form UXTB/UXTH are taken.
+// The 32->64 zero-extend is taken in both its spellings, the
+// W-register MOV (whose write clears the top half) and the literal
+// UBFX Xd, Xn, #0, #32; both give option UXTW and an X-form result.
 static bool decode_extend_producer(uint32_t op, unsigned *out_option,
                                    bool *out_is_64bit, unsigned *out_rd,
                                    unsigned *out_rn)
@@ -20210,6 +20210,22 @@ static bool decode_extend_producer(uint32_t op, unsigned *out_option,
         *out_is_64bit = false;
         *out_rd = rd;
         *out_rn = rn;
+        return true;
+    }
+    if ((op & 0xFFFFFC00u) == 0xD3407C00u) {
+        // UBFX Xd, Xn, #0, #32.
+        *out_option = 2u;
+        *out_is_64bit = true;
+        *out_rd = op & 0x1Fu;
+        *out_rn = (op >> 5) & 0x1Fu;
+        return true;
+    }
+    if ((op & 0xFFE0FFE0u) == 0x2A0003E0u) {
+        // MOV Wd, Wm.
+        *out_option = 2u;
+        *out_is_64bit = true;
+        *out_rd = op & 0x1Fu;
+        *out_rn = (op >> 16) & 0x1Fu;
         return true;
     }
     return false;
@@ -20254,15 +20270,19 @@ bool check_extend_add_sub_fold(armlint_state *state, const cs_insn *insn,
             // The independent operand must not be register 31: the
             // shifted-register consumer read it as ZR, but Rn = 31 in
             // the extended-register rewrite means SP, so the fold
-            // would change the operand. Rd = 31 is excluded for the
-            // same reason, and more sharply: the shifted-register
-            // consumer's Rd = 31 is a discarded ZR write, but the
-            // extended-register rewrite's Rd = 31 is SP -- the fold
-            // would turn dead code into a stack-pointer update.
+            // would change the operand. Rd = 31 without flags is
+            // excluded for the same reason, and more sharply: the
+            // shifted-register consumer's Rd = 31 is a discarded ZR
+            // write, but the extended-register rewrite's Rd = 31 is
+            // SP -- the fold would turn dead code into a
+            // stack-pointer update. With flags Rd = 31 is ZR in both
+            // forms: CMP and CMN, which have extended-register
+            // spellings of their own.
             // A non-zero LSL rides on Rm, so only the Rm slot
             // qualifies then; with LSL #0, ADD/ADDS commute and the
             // extend may sit in either source.
-            if (rd != 31) {
+            bool is_cmp = rd == 31 && is_s;
+            if (rd != 31 || is_cmp) {
                 if (rm == t && rn != t && rn != 31) {
                     valid = true;
                     indep = rn;
@@ -20291,9 +20311,18 @@ bool check_extend_add_sub_fold(armlint_state *state, const cs_insn *insn,
                 // consumer, which reads the source directly and keeps
                 // the extend (valid regardless of liveness).
                 char w_or_x = sf ? 'x' : 'w';
-                const char *mnem = is_sub ? (is_s ? "subs" : "sub")
+                const char *mnem = is_cmp ? (is_sub ? "cmp" : "cmn")
+                                 : is_sub ? (is_s ? "subs" : "sub")
                                           : (is_s ? "adds" : "add");
                 const char *ext = extend_option_name[opt];
+                // "cmp xn" where the others have "add xd, xn".
+                char head[24];
+                if (is_cmp) {
+                    snprintf(head, sizeof(head), "%s", mnem);
+                } else {
+                    snprintf(head, sizeof(head), "%s %c%u,", mnem, w_or_x,
+                        rd);
+                }
 
                 out->name =
                     "extend + ADD/SUB foldable to extended-register form";
@@ -20305,13 +20334,13 @@ bool check_extend_add_sub_fold(armlint_state *state, const cs_insn *insn,
                 // through SXTW all source 32 bits or fewer).
                 if (lsl == 0) {
                     snprintf(out->detail, sizeof(out->detail),
-                        "-> %s %c%u, %c%u, w%u, %s",
-                        mnem, w_or_x, rd, w_or_x, indep,
+                        "-> %s %c%u, w%u, %s",
+                        head, w_or_x, indep,
                         state->ext_pending_rs, ext);
                 } else {
                     snprintf(out->detail, sizeof(out->detail),
-                        "-> %s %c%u, %c%u, w%u, %s #%u",
-                        mnem, w_or_x, rd, w_or_x, indep,
+                        "-> %s %c%u, w%u, %s #%u",
+                        head, w_or_x, indep,
                         state->ext_pending_rs, ext, lsl);
                 }
                 finding_rewrite_tail(out);
@@ -20320,16 +20349,22 @@ bool check_extend_add_sub_fold(armlint_state *state, const cs_insn *insn,
                     "%s", state->ext_pending_disasm);
                 if (lsl == 0) {
                     snprintf(out->lines[1], sizeof(out->lines[1]),
-                        "%s %c%u, %c%u, %c%u",
-                        mnem, w_or_x, rd, w_or_x, rn, w_or_x, rm);
+                        "%s %c%u, %c%u",
+                        head, w_or_x, rn, w_or_x, rm);
                 } else {
                     snprintf(out->lines[1], sizeof(out->lines[1]),
-                        "%s %c%u, %c%u, %c%u, lsl #%u",
-                        mnem, w_or_x, rd, w_or_x, rn, w_or_x, rm, lsl);
+                        "%s %c%u, %c%u, lsl #%u",
+                        head, w_or_x, rn, w_or_x, rm, lsl);
                 }
 
                 if (rd == t) {
                     produced = true;
+                } else if (opt == 2u) {
+                    // A zero-extend left in place costs the consumer
+                    // nothing to read through (a register copy is
+                    // free on most cores), so there is no finding
+                    // unless it can go.
+                    defer_dead_mov(state, out, t);
                 } else {
                     armlint_finding fb;
                     fb.name = "ADD/SUB of a live extend foldable to "
@@ -20348,7 +20383,7 @@ bool check_extend_add_sub_fold(armlint_state *state, const cs_insn *insn,
                     state->pending_mz_has_fallback = true;
                     state->pending_mz_fallback = fb;
                 }
-            } else if (valid && lsl >= reg_w - ext_w) {
+            } else if (valid && !is_cmp && lsl >= reg_w - ext_w) {
                 // The LSL shifts every extended bit out of the
                 // register: only source bits [0, reg_w-lsl) remain
                 // visible, all within the extension's width, so the
@@ -20409,11 +20444,9 @@ bool check_extend_add_sub_fold(armlint_state *state, const cs_insn *insn,
             state->ext_pending_rs = e_rn;
             state->ext_pending_option = e_option;
             state->ext_pending_offset = offset;
-            char pw = e_is_64 ? 'x' : 'w';
             snprintf(state->ext_pending_disasm,
-                sizeof(state->ext_pending_disasm),
-                "%s %c%u, w%u",
-                extend_option_name[e_option], pw, e_rd, e_rn);
+                sizeof(state->ext_pending_disasm), "%s %s",
+                insn->mnemonic, insn->op_str);
         }
     }
 

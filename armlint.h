@@ -2813,19 +2813,23 @@ bool check_add_one_csel_fold(armlint_state *state, const cs_insn *insn,
 // defers through the forward register-liveness scan. The other source
 // operand must not also be the extend's Rd -- nor register 31, which
 // the shifted-register consumer read as ZR but the extended-register
-// rewrite would read as SP. Rd = 31 consumers are excluded for the
-// same reason, and more sharply: the shifted-register consumer's
-// Rd = 31 is a discarded ZR write, but the extended-register
-// rewrite's Rd = 31 is SP -- the fold would turn dead code into a
-// stack-pointer update. The producer form (W vs X) must match the
+// rewrite would read as SP. Flagless Rd = 31 consumers are excluded
+// for the same reason, and more sharply: the shifted-register
+// consumer's Rd = 31 is a discarded ZR write, but the
+// extended-register rewrite's Rd = 31 is SP -- the fold would turn
+// dead code into a stack-pointer update. With flags Rd = 31 is ZR in
+// both encodings, so CMP and CMN fold, rendered under those names
+// (sxtw x9, w1 ; cmp x2, x9 -> cmp x2, w1, sxtw); they overwrite
+// nothing and always take the deferred tier. The producer form (W vs X) must match the
 // consumer's, with one relaxation: a W-form zero-extend (UXTB/UXTH)
 // also folds into an X-form consumer, because the W write zeroed bits
 // 63..32 and that is exactly what the X-form extended-register
 // UXTB/UXTH option computes. The W-form sign-extends do not get the
 // relaxation (they too zero the high half, where the X-form SXT
 // option would replicate the sign). Extend of/into ZR is excluded.
-// The standalone 32->64 zero-extend (UXTW, normally a W MOV) is not
-// matched as a producer.
+// The 32->64 zero-extend is a producer in both spellings, MOV Wd, Wm
+// and UBFX Xd, Xn, #0, #32, folding as UXTW into an X-form consumer
+// (mov w11, w11 ; add x12, x8, x11 -> add x12, x8, w11, uxtw).
 //
 // The consumer may also carry an LSL of up to 4 on Rm -- the
 // extended-register operand encodes extend plus shift together
@@ -2838,7 +2842,9 @@ bool check_add_one_csel_fold(armlint_state *state, const cs_insn *insn,
 // shapes, when the deleting proof fails the pair downgrades to
 // rewriting only the consumer -- it reads the source directly and the
 // extend stays ("ADD/SUB of a live extend foldable to
-// extended-register form"), valid regardless of liveness. This is the
+// extended-register form"), valid regardless of liveness; a 32-bit
+// zero-extend gets no such downgrade, since reading through a
+// register copy costs nothing. This is the
 // shape a compiler emits for `base + ((long) i << k)` addressing when
 // it merges the shift but not the widening conversion into the
 // operand.
