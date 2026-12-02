@@ -114,6 +114,11 @@ operation on known values foldable to MOV #imm at offset: 0xe4 <_main+0xe4>: -> 
   mov x1, #7
   add x8, x1, #0x10
 
+register write overwritten unread at offset: 0x98 <_main+0x98>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #7
+  ... 21 instructions ...
+  add x9, x8, #1
+
 operation on known values foldable to MOV #imm at offset: 0xf0 <_main+0xf0>: -> mov x9, #0x18 (x8 is 0x17) (1 instructions)
   add x8, x1, #0x10
   add x9, x8, #1
@@ -181,13 +186,13 @@ operation on known values foldable to MOV #imm at offset: 0x168 <_main+0x168>: -
   add x8, x1, #0x10
 
 Optimization opportunities by type:
-      16  register write overwritten unread
+      17  register write overwritten unread
       13  ADD foldable into every access it feeds
       10  operation on known values foldable to MOV #imm
        1  ADD + STR foldable to immediate-offset STR
        1  register already holds the recomputed value
 
 Optimization opportunities by function:
-      41  _main
+      42  _main
 
-41 optimization opportunities in 94 instructions
+42 optimization opportunities in 94 instructions

@@ -66,11 +66,16 @@ register write overwritten unread at offset: 0x5c <_main+0x5c>: -> delete; x8 is
   asr x8, x8, #0x18
   ldr x8, [sp]
 
+register write overwritten unread at offset: 0x14 <_main+0x14>: -> delete; x3 is overwritten before any read (1 instructions)
+  ubfx x3, x8, #0x20, #0x10
+  ... 19 instructions ...
+  ubfx x3, x8, #0x20, #0x10
+
 Optimization opportunities by type:
-       9  register write overwritten unread
+      10  register write overwritten unread
        8  load + field extract foldable to narrower load
 
 Optimization opportunities by function:
-      17  _main
+      18  _main
 
-17 optimization opportunities in 28 instructions
+18 optimization opportunities in 28 instructions

@@ -326,7 +326,20 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   state their prologue left in NZCV), an unsafe
   terminator (B unconditional, BR, or a conditional CBZ/CBNZ/TBZ/TBNZ
   whose taken target may still observe the flags), or after a
-  16-instruction window with no decision.
+  32-instruction window with no decision.
+* **The window, 2026-12-02.** Every forward proof -- flags or a
+  register dead, a write overwritten unread -- and every producer
+  awaiting its consumer shares one bound, `LIVENESS_WINDOW`. It was
+  16 instructions and is 32. The proofs are the same straight-line
+  scans, only longer. Gained: the code V8 ran for JetStream 3 5,065
+  (this fold 3,105, the sign-test TBZ fold 1,135), SpiderMonkey's
+  wasm code 2,598, Firefox's libxul 595, librustc_driver 463,
+  SpiderMonkey's Ion code 124, clang 55. The only counts that fall
+  are three consumer-only findings in the wasm code (95 in all)
+  whose full fold now proves. The curve flattens: a further 617, 485,
+  77, 32 and 26 at 48 instructions, and 123, 79, 73, 17 and 5 more at
+  64. The store-forwarding note of the LDP/STP folds keeps its own
+  16 (`FORWARDING_WINDOW`): that distance describes the store buffer.
 * The taken edge gets the same scan, run from the branch target before
   the finding is even deferred (`nzcv_dead_at_target`, shared with the
   CMPBR fold), because compiled code does not always retire the flags
@@ -338,7 +351,7 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   from before the compare.
   The target scan follows the branches that leave the flags alone --
   a B to its destination, a CBZ/CBNZ/TBZ/TBNZ down both edges, each
-  straight run under its own 16-instruction window, 64 instructions
+  straight run under its own 32-instruction window, 128 instructions
   and 8 pending edges in all -- and refuses on a reader, an indirect
   jump, a path leaving the scanned buffer, an expired window or an
   exhausted bound. Against what the fall-through proof alone reported,
@@ -2697,7 +2710,7 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   that does not read it first proves it dead, and anything leaving
   straight-line code -- any branch, a call, a return, an exception
   instruction, UDF, a system instruction but NOP/BTI/the barriers -- or
-  sixteen instructions without an answer leaves it unproven. A decoded
+  thirty-two instructions without an answer leaves it unproven. A decoded
   instruction's reads and write are exact, so only the others reach the
   classifier. Deleting the FIRST instruction needs no side-entry gate: a
   path entering between the two never ran it, and the path through it

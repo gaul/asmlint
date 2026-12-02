@@ -129,6 +129,9 @@ register write overwritten unread at offset: 0x8c <_main+0x8c>: -> delete; x0 is
   mov x0, #1
   mov x0, #-5
 
+compare whose flags are overwritten unread at offset: 0x3c <_main+0x3c>: -> delete; NZCV overwritten unread by cmp x2, x0 (1 instructions)
+  cmn x2, x0
+
 MOV + ADD/SUB foldable to sign-crossed immediate form at offset: 0x90 <_main+0x90>: -> cmn x2, #0x5 (2 instructions)
   movn x0, #0x4
   cmp x2, x0
@@ -160,9 +163,9 @@ Optimization opportunities by type:
       10  MOV + ADD/SUB foldable to immediate form
        4  MOV + ADD/SUB foldable to sign-crossed immediate form
        3  register already holds the recomputed value
-       1  compare whose flags are overwritten unread
+       2  compare whose flags are overwritten unread
 
 Optimization opportunities by function:
-      36  _main
+      37  _main
 
-36 optimization opportunities in 46 instructions
+37 optimization opportunities in 46 instructions

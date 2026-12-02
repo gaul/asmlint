@@ -76,11 +76,16 @@ register write overwritten unread at offset: 0x58 <_main+0x58>: -> delete; w8 is
   ... 9 instructions ...
   lsr w8, w9, #2
 
+register write overwritten unread at offset: 0x1c <_main+0x1c>: -> delete; x12 is overwritten before any read (1 instructions)
+  add x12, x15, x16
+  ... 26 instructions ...
+  add w12, w8, w13
+
 Optimization opportunities by type:
-      10  register write overwritten unread
+      11  register write overwritten unread
        8  shift foldable into shifted-register form
 
 Optimization opportunities by function:
-      18  _main
+      19  _main
 
-18 optimization opportunities in 37 instructions
+19 optimization opportunities in 37 instructions

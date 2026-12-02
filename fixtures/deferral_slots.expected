@@ -27,6 +27,16 @@ MOV + ADD/SUB foldable to immediate form at offset: 0x48 <_main+0x48>: -> add w2
   movz w17, #0x35
   add w23, w24, w17
 
+register write overwritten unread at offset: 0x4 <_main+0x4>: -> delete; w0 is overwritten before any read (1 instructions)
+  add w0, w1, w8
+  ... 24 instructions ...
+  add w0, w1, w10
+
+register write overwritten unread at offset: 0xc <_main+0xc>: -> delete; w2 is overwritten before any read (1 instructions)
+  sub w2, w3, w9
+  ... 24 instructions ...
+  sub w2, w3, w11
+
 register write overwritten unread at offset: 0x58 <_main+0x58>: -> delete; w27 is overwritten before any read (1 instructions)
   eor w27, w27, w8
   ... 7 instructions ...
@@ -42,9 +52,9 @@ MOV + ADD/SUB foldable to immediate form at offset: 0x74 <_main+0x74>: -> add w2
 
 Optimization opportunities by type:
        8  MOV + ADD/SUB foldable to immediate form
-       2  register write overwritten unread
+       4  register write overwritten unread
 
 Optimization opportunities by function:
-      10  _main
+      12  _main
 
-10 optimization opportunities in 35 instructions
+12 optimization opportunities in 35 instructions

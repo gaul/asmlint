@@ -1534,7 +1534,12 @@ struct armlint_state {
     char lcv_disasm[ARMLINT_FINDING_LINE_LEN];
 };
 
-#define LIVENESS_WINDOW 16
+#define LIVENESS_WINDOW 32
+
+// How far a pair fold looks for a single-register store or access of
+// its slots (pair_forwarding_distance). A property of the store
+// buffer, not a proof bound, so it does not follow LIVENESS_WINDOW.
+#define FORWARDING_WINDOW 16
 
 // Decode one little-endian A64 word straight out of the raw buffer.
 static uint32_t buf_word_at(const uint8_t *buf, size_t offset)
@@ -21560,7 +21565,7 @@ static bool word_keeps_base(uint32_t op, unsigned rn)
 // single register -- a pair on the other side forwards no better
 // unfolded -- and only through the same base register, unchanged in
 // between, with no branch target or control transfer crossed, within
-// LIVENESS_WINDOW instructions. Returns the distance in instructions,
+// FORWARDING_WINDOW instructions. Returns the distance in instructions,
 // or 0. A different base that aliases the slots -- SpiderMonkey's
 // pushes through x20, reloaded through x29 -- is beyond it.
 static unsigned pair_forwarding_distance(const armlint_state *state,
@@ -21574,7 +21579,7 @@ static unsigned pair_forwarding_distance(const armlint_state *state,
     fwd_access a;
     if (load) {
         size_t pos = first;
-        for (unsigned i = 1; i <= LIVENESS_WINDOW; i++) {
+        for (unsigned i = 1; i <= FORWARDING_WINDOW; i++) {
             if (pos < 4u || pos > state->buf_len
                     || offset_is_branch_target(state, pos)) {
                 return 0;
@@ -21594,7 +21599,7 @@ static unsigned pair_forwarding_distance(const armlint_state *state,
         return 0;
     }
     size_t pos = last;
-    for (unsigned i = 1; i <= LIVENESS_WINDOW; i++) {
+    for (unsigned i = 1; i <= FORWARDING_WINDOW; i++) {
         pos += 4u;
         if (pos > state->buf_len || state->buf_len - pos < 4u
                 || offset_is_branch_target(state, pos)) {

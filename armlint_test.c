@@ -2188,6 +2188,19 @@ static inline void sxtw_x(uint8_t out[4], unsigned rd, unsigned rn) { encode_sbf
 // fragments branch to the word just past their end: plant a RET there,
 // so the taken edge is provably dead and each case tests what it says.
 // The array needs four spare bytes.
+// Instruction i of a run that fills a liveness window and reports
+// nothing itself: sixteen registers set (w5..w20), then each one added
+// to, so no write is dead and no flag is touched.
+static void window_filler(uint8_t out[4], unsigned i)
+{
+    unsigned r = 5u + i % 16u;
+    if (i < 16) {
+        movz_w(out, r, (uint16_t)(i + 1));
+    } else {
+        write_le32(out, 0x0B150000u | (r << 5) | r);    // add wR, wR, w21
+    }
+}
+
 static int run_zb_check(uint8_t *code, size_t code_size)
 {
     ret_(&code[code_size]);
@@ -2265,7 +2278,7 @@ static void test_cmp_zero_branch(void)
     assert(run_zb_check(code, 20) == 2);
 
     // Window: 14 UNKNOWN insns (LDR-shaped slots represented by MOV
-    // immediates) then RET -- still within the 16-instruction window.
+    // immediates) then RET -- still within the liveness window.
     // 14 MOVZ instructions (no flag effect, no terminator):
     {
         uint8_t big[4 + 4 + 14 * 4 + 4 + 4];
@@ -2422,9 +2435,9 @@ static void test_cmp_zero_branch(void)
 
     // The window bounds each straight run, so a run after a followed
     // jump gets a fresh one: ten instructions, a B, ten more and a RET
-    // prove, while one run of sixteen before its RET still refuses.
+    // prove, while one run of thirty-two before its RET still refuses.
     {
-        uint8_t big[112];
+        uint8_t big[160];
         cmp_w_imm(&big[0], 0, 0);
         b_cond(&big[4], 0, 12);         // b.eq L
         cmp_x_imm(&big[8], 9, 0);
@@ -2442,11 +2455,11 @@ static void test_cmp_zero_branch(void)
 
         b_(&big[16], 8);                // L: b M
         ret_(&big[20]);
-        for (unsigned i = 0; i < 16; i++) {     // M: sixteen MOVZs
-            movz_w(&big[24 + i * 4], 5u + i, (uint16_t)(i + 1));
+        for (unsigned i = 0; i < 32; i++) {     // M: thirty-two more
+            window_filler(&big[24 + i * 4], i);
         }
-        ret_(&big[88]);
-        assert(run_zb_check(big, 92) == 0);
+        ret_(&big[152]);
+        assert(run_zb_check(big, 156) == 0);
     }
 
     // A CBZ at the target splits the walk, and both edges must prove
@@ -2521,19 +2534,17 @@ static void test_cmp_zero_branch(void)
 
     // -- Negative: window expiry --
 
-    // cmp w0,#0 ; b.eq L ; 16 MOVZ ; ret -- 16 UNKNOWN insns exceed
-    // the window (must see a stopper within LIVENESS_WINDOW=16);
+    // cmp w0,#0 ; b.eq L ; 32 fillers ; ret -- 32 UNKNOWN insns exceed
+    // the window (must see a stopper within LIVENESS_WINDOW=32);
     // pending is discarded.
     {
-        uint8_t big[4 + 4 + 16 * 4 + 4 + 4];
+        uint8_t big[4 + 4 + 32 * 4 + 4 + 4];
         cmp_w_imm(&big[0], 0, 0);
         b_cond(&big[4], 0, 8);
-        for (int i = 0; i < 16; i++) {
-            // Distinct registers, as above: no dead writes of their own,
-            // and no select fold over the first.
-            movz_w(&big[8 + i * 4], 5u + (unsigned)i, (uint16_t)(i + 2));
+        for (unsigned i = 0; i < 32; i++) {
+            window_filler(&big[8 + i * 4], i);
         }
-        ret_(&big[8 + 16 * 4]);
+        ret_(&big[8 + 32 * 4]);
         assert(run_zb_check(big, sizeof(big) - 4) == 0);
     }
 
@@ -5126,15 +5137,15 @@ static void test_and_lsr_to_ubfx(void)
     lsr_w(&code[8], 0, 0, 4);
     assert(run_named_check(code, 12, ubfx_name) == 0);
 
-    // The window: sixteen instructions between is too far.
+    // The window: thirty-two instructions between is too far.
     {
-        uint8_t far[72];
+        uint8_t far[136];
         and_run(&far[0], 0, 0, 1, 4, 8);
-        for (unsigned i = 1; i <= 16; i++) {
+        for (unsigned i = 1; i <= 32; i++) {
             movz_w(&far[4 * i], 5, 1);
         }
-        lsr_w(&far[68], 0, 0, 4);
-        assert(run_named_check(far, 72, ubfx_name) == 0);
+        lsr_w(&far[132], 0, 0, 4);
+        assert(run_named_check(far, 136, ubfx_name) == 0);
     }
 
     // AND writing XZR (Rd=31) does not open the fold.
@@ -6773,7 +6784,7 @@ static void test_subs_cmp_redundant(void)
 // the count honest.
 static void test_dead_compare(void)
 {
-    uint8_t code[80];
+    uint8_t code[160];
 
     // -- Positive: two compares back to back. The first writes flags
     //    the second throws away before anything reads them. --
@@ -6870,23 +6881,23 @@ static void test_dead_compare(void)
     cmp_x_imm(&code[4], 1, 6);
     assert(run_named_check(code, 8, DC_NAME) == 0);
 
-    // -- Negative: the window expires. LIVENESS_WINDOW is 16, so a
-    //    compare 17 flag-neutral instructions ahead of the overwrite
+    // -- Negative: the window expires. LIVENESS_WINDOW is 32, so a
+    //    compare 33 flag-neutral instructions ahead of the overwrite
     //    is never proven. --
     cmp_x_imm(&code[0], 1, 8);
-    for (unsigned i = 0; i < 17; i++) {
+    for (unsigned i = 0; i < 33; i++) {
         movz_x(&code[4 + 4 * i], 9, (uint16_t)(i + 1), 0);
     }
-    cmp_x_imm(&code[4 + 4 * 17], 1, 6);
-    assert(run_named_check(code, 4 + 4 * 17 + 4, DC_NAME) == 0);
+    cmp_x_imm(&code[4 + 4 * 33], 1, 6);
+    assert(run_named_check(code, 4 + 4 * 33 + 4, DC_NAME) == 0);
 
     // The same fragment one instruction shorter still resolves.
     cmp_x_imm(&code[0], 1, 8);
-    for (unsigned i = 0; i < 15; i++) {
+    for (unsigned i = 0; i < 31; i++) {
         movz_x(&code[4 + 4 * i], 9, (uint16_t)(i + 1), 0);
     }
-    cmp_x_imm(&code[4 + 4 * 15], 1, 6);
-    assert(run_named_check(code, 4 + 4 * 15 + 4, DC_NAME) == 1);
+    cmp_x_imm(&code[4 + 4 * 31], 1, 6);
+    assert(run_named_check(code, 4 + 4 * 31 + 4, DC_NAME) == 1);
 
     // -- Negative: an isolated compare at end of region proves
     //    nothing; the flush must discard it rather than emit. --
@@ -9105,10 +9116,10 @@ static void test_mov_cmp_branch_bvs(void)
     ret_(&code[24]);
     assert(run_bvs(code, 28) == 1);
 
-    // Fifteen undecided instructions fit the sixteen-instruction
-    // window; sixteen expire it.
-    for (int fill = 15; fill <= 16; fill++) {
-        uint8_t big[12 + 16 * 4 + 12 + 8];
+    // Thirty-one undecided instructions fit the thirty-two-instruction
+    // window; thirty-two expire it.
+    for (int fill = 31; fill <= 32; fill++) {
+        uint8_t big[12 + 32 * 4 + 12 + 8];
         movz_x(&big[0], 0, 0x8000, 3);
         cmp_x_reg(&big[4], 2, 0);
         b_cond(&big[8], 0, 8);
@@ -9120,7 +9131,7 @@ static void test_mov_cmp_branch_bvs(void)
         adds_w(&big[at + 4], 3, 4, 5);
         ret_(&big[at + 8]);
         assert(run_bvs(big, at + 12)
-               == (fill == 15 ? 1 : 0));
+               == (fill == 31 ? 1 : 0));
     }
 
     // The branch's target reads what the rewrite changes: the flags
@@ -10341,18 +10352,18 @@ static void test_dead_write(void)
         }
     }
 
-    // The window: fifteen undecided instructions fit, sixteen expire it.
-    // (The filler writes distinct registers, so none is dead itself.)
-    for (int fill = 15; fill <= 16; fill++) {
-        uint8_t big[4 + 16 * 4 + 4];
+    // The window: thirty-one undecided instructions fit, thirty-two
+    // expire it. (No write in the filler is dead itself.)
+    for (int fill = 31; fill <= 32; fill++) {
+        uint8_t big[4 + 32 * 4 + 4];
         movz_x(&big[0], 3, 7, 0);
         for (int i = 0; i < fill; i++) {
-            movz_w(&big[4 + i * 4], 5u + (unsigned)i, (uint16_t)(i + 1));
+            window_filler(&big[4 + i * 4], (unsigned)i);
         }
         size_t at = 4 + (size_t)fill * 4;
         movz_x(&big[at], 3, 8, 0);
         assert(run_named_buffer_check(big, at + 4, kDeadWrite, NULL, 0)
-               == (fill == 15 ? 1 : 0));
+               == (fill == 31 ? 1 : 0));
     }
 }
 
