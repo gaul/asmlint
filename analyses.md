@@ -5489,19 +5489,38 @@ there, so they would want the pool bit alone.
   feeds only stores of 32 bits or fewer: an `X` store of it writes
   the zeros the copy put in the top half. The copy must be dead
   afterwards, by the forward scan.
-* The store arm does not take the deferral slot from a finding
-  already waiting in it. The slot holds one finding, and the pair
-  itself is far commoner than its findings -- SpiderMonkey's wasm
-  code has 148,060 -- because a baseline compiler stores a value to
-  its frame slot and keeps using the register, so the copy almost
-  never dies. Deferring every one cost that corpus 1,343 findings of
-  other checks to gain 234.
+* The pair itself is far commoner than its findings -- SpiderMonkey's
+  wasm code has 148,060 -- because a baseline compiler stores a value
+  to its frame slot and keeps using the register, so the copy almost
+  never dies. While one finding could await a register's death at a
+  time, deferring every pair cost that corpus 1,343 findings of other
+  checks to gain 234, and the arm deferred only into a free slot.
+  Two wait now (see the corpus note below) and the arm defers like
+  any other.
 * **Corpus, 2026-12-02**, the store arm: the code V8 ran for
   JetStream 3 **515**, SpiderMonkey's wasm code 146 and Ion code 51,
   librustc_driver 17, clang 10, Firefox's libxul 1. No other check's
-  count moves.
+  count moves. With the second deferral slot, later that day: V8
+  568, the wasm code 328, clang 13.
   Verified by `test_copy_store_fold` and `tools/rwfuzz`'s mem shape
   21.
+* **Two deferral slots, 2026-12-02.** Every fold that deletes the
+  producer of a temporary waits for that register's death in
+  `defer_dead_mov`. It held one finding, so a fold opening while
+  another's proof ran ended that proof; it holds two, each scanned
+  on its own register (`armlint_advance_pending_mz` and
+  `armlint_advance_pending_mz2`, one registry entry a slot because a
+  check function yields one finding a call). A deferral on a register
+  that already has a finding waiting replaces it: the two rewrite one
+  sequence, as the BFI synthesis and the shift fold of its last two
+  instructions do. With both slots taken the one that has waited
+  longest gives way. Gained, with no count falling on any corpus:
+  SpiderMonkey's wasm code 1,285, the code V8 ran for JetStream 3
+  463, librustc_driver 154, clang 35, SpiderMonkey's Ion code 18,
+  Firefox's libxul 6. Evictions fall from 3,067 to 129 in the wasm
+  code; four slots would add 8 findings there and 34 in V8, eight no
+  more than four. Verified by `test_deferral_slots`, the
+  `deferral_slots` fixture and `tools/rwfuzz`'s arith shape 41.
 
 ## LDR + FMOV foldable to FP load
 
@@ -5889,7 +5908,7 @@ there, so they would want the pool bit alone.
   last use is harmless, and the span ends there.
 * One tracked ADD at a time. A second arriving while one is live
   replaces it, so interleaved bases report only the inner one. Like
-  `defer_dead_mov`'s single slot this is false-negative-only, and it
+  `defer_dead_mov`'s bounded slots this is false-negative-only, and it
   costs little in practice: the measured yield landed within 0.1% of
   the estimate made without the restriction.
 * Corpus: 3,804 findings across 28.4M instructions (2,935

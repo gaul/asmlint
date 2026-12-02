@@ -15189,6 +15189,75 @@ static void test_simd_cmp_zero_deferred(void)
     }
 }
 
+// Two deferred findings wait at once, each on its own register
+// (defer_dead_mov's slots); with one slot the second fold of each
+// case ended the first one's proof.
+static void test_deferral_slots(void)
+{
+    static const char *const N =
+        "MOV + ADD/SUB foldable to immediate form";
+    const struct {
+        uint32_t words[9];
+        size_t n;
+        int expect;
+    } cases[] = {
+        // mov w8, #5 ; add w0, w1, w8 ; mov w9, #7 ; sub w2, w3, w9 ;
+        // mov w8, #1 ; mov w9, #1: both temporaries overwritten
+        { { 0x528000A8u, 0x0B080020u, 0x528000E9u, 0x4B090062u,
+            0x52800028u, 0x52800029u }, 6, 2 },
+        // mov w8, #5 ; add w0, w1, w8 ; mov w9, #7 ; sub w2, w3, w9 ;
+        // mov w9, #1 ; mov w8, #1: in the other order
+        { { 0x528000A8u, 0x0B080020u, 0x528000E9u, 0x4B090062u,
+            0x52800029u, 0x52800028u }, 6, 2 },
+        // mov w8, #5 ; add w0, w1, w8 ; mov w9, #7 ; sub w2, w3, w9 ;
+        // ldp w8, w9, [sp]: one instruction settles both
+        { { 0x528000A8u, 0x0B080020u, 0x528000E9u, 0x4B090062u,
+            0x294027E8u }, 5, 2 },
+        // mov w8, #5 ; add w0, w1, w8 ; mov w9, #7 ; sub w2, w3, w9 ;
+        // eor w4, w4, w8 ; mov w9, #1 ; mov w8, #1: the first temporary
+        // is read again
+        { { 0x528000A8u, 0x0B080020u, 0x528000E9u, 0x4B090062u,
+            0x4A080084u, 0x52800029u, 0x52800028u }, 7, 1 },
+        // mov w8, #5 ; add w0, w1, w8 ; mov w9, #7 ; sub w2, w3, w9 ;
+        // eor w4, w4, w9 ; mov w8, #1 ; mov w9, #1: the second is read
+        // again
+        { { 0x528000A8u, 0x0B080020u, 0x528000E9u, 0x4B090062u,
+            0x4A090084u, 0x52800028u, 0x52800029u }, 7, 1 },
+        // mov w8, #5 ; add w0, w1, w8 ; mov w9, #7 ; sub w2, w3, w9 ;
+        // eor w4, w8, w9 ; mov w8, #1 ; mov w9, #1: both are read again
+        { { 0x528000A8u, 0x0B080020u, 0x528000E9u, 0x4B090062u,
+            0x4A090104u, 0x52800028u, 0x52800029u }, 7, 0 },
+        // mov w8, #5 ; add w0, w1, w8 ; mov w9, #7 ; sub w2, w3, w9 ;
+        // mov w8, #1: the second is never overwritten
+        { { 0x528000A8u, 0x0B080020u, 0x528000E9u, 0x4B090062u,
+            0x52800028u }, 5, 1 },
+        // mov w8, #5 ; add w0, w1, w8 ; mov w9, #7 ; sub w2, w3, w9 ;
+        // mov w10, #9 ; add w4, w5, w10 ; mov w8, #1 ; mov w9, #1 ; mov
+        // w10, #1: three at once: the one that has waited longest gives
+        // way
+        { { 0x528000A8u, 0x0B080020u, 0x528000E9u, 0x4B090062u,
+            0x5280012Au, 0x0B0A00A4u, 0x52800028u, 0x52800029u,
+            0x5280002Au }, 9, 2 },
+        // mov w8, #5 ; add w0, w1, w8 ; mov w8, #7 ; sub w2, w3, w8 ;
+        // mov w8, #1: one register twice: the second MOV settles the
+        // first fold
+        { { 0x528000A8u, 0x0B080020u, 0x528000E8u, 0x4B080062u,
+            0x52800028u }, 5, 2 },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint8_t code[36];
+        for (size_t k = 0; k < cases[i].n; k++) {
+            write_le32(&code[4 * k], cases[i].words[k]);
+        }
+        int got = run_named_buffer_check(code, cases[i].n * 4u, N, NULL, 0);
+        if (got != cases[i].expect) {
+            fprintf(stderr, "test_deferral_slots case %zu: %d findings\n",
+                    i, got);
+            assert(0);
+        }
+    }
+}
+
 static void test_index_offset_fold(void)
 {
     const char *name = "index shift + ADD + register-offset LDR/STR "
@@ -22354,6 +22423,7 @@ int main(void)
     test_ldr_fmov_fold();
     test_fmov_str_fold();
     test_simd_cmp_zero_deferred();
+    test_deferral_slots();
     test_index_offset_fold();
     test_ldr_sext_fold();
     test_add_ldr_imm_offset();

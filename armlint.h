@@ -3065,8 +3065,7 @@ bool check_load_narrow(armlint_state *state, const cs_insn *insn,
 // writeback, the copy not in the address. A W copy feeds only stores
 // of 32 bits or fewer (an X store of it writes the zeros the copy put
 // in the top half). The copy must be dead afterwards, by the forward
-// scan; and since the pair is common and seldom survives it, this arm
-// defers only when the single deferral slot is free.
+// scan.
 bool check_copy_use_fold(armlint_state *state, const cs_insn *insn,
                          size_t offset, armlint_finding *out);
 
@@ -3658,6 +3657,12 @@ bool armlint_advance_pending_zs(armlint_state *state, const cs_insn *insn,
 // armlint_check_fn signature; it is unused.
 bool armlint_advance_pending_mz(armlint_state *state, const cs_insn *insn,
                                 size_t offset, armlint_finding *out);
+
+// The same scan over the second deferral slot: two findings can wait
+// on a register's death at once, and a check function yields one
+// finding a call, so each slot has its own registry entry.
+bool armlint_advance_pending_mz2(armlint_state *state, const cs_insn *insn,
+                                 size_t offset, armlint_finding *out);
 
 // Advance the deferred B.VS/B.VC finding (check_mov_cmp_branch_bvs)
 // by one instruction: the NZCV scan of armlint_advance_pending and

@@ -1,0 +1,50 @@
+MOV + ADD/SUB foldable to immediate form at offset: 0x0 <_main>: -> add w0, w1, #0x5 (2 instructions)
+  movz w8, #0x5
+  add w0, w1, w8
+
+MOV + ADD/SUB foldable to immediate form at offset: 0x8 <_main+0x8>: -> sub w2, w3, #0x7 (2 instructions)
+  movz w9, #0x7
+  sub w2, w3, w9
+
+MOV + ADD/SUB foldable to immediate form at offset: 0x18 <_main+0x18>: -> add w4, w5, #0x15 (2 instructions)
+  movz w11, #0x15
+  add w4, w5, w11
+
+MOV + ADD/SUB foldable to immediate form at offset: 0x20 <_main+0x20>: -> sub w6, w7, #0x17 (2 instructions)
+  movz w12, #0x17
+  sub w6, w7, w12
+
+MOV + ADD/SUB foldable to immediate form at offset: 0x34 <_main+0x34>: -> sub w21, w22, #0x27 (2 instructions)
+  movz w15, #0x27
+  sub w21, w22, w15
+
+register write overwritten unread at offset: 0x10 <_main+0x10>: -> delete; w8 is overwritten before any read (1 instructions)
+  mov w8, #1
+  ... 15 instructions ...
+  mov w8, #0x37
+
+MOV + ADD/SUB foldable to immediate form at offset: 0x48 <_main+0x48>: -> add w23, w24, #0x35 (2 instructions)
+  movz w17, #0x35
+  add w23, w24, w17
+
+register write overwritten unread at offset: 0x58 <_main+0x58>: -> delete; w27 is overwritten before any read (1 instructions)
+  eor w27, w27, w8
+  ... 7 instructions ...
+  add w27, w28, w12
+
+MOV + ADD/SUB foldable to immediate form at offset: 0x6c <_main+0x6c>: -> sub w2, w3, #0x47 (2 instructions)
+  movz w11, #0x47
+  sub w2, w3, w11
+
+MOV + ADD/SUB foldable to immediate form at offset: 0x74 <_main+0x74>: -> add w27, w28, #0x49 (2 instructions)
+  movz w12, #0x49
+  add w27, w28, w12
+
+Optimization opportunities by type:
+       8  MOV + ADD/SUB foldable to immediate form
+       2  register write overwritten unread
+
+Optimization opportunities by function:
+      10  _main
+
+10 optimization opportunities in 35 instructions

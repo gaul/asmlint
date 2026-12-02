@@ -168,6 +168,9 @@ typedef struct {
     char text[ARMLINT_FINDING_LINE_LEN];
 } kv_pend;
 
+// Findings that can await a register's death at once (defer_dead_mov).
+#define PENDING_MZ_SLOTS 2
+
 struct armlint_state {
     // MOV chain (MOVZ/MOVN followed by zero or more MOVKs).
     bool mov_active;
@@ -400,13 +403,6 @@ struct armlint_state {
     bool pending_tb_has_fallback;
     armlint_finding pending_tb_fallback;
 
-    // Same downgrade slot for the plain forward scan (defer_dead_mov /
-    // armlint_advance_pending_mz): set only by checks whose rewrite has
-    // a liveness-independent branch- or consumer-only form (currently
-    // the CSET EOR/NEG consumers). Cleared by defer_dead_mov itself so
-    // the many other deferring folds never inherit a stale fallback.
-    bool pending_mz_has_fallback;
-    armlint_finding pending_mz_fallback;
 
     // CSET producer (CSINC Rd, ZR, ZR, cond; cond not AL/NV) pending a
     // consumer: CBZ/CBNZ or TBZ/TBNZ #0 of Rd (fold to B.cond -- the
@@ -937,7 +933,8 @@ struct armlint_state {
 
     // Deferred finding gated on an FP/vector register's death,
     // advanced by armlint_advance_pending_fp -- the FP twin of the
-    // pending_mz slot (single slot, same collision semantics).
+    // pending_mz slots, but one slot: a second deferral replaces a
+    // finding still waiting.
     bool pending_fp_active;
     unsigned pending_fp_window;
     int pending_fp_reg;
@@ -979,10 +976,24 @@ struct armlint_state {
     // loop-guard CMP and then used as the induction variable) is reported as a
     // false opportunity. Conservative like the NZCV scan: emit only on a proven
     // overwrite of Rd before any read or control transfer.
-    bool pending_mz_active;
-    unsigned pending_mz_window;
-    int pending_mz_reg;
-    armlint_finding pending_mz_finding;
+    //
+    // PENDING_MZ_SLOTS findings wait at once, each on its own
+    // register: a fold's proof usually takes a few instructions, and
+    // the next fold often opens inside that span. has_fallback /
+    // fallback hold the downgrade of a deleting fold whose rewrite has
+    // a liveness-independent consumer-only form (the CSET EOR/NEG
+    // consumers, the live-extend and live-zero forms); it is emitted
+    // where the proof fails. pending_mz_last is the slot the latest
+    // defer_dead_mov took, where its caller stashes that downgrade.
+    struct pending_mz_slot {
+        bool active;
+        unsigned window;
+        int reg;
+        armlint_finding finding;
+        bool has_fallback;
+        armlint_finding fallback;
+    } pending_mz[PENDING_MZ_SLOTS];
+    unsigned pending_mz_last;
 
     // B.VS/B.VC fold (check_mov_cmp_branch_bvs): a CMP of a MOV-chain
     // INT_MIN or INT_MAX, awaiting its B.EQ/B.NE. The chain and CMP
@@ -2627,12 +2638,19 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
         && state->pending_tb_has_fallback;
     if (have_fallback) {
         *out = state->pending_tb_fallback;
-    } else if (state->pending_mz_active && state->pending_mz_has_fallback) {
-        *out = state->pending_mz_fallback;
-        have_fallback = true;
+    }
+    // One finding leaves a flush, so of two waiting downgrades the
+    // first slot's is the one reported.
+    for (unsigned i = 0; i < PENDING_MZ_SLOTS; i++) {
+        struct pending_mz_slot *s = &state->pending_mz[i];
+        if (!have_fallback && s->active && s->has_fallback) {
+            *out = s->fallback;
+            have_fallback = true;
+        }
+        s->active = false;
+        s->has_fallback = false;
     }
     state->pending_tb_has_fallback = false;
-    state->pending_mz_has_fallback = false;
     state->shf_active = false;
     state->bsx_active = false;
     state->lra_active = false;
@@ -2672,7 +2690,6 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     state->pending_dc_active = false;
     state->pending_sv_active = false;
     state->pending_zs_active = false;
-    state->pending_mz_active = false;
     state->adr_recent = false;
     state->bfx_clear_seen = false;
     state->bfx_isolate_seen = false;
@@ -2910,6 +2927,7 @@ static bool decode_asr_imm(uint32_t op, unsigned *out_sf,
                            unsigned *out_shift);
 static bool defer_dead_mov(armlint_state *state, const armlint_finding *out,
                            unsigned reg);
+static bool pending_mz_slot_free(const armlint_state *state);
 static void format_reg(char *buf, size_t bufsz, char w_or_x, unsigned reg);
 static bool classify_int_store(unsigned size, unsigned opc,
                                const char **out_mnem, char *out_rt_wx);
@@ -5232,18 +5250,25 @@ static bool defer_dead_nzcv_cbr(armlint_state *state,
 // register before any read or control transfer; a read or branch/call/return
 // (or window expiry) discards it -- the MOV is needed and dropping it would
 // save nothing.
-// Emit the stashed downgrade of a failed deleting fold, if the check
-// that deferred provided one (currently only the CSET EOR/NEG
-// consumers do). The downgrade was complete at the consumer, so a
-// failed deadness proof does not invalidate it.
-static bool emit_pending_mz_fallback(armlint_state *state,
-                                     armlint_finding *out)
+// End a slot's scan unproven. The downgrade of a failed deleting fold
+// is emitted if the check that deferred provided one: it was complete
+// at the consumer, so a failed deadness proof does not invalidate it.
+static bool pending_mz_fail(struct pending_mz_slot *s, armlint_finding *out)
 {
-    if (!state->pending_mz_has_fallback) {
+    s->active = false;
+    if (!s->has_fallback) {
         return false;
     }
-    state->pending_mz_has_fallback = false;
-    *out = state->pending_mz_fallback;
+    s->has_fallback = false;
+    *out = s->fallback;
+    return true;
+}
+
+static bool pending_mz_prove(struct pending_mz_slot *s, armlint_finding *out)
+{
+    *out = s->finding;
+    s->active = false;
+    s->has_fallback = false;
     return true;
 }
 
@@ -5319,15 +5344,16 @@ static bool branch_reads_reg(uint32_t op, int reg)
         && reg >= 0 && (op & 0x1Fu) == (unsigned)reg;
 }
 
-bool armlint_advance_pending_mz(armlint_state *state, const cs_insn *insn,
-                                size_t offset, armlint_finding *out)
+static bool advance_pending_mz_slot(armlint_state *state, unsigned slot,
+                                    const cs_insn *insn, size_t offset,
+                                    armlint_finding *out)
 {
-    if (!state->pending_mz_active) {
+    struct pending_mz_slot *s = &state->pending_mz[slot];
+    if (!s->active) {
         return false;
     }
     if (insn->size != 4) {
-        state->pending_mz_active = false;
-        return emit_pending_mz_fallback(state, out);
+        return pending_mz_fail(s, out);
     }
     // A direct branch is followed: the register must be dead at its
     // target (reg_dead_at_target), after which an unconditional one
@@ -5337,41 +5363,55 @@ bool armlint_advance_pending_mz(armlint_state *state, const cs_insn *insn,
     int64_t target;
     bool conditional;
     if (direct_branch_target(op, offset, &target, &conditional)
-            && !branch_reads_reg(op, state->pending_mz_reg)) {
-        if (!reg_dead_at_target(state, target,
-                                (unsigned)state->pending_mz_reg)) {
-            state->pending_mz_active = false;
-            return emit_pending_mz_fallback(state, out);
+            && !branch_reads_reg(op, s->reg)) {
+        if (!reg_dead_at_target(state, target, (unsigned)s->reg)) {
+            return pending_mz_fail(s, out);
         }
         if (!conditional) {
-            *out = state->pending_mz_finding;
-            state->pending_mz_active = false;
-            state->pending_mz_has_fallback = false;
-            return true;
+            return pending_mz_prove(s, out);
         }
-        if (state->pending_mz_window == 0 || --state->pending_mz_window == 0) {
-            state->pending_mz_active = false;
-            return emit_pending_mz_fallback(state, out);
+        if (s->window == 0 || --s->window == 0) {
+            return pending_mz_fail(s, out);
         }
         return false;
     }
-    switch (classify_reg_liveness(insn, state->pending_mz_reg)) {
+    switch (classify_reg_liveness(insn, s->reg)) {
     case LIV_OVERWRITE:
-        *out = state->pending_mz_finding;
-        state->pending_mz_active = false;
-        state->pending_mz_has_fallback = false;
-        return true;
+        return pending_mz_prove(s, out);
     case LIV_READ:
     case LIV_TERM_SAFE:
     case LIV_TERM_UNSAFE:
-        state->pending_mz_active = false;
-        return emit_pending_mz_fallback(state, out);
+        return pending_mz_fail(s, out);
     case LIV_UNKNOWN:
-        if (state->pending_mz_window == 0 || --state->pending_mz_window == 0) {
-            state->pending_mz_active = false;
-            return emit_pending_mz_fallback(state, out);
+        if (s->window == 0 || --s->window == 0) {
+            return pending_mz_fail(s, out);
         }
         return false;
+    }
+    return false;
+}
+
+// One registry entry per slot: a check function yields one finding a
+// call, and two slots can settle on the same instruction.
+bool armlint_advance_pending_mz(armlint_state *state, const cs_insn *insn,
+                                size_t offset, armlint_finding *out)
+{
+    return advance_pending_mz_slot(state, 0, insn, offset, out);
+}
+
+bool armlint_advance_pending_mz2(armlint_state *state, const cs_insn *insn,
+                                 size_t offset, armlint_finding *out)
+{
+    return advance_pending_mz_slot(state, 1, insn, offset, out);
+}
+
+// Whether a deferral can open without ending another's scan.
+static bool pending_mz_slot_free(const armlint_state *state)
+{
+    for (unsigned i = 0; i < PENDING_MZ_SLOTS; i++) {
+        if (!state->pending_mz[i].active) {
+            return true;
+        }
     }
     return false;
 }
@@ -5391,19 +5431,49 @@ bool armlint_advance_pending_mz(armlint_state *state, const cs_insn *insn,
 // ADD/SXTW address folds' store and fresh-destination load consumers
 // (which drop the address computation), and the producer folds'
 // (shift, funnel, extend, MUL/SMULL, NEG, MVN) fresh-destination
-// consumers. One slot: a second deferral arriving while one is
-// pending replaces it, silently dropping the earlier finding -- a
-// sound (false-negative-only) simplification.
+// consumers. PENDING_MZ_SLOTS findings wait at once; a deferral
+// arriving with every slot taken replaces the one that has waited
+// longest, silently dropping that finding -- a sound (false-negative-
+// only) simplification.
 static bool defer_dead_mov(armlint_state *state, const armlint_finding *out,
                            unsigned reg)
 {
-    state->pending_mz_finding = *out;
-    state->pending_mz_active = true;
-    state->pending_mz_window = LIVENESS_WINDOW;
-    state->pending_mz_reg = (int)reg;
+    // A finding already waiting on `reg` waits on the same write of
+    // it -- another write would have settled that scan -- so the two
+    // are rewrites of one sequence, and the later, which saw more of
+    // it, takes the slot (the BFI synthesis over the shift fold of its
+    // isolate and ORR). Otherwise a free slot, otherwise the slot that
+    // has waited longest.
+    unsigned k = PENDING_MZ_SLOTS;
+    for (unsigned i = 0; i < PENDING_MZ_SLOTS; i++) {
+        const struct pending_mz_slot *s = &state->pending_mz[i];
+        if (s->active && s->reg == (int)reg) {
+            k = i;
+            break;
+        }
+    }
+    for (unsigned i = 0; k == PENDING_MZ_SLOTS && i < PENDING_MZ_SLOTS; i++) {
+        if (!state->pending_mz[i].active) {
+            k = i;
+        }
+    }
+    if (k == PENDING_MZ_SLOTS) {
+        k = 0;
+        for (unsigned i = 1; i < PENDING_MZ_SLOTS; i++) {
+            if (state->pending_mz[i].window < state->pending_mz[k].window) {
+                k = i;
+            }
+        }
+    }
+    struct pending_mz_slot *s = &state->pending_mz[k];
+    s->finding = *out;
+    s->active = true;
+    s->window = LIVENESS_WINDOW;
+    s->reg = (int)reg;
     // No downgrade by default; a check with a liveness-independent
     // fallback stashes it right after this call.
-    state->pending_mz_has_fallback = false;
+    s->has_fallback = false;
+    state->pending_mz_last = k;
     return false;
 }
 
@@ -5599,8 +5669,8 @@ bool armlint_advance_pending_fp(armlint_state *state, const cs_insn *insn,
 }
 
 // Stash *out as a deferred finding gated on vector register `reg`
-// being dead afterward -- the FP twin of defer_dead_mov, with the same
-// single-slot semantics.
+// being dead afterward -- the FP twin of defer_dead_mov, with one
+// slot: a deferral arriving while a finding waits replaces it.
 static bool defer_dead_fpreg(armlint_state *state,
                              const armlint_finding *out, unsigned reg)
 {
@@ -7271,8 +7341,8 @@ bool check_cset_fold(armlint_state *state, const cs_insn *insn,
                 "%s", out->lines[1]);
 
             defer_dead_mov(state, out, p_rd);
-            state->pending_mz_has_fallback = true;
-            state->pending_mz_fallback = fb;
+            state->pending_mz[state->pending_mz_last].has_fallback = true;
+            state->pending_mz[state->pending_mz_last].fallback = fb;
             return false;
         }
     }
@@ -19544,13 +19614,13 @@ bool check_ext_shift_discard(armlint_state *state, const cs_insn *insn,
                     mnem[n][opc], d, a, b, lsl);
                 fb.nedits = 0;
                 finding_replace_with_detail(&fb, offset, 0);
-                if (state->pending_mz_active) {
+                if (!pending_mz_slot_free(state)) {
                     *out = fb;
                     produced = true;
                 } else {
                     defer_dead_mov(state, out, p->rd);
-                    state->pending_mz_has_fallback = true;
-                    state->pending_mz_fallback = fb;
+                    state->pending_mz[state->pending_mz_last].has_fallback = true;
+                    state->pending_mz[state->pending_mz_last].fallback = fb;
                 }
             }
             p->active = false;
@@ -20462,8 +20532,8 @@ bool check_extend_add_sub_fold(armlint_state *state, const cs_insn *insn,
                     snprintf(fb.lines[1], sizeof(fb.lines[1]),
                         "%s", out->lines[1]);
                     defer_dead_mov(state, out, t);
-                    state->pending_mz_has_fallback = true;
-                    state->pending_mz_fallback = fb;
+                    state->pending_mz[state->pending_mz_last].has_fallback = true;
+                    state->pending_mz[state->pending_mz_last].fallback = fb;
                 }
             } else if (valid && !is_cmp && lsl >= reg_w - ext_w) {
                 // The LSL shifts every extended bit out of the
@@ -20505,8 +20575,8 @@ bool check_extend_add_sub_fold(armlint_state *state, const cs_insn *insn,
                     fb.nedits = 0;
                     finding_replace_with_detail(&fb, offset, 0);
                     defer_dead_mov(state, out, t);
-                    state->pending_mz_has_fallback = true;
-                    state->pending_mz_fallback = fb;
+                    state->pending_mz[state->pending_mz_last].has_fallback = true;
+                    state->pending_mz[state->pending_mz_last].fallback = fb;
                 }
             }
         }
@@ -20818,8 +20888,8 @@ bool check_mov_zero_to_xzr(armlint_state *state, const cs_insn *insn,
                     snprintf(fb.detail, sizeof(fb.detail),
                         "-> mov %s, %czr", rd_buf, wx);
                     finding_replace_with_detail(&fb, offset, 0);
-                    state->pending_mz_has_fallback = true;
-                    state->pending_mz_fallback = fb;
+                    state->pending_mz[state->pending_mz_last].has_fallback = true;
+                    state->pending_mz[state->pending_mz_last].fallback = fb;
                 }
                 return deferred;
             }
@@ -26662,12 +26732,7 @@ bool check_copy_use_fold(armlint_state *state, const cs_insn *insn,
                 && ((op >> 5) & 0x1Fu) != t
                 && !(st_roff && ((op >> 16) & 0x1Fu) == t)
                 && (state->cpy_is_64bit || ((op >> 30) & 0x3u) != 3u)
-                && comma != NULL
-                // The deferral slot holds one finding, and this pair
-                // rarely survives the scan (a value stored to its
-                // frame slot usually stays in use): it does not take
-                // the slot from a finding already waiting there.
-                && !state->pending_mz_active) {
+                && comma != NULL) {
             out->name = "register copy + STR foldable to a store of the "
                         "source";
             out->start_offset = state->cpy_offset;
@@ -26851,6 +26916,7 @@ const armlint_check_fn armlint_check_registry[] = {
     armlint_advance_pending_cwc,
     armlint_advance_pending_fp,
     armlint_advance_pending_mz,
+    armlint_advance_pending_mz2,
     armlint_advance_pending_bvs,
     armlint_advance_pending_tb,
     armlint_advance_pending_crc,
