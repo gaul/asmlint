@@ -1232,6 +1232,17 @@ struct armlint_state {
     char lfm_addr[48];
     char lfm_disasm[ARMLINT_FINDING_LINE_LEN];
 
+    // An FP or lane-0 value moved to a general register (FMOV Wt, Sn,
+    // FMOV Xt, Dn, UMOV/MOV of lane 0) awaiting the adjacent store of
+    // it (check_fmov_str_fold). fst_bits is how many low bits of the
+    // general register hold the FP register's own low bits.
+    bool fst_active;
+    unsigned fst_bits;
+    unsigned fst_rt;
+    unsigned fst_vn;
+    size_t fst_offset;
+    char fst_disasm[ARMLINT_FINDING_LINE_LEN];
+
     bool lsx_active;
     bool lsx_signed;
     unsigned lsx_size;
@@ -2676,6 +2687,7 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     state->ixo_stage = 0;
     state->cpy_active = false;
     state->lfm_active = false;
+    state->fst_active = false;
     state->lsx_active = false;
     state->nrl_active = false;
     state->lcf_active = false;
@@ -26748,6 +26760,79 @@ bool check_ldr_fmov_fold(armlint_state *state, const cs_insn *insn,
     return false;
 }
 
+// === FP value moved to a general register + its store -> FP store ===
+//
+//   fmov x0, d0 ; str x0, [sp, #72]         -> str d0, [sp, #72]
+//   mov  w0, v0.s[0] ; str w0, [sp, #108]   -> str s0, [sp, #108]
+// The store writes the low bytes of the FP register, which an FP
+// register store of that size writes directly.
+bool check_fmov_str_fold(armlint_state *state, const cs_insn *insn,
+                         size_t offset, armlint_finding *out)
+{
+    if (insn->size != 4) {
+        state->fst_active = false;
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+
+    if (state->fst_active) {
+        state->fst_active = false;
+        unsigned t = state->fst_rt;
+        // An integer store of the register, by unsigned, unscaled or
+        // register offset and without writeback, that does not use it
+        // in the address, of no more bits than came from the FP
+        // register.
+        bool st_uimm = (op & 0x3FC00000u) == 0x39000000u;
+        bool st_simm = (op & 0x3FE00C00u) == 0x38000000u;
+        bool st_roff = (op & 0x3FE00C00u) == 0x38200800u;
+        unsigned size = (op >> 30) & 0x3u;
+        const char *comma = strchr(insn->op_str, ',');
+        if ((st_uimm || st_simm || st_roff) && (op & 0x1Fu) == t
+                && ((op >> 5) & 0x1Fu) != t
+                && !(st_roff && ((op >> 16) & 0x1Fu) == t)
+                && (8u << size) <= state->fst_bits && comma != NULL) {
+            static const char fp_reg[4] = { 'b', 'h', 's', 'd' };
+            out->name = "FMOV + STR foldable to FP store";
+            out->start_offset = state->fst_offset;
+            out->insn_count = 2;
+            clear_finding_strings(out);
+            snprintf(out->detail, sizeof(out->detail), "-> %s %c%u%s",
+                st_simm ? "stur" : "str", fp_reg[size], state->fst_vn,
+                comma);
+            finding_rewrite_tail(out);
+            snprintf(out->lines[0], sizeof(out->lines[0]), "%s",
+                state->fst_disasm);
+            snprintf(out->lines[1], sizeof(out->lines[1]), "%s %s",
+                insn->mnemonic, insn->op_str);
+            return defer_dead_mov(state, out, t);
+        }
+    }
+
+    // Open: FMOV Wt, Sn / FMOV Xt, Dn, or lane 0 moved out -- UMOV Wt,
+    // Vn.B[0] / .H[0] / .S[0] and MOV Xt, Vn.D[0]. Each leaves the FP
+    // register's low fst_bits bits in the general register.
+    unsigned bits = 0;
+    switch (op & 0xFFFFFC00u) {
+    case 0x1E260000u: bits = 32; break;     // fmov w, s
+    case 0x9E660000u: bits = 64; break;     // fmov x, d
+    case 0x0E013C00u: bits = 8; break;      // umov w, v.b[0]
+    case 0x0E023C00u: bits = 16; break;     // umov w, v.h[0]
+    case 0x0E043C00u: bits = 32; break;     // mov w, v.s[0]
+    case 0x4E083C00u: bits = 64; break;     // mov x, v.d[0]
+    default: break;
+    }
+    if (bits != 0 && (op & 0x1Fu) != 31) {
+        state->fst_active = true;
+        state->fst_bits = bits;
+        state->fst_rt = op & 0x1Fu;
+        state->fst_vn = (op >> 5) & 0x1Fu;
+        state->fst_offset = offset;
+        snprintf(state->fst_disasm, sizeof(state->fst_disasm), "%s %s",
+            insn->mnemonic, insn->op_str);
+    }
+    return false;
+}
+
 const armlint_check_fn armlint_check_registry[] = {
     armlint_advance_pending,
     armlint_advance_pending_dc,
@@ -26872,6 +26957,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_load_narrow,
     check_copy_use_fold,
     check_ldr_fmov_fold,
+    check_fmov_str_fold,
     check_add_ldr_imm_offset,
     check_add_ldr_str_multi_fold,
     check_add_stlr_fold,

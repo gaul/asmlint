@@ -2793,8 +2793,8 @@ static void plant_arith(void)
     plant_arith_at(rr(ARITH_SHAPES));
 }
 
-// fp's shapes: cases 0..8, its default (9), and 10.
-#define FP_SHAPES 11u
+// fp's shapes: cases 0..8, its default (9), and 10..11.
+#define FP_SHAPES 12u
 
 static void plant_fp_at(unsigned shape)
 {
@@ -2930,6 +2930,30 @@ static void plant_fp_at(unsigned shape)
         }
         push_text("fmov %c%u, %c%u", fx ? 'd' : 's', rr(8), fx ? 'x' : 'w',
                   a);
+        mostly_kill(a);
+        break;
+    }
+    case 11: {
+        // An FP register's value, or its lane 0, moved to a general
+        // register and stored: the FP register's own store. The store
+        // is now and then wider than what was moved, and the lane now
+        // and then not lane 0; neither folds.
+        static const char *const mv[] = {
+            "fmov x%u, d%u", "fmov w%u, s%u", "mov x%u, v%u.d[0]",
+            "mov w%u, v%u.s[0]", "umov w%u, v%u.h[0]", "umov w%u, v%u.b[0]",
+            "mov w%u, v%u.s[1]", "mov x%u, v%u.d[1]",
+        };
+        static const char *const st[] = { "strb w", "strh w", "str w",
+                                          "str x" };
+        unsigned j = rr(6) == 0 ? 6u + rr(2) : rr(6);
+        unsigned k = rr(4);
+        push_text(mv[j], a, rr(8));
+        if (rr(4) == 0) {
+            push_text("stur %c%u, [x28, #%d]", k == 3 ? 'x' : 'w', a,
+                      (int)rr(120) + 1);
+        } else {
+            push_text("%s%u, [x28, #%u]", st[k], a, 8u * rr(16));
+        }
         mostly_kill(a);
         break;
     }
@@ -4826,21 +4850,21 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 122, 134, 50, 50, 167, 50, 50, 50, 50, 50, 126, 54,
+    50, 122, 138, 50, 50, 182, 50, 50, 50, 50, 50, 124, 55,
     // mem 0..21
-    51, 200, 200, 57, 78, 73, 200, 50, 69, 147, 63, 130,
-    200, 75, 50, 50, 51, 71, 58, 200, 64, 56,
+    59, 200, 200, 65, 78, 72, 200, 50, 68, 148, 64, 129,
+    200, 75, 50, 50, 51, 71, 59, 200, 63, 57,
     // arith 0..40
-    200, 200, 121, 117, 200, 167, 145, 56, 84, 200, 200, 200,
-    117, 200, 50, 200, 200, 134, 200, 200, 184, 196, 144, 50,
-    127, 50, 119, 50, 51, 146, 50, 50, 120, 50, 65, 59,
-    66, 50, 50, 52, 129,
-    // fp 0..10
-    72, 87, 50, 117, 53, 50, 145, 73, 50, 50, 55,
+    200, 200, 119, 118, 200, 171, 144, 56, 85, 200, 200, 200,
+    119, 200, 50, 200, 200, 131, 200, 200, 191, 194, 141, 50,
+    129, 50, 122, 50, 51, 153, 50, 50, 121, 50, 65, 60,
+    65, 50, 50, 53, 130,
+    // fp 0..11
+    73, 89, 50, 58, 53, 50, 143, 73, 50, 50, 55, 104,
     // lse 0..2
     50, 50, 50,
     // frame 0..3
-    50, 50, 50, 54,
+    50, 50, 50, 55,
 };
 
 // The weights all draws its shapes by, as running totals: shape_weights,

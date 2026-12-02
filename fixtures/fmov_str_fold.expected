@@ -1,0 +1,52 @@
+FMOV + STR foldable to FP store at offset: 0x0 <_main>: -> str d0, [sp, #0x48] (2 instructions)
+  fmov x9, d0
+  str x9, [sp, #0x48]
+
+register write overwritten unread at offset: 0x8 <_main+0x8>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #1
+  fmov x9, d0
+
+FMOV + STR foldable to FP store at offset: 0xc <_main+0xc>: -> str s0, [x1] (2 instructions)
+  fmov x9, d0
+  str w9, [x1]
+
+register write overwritten unread at offset: 0x14 <_main+0x14>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #2
+  mov w9, v0.s[0]
+
+UMOV of lane 0 foldable to FMOV at offset: 0x18 <_main+0x18>: -> fmov w9, s0 (1 instructions)
+  mov w9, v0.s[0]
+
+FMOV + STR foldable to FP store at offset: 0x18 <_main+0x18>: -> str s0, [sp, #0x6c] (2 instructions)
+  mov w9, v0.s[0]
+  str w9, [sp, #0x6c]
+
+register write overwritten unread at offset: 0x20 <_main+0x20>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #3
+  fmov w9, s2
+
+FMOV + STR foldable to FP store at offset: 0x24 <_main+0x24>: -> str h2, [x1, x2] (2 instructions)
+  fmov w9, s2
+  strh w9, [x1, x2]
+
+register write overwritten unread at offset: 0x2c <_main+0x2c>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #4
+  fmov w9, s0
+
+register write overwritten unread at offset: 0x38 <_main+0x38>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #5
+  mov w9, v0.s[1]
+
+register write overwritten unread at offset: 0x44 <_main+0x44>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #6
+  fmov x9, d0
+
+Optimization opportunities by type:
+       6  register write overwritten unread
+       4  FMOV + STR foldable to FP store
+       1  UMOV of lane 0 foldable to FMOV
+
+Optimization opportunities by function:
+      11  _main
+
+11 optimization opportunities in 23 instructions

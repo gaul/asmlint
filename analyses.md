@@ -5524,6 +5524,39 @@ there, so they would want the pool bit alone.
 * **Verification.** `test_ldr_fmov_fold`, `fixtures/ldr_fmov_fold.s`,
   and `tools/rwfuzz`'s fp shape 10.
 
+## FMOV + STR foldable to FP store
+
+* The store-side twin of the check above: an FP register's value is
+  moved to a general register and stored by the next instruction.
+  The FP register can be stored directly:
+  * `fmov x0, d0 ; str x0, [sp, #72]` -> `str d0, [sp, #72]`
+  * `fmov x0, d0 ; str w0, [x1]` -> `str s0, [x1]`
+  * `mov w0, v0.s[0] ; str w0, [sp, #108]` -> `str s0, [sp, #108]`
+  * `fmov w9, s2 ; strh w9, [x1, x2]` -> `str h2, [x1, x2]`
+* Producers: `FMOV Wt, Sn`, `FMOV Xt, Dn`, and lane 0 moved out
+  (`UMOV Wt, Vn.B[0]` / `.H[0]` / `.S[0]`, `MOV Xt, Vn.D[0]`). Each
+  leaves the FP register's low 8, 16, 32 or 64 bits in the general
+  register. The store is `STRB`, `STRH` or `STR` by unsigned, unscaled
+  or register offset, without writeback, the general register not in
+  its address, and of no more bits than were moved; it then writes
+  the FP register's low bytes, which `STR Bn`/`Hn`/`Sn`/`Dn` of that
+  size writes at the same address with the same offset encoding. A
+  wider store (`fmov w9, s0 ; str x9, ...`) writes zeros the FP
+  register does not hold, and a lane other than 0 is not the
+  register's low bytes; neither folds.
+* Soundness. The general register is no longer written, so it must be
+  dead afterwards, by the forward register-liveness scan.
+* Why it helps: one instruction fewer and the FP-to-general transfer
+  off the store's data path, which matters when the slot is reloaded
+  soon after.
+* **Corpus, 2026-12-02.** SpiderMonkey's wasm code for JetStream 3:
+  **632**. Its Ion code 30, Firefox's libxul 14, librustc_driver 5,
+  clang 1, and none in the code V8 ran for JetStream 3. In the wasm
+  code 29 findings of other checks are displaced from the deferral
+  slot, 27 of them shift folds.
+* **Verification.** `test_fmov_str_fold`, `fixtures/fmov_str_fold.s`,
+  and `tools/rwfuzz`'s fp shape 11.
+
 ## LDR + MOV of the loaded value foldable into the load
 
 * An integer load whose value a register copy moves elsewhere, the

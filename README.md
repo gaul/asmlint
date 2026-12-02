@@ -239,6 +239,7 @@ not yet implemented live in [TODO.md](TODO.md).
 | [`ldr [sp, #a]` + `and`/`ubfx`/`lsr`/`asr`/extend keeping one aligned byte, halfword or word](analyses.md#load--field-extract-foldable-to-narrower-load) | `ldrb`/`ldrh`/`ldr w` (or `ldrsb`/`ldrsh`/`ldrsw`) at the field's offset |
 | [`mov` copy + `cbz`/`cbnz`/`tbz`/`tbnz` or `str` of the copy](analyses.md#register-copy--cbztbz-foldable-to-a-branch-on-the-source) | the branch on, or store of, the copy's source |
 | [`ldr w`/`x` + `fmov s`/`d` of the loaded register](analyses.md#ldr--fmov-foldable-to-fp-load) | `ldr s`/`d` from the same address |
+| [`fmov w`/`x` from FP (or lane 0 moved out) + `str` of it](analyses.md#fmov--str-foldable-to-fp-store) | `str b`/`h`/`s`/`d` of the FP register |
 | [`ldr` + `mov` copy of the loaded register](analyses.md#ldr--mov-of-the-loaded-value-foldable-into-the-load) | `ldr` straight into the copy's destination |
 | [`add #a` + `ldr`/`str [xt]` (incl. `mov xt, sp`)](analyses.md#add--ldr-foldable-to-immediate-offset-ldr) | `ldr`/`str [xn, #a]` / `ldr [sp]` |
 | [`ldr`/`ldp [xn]` + `add`/`sub xn`](analyses.md#ldrstr-or-ldpstp--addsub-foldable-to-post-indexed-form) | `ldr [xn], #±imm` / `ldp [sp], #imm` (post-index) |

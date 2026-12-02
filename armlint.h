@@ -3084,6 +3084,23 @@ bool check_copy_use_fold(armlint_state *state, const cs_insn *insn,
 bool check_ldr_fmov_fold(armlint_state *state, const cs_insn *insn,
                          size_t offset, armlint_finding *out);
 
+// Detect an FP register's value moved to a general register and
+// stored by the next instruction; the pair is the FP register's own
+// store:
+//   fmov x0, d0 ; str x0, [sp, #72]        -> str d0, [sp, #72]
+//   fmov x0, d0 ; str w0, [x1]             -> str s0, [x1]
+//   mov w0, v0.s[0] ; str w0, [sp, #108]   -> str s0, [sp, #108]
+// Producers: FMOV Wt, Sn; FMOV Xt, Dn; and lane 0 moved out (UMOV Wt,
+// Vn.B[0] / .H[0] / .S[0], MOV Xt, Vn.D[0]). The store is STRB, STRH
+// or STR by unsigned, unscaled or register offset, without
+// writeback, the general register not in its address, and of no more
+// bits than the producer moved: it then writes the FP register's low
+// bytes, which STR Bn/Hn/Sn/Dn of that size writes at the same
+// address. The general register is no longer written, so it must be
+// dead afterwards, by the forward register-liveness scan.
+bool check_fmov_str_fold(armlint_state *state, const cs_insn *insn,
+                         size_t offset, armlint_finding *out);
+
 // Detect an X-form ADD-immediate (non-S-variant) immediately followed
 // by an unsigned-offset LDR or STR whose base register equals Rd of
 // the ADD. The pair folds to a single immediate-offset access,

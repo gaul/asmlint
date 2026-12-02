@@ -15029,6 +15029,84 @@ static void test_ldr_fmov_fold(void)
     }
 }
 
+static void test_fmov_str_fold(void)
+{
+    static const char *const F =
+        "FMOV + STR foldable to FP store";
+    char detail[ARMLINT_FINDING_DETAIL_LEN];
+    const struct {
+        const char *name;
+        uint32_t words[4];
+        size_t n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // fmov x9, d0 ; str x9, [sp, #72] ; mov x9, #0xd1ed:
+        // SpiderMonkey's wasm baseline
+        { F, { 0x9E660009u, 0xF90027E9u, 0xD29A3DA9u }, 3, 1,
+          "-> str d0, [sp, #0x48]" },
+        // fmov x9, d0 ; str w9, [x1] ; mov x9, #0xd1ed: the low word of
+        // the register
+        { F, { 0x9E660009u, 0xB9000029u, 0xD29A3DA9u }, 3, 1,
+          "-> str s0, [x1]" },
+        // fmov w9, s2 ; strh w9, [x1, x2] ; mov x9, #0xd1ed
+        { F, { 0x1E260049u, 0x78226829u, 0xD29A3DA9u }, 3, 1,
+          "-> str h2, [x1, x2]" },
+        // fmov w9, s2 ; sturb w9, [x1, #-1] ; mov x9, #0xd1ed
+        { F, { 0x1E260049u, 0x381FF029u, 0xD29A3DA9u }, 3, 1,
+          "-> stur b2, [x1, #-1]" },
+        // mov w9, v0.s[0] ; str w9, [sp, #108] ; mov x9, #0xd1ed: lane 0
+        { F, { 0x0E043C09u, 0xB9006FE9u, 0xD29A3DA9u }, 3, 1,
+          "-> str s0, [sp, #0x6c]" },
+        // mov x9, v3.d[0] ; str x9, [x1, #8] ; mov x9, #0xd1ed
+        { F, { 0x4E083C69u, 0xF9000429u, 0xD29A3DA9u }, 3, 1,
+          "-> str d3, [x1, #8]" },
+        // umov w9, v0.h[0] ; strh w9, [x1] ; mov x9, #0xd1ed
+        { F, { 0x0E023C09u, 0x79000029u, 0xD29A3DA9u }, 3, 1,
+          "-> str h0, [x1]" },
+        // fmov x9, d0 ; str x9, [sp, #72]: nothing proves x9 dead
+        { F, { 0x9E660009u, 0xF90027E9u }, 2, 0, NULL },
+        // fmov w9, s0 ; str x9, [sp, #72] ; mov x9, #0xd1ed: the X store
+        // writes zeros the FP register does not hold
+        { F, { 0x1E260009u, 0xF90027E9u, 0xD29A3DA9u }, 3, 0, NULL },
+        // umov w9, v0.h[0] ; str w9, [x1] ; mov x9, #0xd1ed: 32 bits
+        // stored of a 16-bit lane
+        { F, { 0x0E023C09u, 0xB9000029u, 0xD29A3DA9u }, 3, 0, NULL },
+        // mov w9, v0.s[1] ; str w9, [x1] ; mov x9, #0xd1ed: lane 1 is
+        // not the register's low word
+        { F, { 0x0E0C3C09u, 0xB9000029u, 0xD29A3DA9u }, 3, 0, NULL },
+        // fmov x9, d0 ; str x9, [x9] ; mov x9, #0xd1ed: the register is
+        // the base
+        { F, { 0x9E660009u, 0xF9000129u, 0xD29A3DA9u }, 3, 0, NULL },
+        // fmov x9, d0 ; str x9, [x1], #8 ; mov x9, #0xd1ed: a writeback
+        // store
+        { F, { 0x9E660009u, 0xF8008429u, 0xD29A3DA9u }, 3, 0, NULL },
+        // fmov x9, d0 ; str x9, [sp, #72] ; add x2, x2, x9 ; mov x9,
+        // #0xd1ed: x9 is read again
+        { F, { 0x9E660009u, 0xF90027E9u, 0x8B090042u, 0xD29A3DA9u }, 4, 0, NULL },
+        // fmov x9, v0.d[1] ; str x9, [x1] ; mov x9, #0xd1ed: the high
+        // half
+        { F, { 0x9EAE0009u, 0xF9000029u, 0xD29A3DA9u }, 3, 0, NULL },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint8_t code[16];
+        for (size_t k = 0; k < cases[i].n; k++) {
+            write_le32(&code[4 * k], cases[i].words[k]);
+        }
+        detail[0] = '\0';
+        int got = run_named_buffer_check(code, cases[i].n * 4u,
+                                         cases[i].name, detail,
+                                         sizeof(detail));
+        if (got != cases[i].expect
+                || (cases[i].detail != NULL
+                    && strcmp(detail, cases[i].detail) != 0)) {
+            fprintf(stderr, "test_fmov_str_fold case %zu: %d findings, "
+                    "detail \"%s\"\n", i, got, detail);
+            assert(0);
+        }
+    }
+}
+
 static void test_index_offset_fold(void)
 {
     const char *name = "index shift + ADD + register-offset LDR/STR "
@@ -22192,6 +22270,7 @@ int main(void)
     test_copy_branch_fold();
     test_copy_store_fold();
     test_ldr_fmov_fold();
+    test_fmov_str_fold();
     test_index_offset_fold();
     test_ldr_sext_fold();
     test_add_ldr_imm_offset();
