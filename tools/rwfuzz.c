@@ -1810,8 +1810,8 @@ static void push_chain(char w, unsigned r, uint64_t v)
     }
 }
 
-// arith's shapes: cases 0..30, its default (31), and 32..37.
-#define ARITH_SHAPES 38u
+// arith's shapes: cases 0..30, its default (31), and 32..38.
+#define ARITH_SHAPES 39u
 
 static void plant_arith_at(unsigned shape)
 {
@@ -2703,6 +2703,24 @@ static void plant_arith_at(unsigned shape)
                 mostly_kill(a);
             }
         }
+        break;
+    }
+    case 38: {
+        // A shift, then the CMP, CMN or TST of its result: the
+        // shifted-register form of the compare. A rotate rides only
+        // on TST, and CMP only with the shift as its second operand.
+        // The flags are caught by a CSET into the shift's register,
+        // which also ends it.
+        static const char *const sh[] = { "lsl", "lsr", "asr", "ror" };
+        static const char *const use[] = { "cmp", "cmn", "tst" };
+        unsigned j = rr(4);
+        unsigned u = rr(3);
+        bool first = rr(3) == 0;    // the shift as the first operand
+        push_text("%s %c%u, %c%u, #%u", sh[j], w, a, w, rr(4) == 0 ? a : b,
+                  1u + rr(width - 1u));
+        push_text("%s %c%u, %c%u", use[u], w, first ? a : c, w,
+                  first ? c : a);
+        push_text("cset w%u, %s", a, cc);
         break;
     }
     default: {
@@ -4740,17 +4758,17 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 118, 135, 50, 50, 165, 50, 50, 50, 50, 50, 121, 54,
+    50, 118, 130, 50, 50, 159, 50, 50, 50, 50, 50, 120, 53,
     // mem 0..20
-    51, 200, 200, 57, 74, 70, 200, 50, 66, 145, 61, 126,
-    200, 72, 50, 50, 50, 70, 56, 200, 61,
-    // arith 0..37
-    200, 200, 112, 116, 200, 164, 140, 54, 80, 200, 200, 200,
-    114, 200, 50, 200, 200, 130, 199, 187, 169, 184, 134, 50,
-    124, 50, 116, 50, 50, 143, 50, 50, 116, 50, 62, 57,
-    63, 50,
+    51, 200, 200, 53, 76, 72, 200, 50, 65, 148, 62, 128,
+    200, 72, 50, 50, 51, 71, 58, 200, 62,
+    // arith 0..38
+    200, 200, 115, 115, 200, 165, 141, 55, 82, 200, 200, 200,
+    115, 200, 50, 200, 200, 131, 200, 192, 172, 200, 137, 50,
+    129, 50, 114, 50, 50, 147, 50, 50, 116, 50, 63, 58,
+    64, 50, 50,
     // fp 0..9
-    70, 84, 50, 111, 51, 50, 141, 72, 50, 50,
+    71, 86, 50, 113, 52, 50, 143, 71, 50, 50,
     // lse 0..2
     50, 50, 50,
     // frame 0..3

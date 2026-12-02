@@ -14685,6 +14685,81 @@ static void test_extend_cmp_zext_fold(void)
     }
 }
 
+static void test_lsl_fold_compare(void)
+{
+    static const char *const S =
+        "shift foldable into shifted-register form";
+    char detail[ARMLINT_FINDING_DETAIL_LEN];
+    const struct {
+        const char *name;
+        uint32_t words[4];
+        size_t n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // lsl x10, x10, #2 ; tst x15, x10 ; mov x10, #0xd1ed: V8 shifts
+        // in place and tests
+        { S, { 0xD37EF54Au, 0xEA0A01FFu, 0xD29A3DAAu }, 3, 1,
+          "-> tst x15, x10, lsl #2" },
+        // lsr x9, x1, #3 ; cmn x9, x2 ; mov x9, #0xd1ed: CMN commutes
+        { S, { 0xD343FC29u, 0xAB02013Fu, 0xD29A3DA9u }, 3, 1,
+          "-> cmn x2, x1, lsr #3" },
+        // asr w9, w1, #5 ; cmp w2, w9 ; mov x9, #0xd1ed
+        { S, { 0x13057C29u, 0x6B09005Fu, 0xD29A3DA9u }, 3, 1,
+          "-> cmp w2, w1, asr #5" },
+        // ror x9, x1, #7 ; tst x2, x9 ; mov x9, #0xd1ed: a rotate rides
+        // on a logical consumer
+        { S, { 0x93C11C29u, 0xEA09005Fu, 0xD29A3DA9u }, 3, 1,
+          "-> tst x2, x1, ror #7" },
+        // lsl x9, x1, #3 ; tst x9, x2 ; mov x9, #0xd1ed: TST commutes
+        { S, { 0xD37DF029u, 0xEA02013Fu, 0xD29A3DA9u }, 3, 1,
+          "-> tst x2, x1, lsl #3" },
+        // lsl x9, x1, #3 ; cmp x9, x2 ; mov x9, #0xd1ed: CMP does not
+        // commute
+        { S, { 0xD37DF029u, 0xEB02013Fu, 0xD29A3DA9u }, 3, 0, NULL },
+        // ror x9, x1, #7 ; cmp x2, x9 ; mov x9, #0xd1ed: CMP has no
+        // rotate
+        { S, { 0x93C11C29u, 0xEB09005Fu, 0xD29A3DA9u }, 3, 0, NULL },
+        // lsl x9, x1, #3 ; cmp x2, x9: nothing proves x9 dead
+        { S, { 0xD37DF029u, 0xEB09005Fu }, 2, 0, NULL },
+        // lsl x9, x1, #3 ; cmp x2, x9 ; add x3, x3, x9 ; mov x9,
+        // #0xd1ed: x9 is read again
+        { S, { 0xD37DF029u, 0xEB09005Fu, 0x8B090063u, 0xD29A3DA9u }, 4, 0, NULL },
+        // lsl w9, w1, #3 ; cmp x2, x9 ; mov x9, #0xd1ed: a 32-bit shift
+        // under a 64-bit compare
+        { S, { 0x531D7029u, 0xEB09005Fu, 0xD29A3DA9u }, 3, 0, NULL },
+        // lsl x9, x1, #3 ; cmp x9, x9 ; mov x9, #0xd1ed: both operands
+        // are the shift
+        { S, { 0xD37DF029u, 0xEB09013Fu, 0xD29A3DA9u }, 3, 0, NULL },
+        // lsl x9, x1, #3 ; cmp xzr, x9 ; mov x9, #0xd1ed: NEGS into ZR,
+        // not an operand to shift under
+        { S, { 0xD37DF029u, 0xEB0903FFu, 0xD29A3DA9u }, 3, 0, NULL },
+        // lsl x9, x1, #3 ; cmp x2, x9, lsl #1 ; mov x9, #0xd1ed: the
+        // compare already shifts
+        { S, { 0xD37DF029u, 0xEB09045Fu, 0xD29A3DA9u }, 3, 0, NULL },
+        // lsl x9, x1, #3 ; bics xzr, x2, x9 ; mov x9, #0xd1ed: BICS into
+        // ZR has no alias
+        { S, { 0xD37DF029u, 0xEA29005Fu, 0xD29A3DA9u }, 3, 0, NULL },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint8_t code[16];
+        for (size_t k = 0; k < cases[i].n; k++) {
+            write_le32(&code[4 * k], cases[i].words[k]);
+        }
+        detail[0] = '\0';
+        int got = run_named_buffer_check(code, cases[i].n * 4u,
+                                         cases[i].name, detail,
+                                         sizeof(detail));
+        if (got != cases[i].expect
+                || (cases[i].detail != NULL
+                    && strcmp(detail, cases[i].detail) != 0)) {
+            fprintf(stderr, "test_lsl_fold_compare case %zu: %d findings, "
+                    "detail \"%s\"\n", i, got, detail);
+            assert(0);
+        }
+    }
+}
+
 static void test_index_offset_fold(void)
 {
     const char *name = "index shift + ADD + register-offset LDR/STR "
@@ -21843,6 +21918,7 @@ int main(void)
     test_index_ldr_fold_kinds();
     test_load_narrow();
     test_extend_cmp_zext_fold();
+    test_lsl_fold_compare();
     test_index_offset_fold();
     test_ldr_sext_fold();
     test_add_ldr_imm_offset();

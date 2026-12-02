@@ -1,0 +1,63 @@
+shift foldable into shifted-register form at offset: 0x0 <_main>: -> tst x15, x10, lsl #2 (2 instructions)
+  lsl x10, x10, #2
+  tst x15, x10
+
+compare whose flags are overwritten unread at offset: 0x4 <_main+0x4>: -> delete; NZCV overwritten unread by cmn x9, x2 (1 instructions)
+  tst x15, x10
+
+shift foldable into shifted-register form at offset: 0xc <_main+0xc>: -> cmn x2, x1, lsr #3 (2 instructions)
+  lsr x9, x1, #3
+  cmn x9, x2
+
+register write overwritten unread at offset: 0x14 <_main+0x14>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #2
+  asr w9, w1, #5
+
+compare whose flags are overwritten unread at offset: 0x10 <_main+0x10>: -> delete; NZCV overwritten unread by cmp w2, w9 (1 instructions)
+  cmn x9, x2
+
+shift foldable into shifted-register form at offset: 0x18 <_main+0x18>: -> cmp w2, w1, asr #5 (2 instructions)
+  asr w9, w1, #5
+  cmp w2, w9
+
+register write overwritten unread at offset: 0x20 <_main+0x20>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #3
+  ror x9, x1, #7
+
+compare whose flags are overwritten unread at offset: 0x1c <_main+0x1c>: -> delete; NZCV overwritten unread by tst x2, x9 (1 instructions)
+  cmp w2, w9
+
+shift foldable into shifted-register form at offset: 0x24 <_main+0x24>: -> tst x2, x1, ror #7 (2 instructions)
+  ror x9, x1, #7
+  tst x2, x9
+
+register write overwritten unread at offset: 0x2c <_main+0x2c>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #4
+  lsl x9, x1, #3
+
+compare whose flags are overwritten unread at offset: 0x28 <_main+0x28>: -> delete; NZCV overwritten unread by cmp x9, x2 (1 instructions)
+  tst x2, x9
+
+register write overwritten unread at offset: 0x38 <_main+0x38>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #5
+  ror x9, x1, #7
+
+compare whose flags are overwritten unread at offset: 0x34 <_main+0x34>: -> delete; NZCV overwritten unread by cmp x2, x9 (1 instructions)
+  cmp x9, x2
+
+register write overwritten unread at offset: 0x44 <_main+0x44>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #6
+  lsl x9, x1, #3
+
+compare whose flags are overwritten unread at offset: 0x40 <_main+0x40>: -> delete; NZCV overwritten unread by cmp x2, x9 (1 instructions)
+  cmp x2, x9
+
+Optimization opportunities by type:
+       6  compare whose flags are overwritten unread
+       5  register write overwritten unread
+       4  shift foldable into shifted-register form
+
+Optimization opportunities by function:
+      15  _main
+
+15 optimization opportunities in 23 instructions

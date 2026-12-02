@@ -100,8 +100,13 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   writing a fresh register (`lsl w8, w1, #3 ; add w9, w2, w8`) defers
   through the forward register-liveness scan and reports only once
   `w8` is provably overwritten before any read or control transfer.
-  `Rd = 31` consumers are excluded -- the non-S forms are dead writes,
-  the S forms the `CMP`/`CMN`/`TST` aliases.
+  With `Rd = 31` the flag-setting consumers are `CMP`, `CMN` and
+  `TST`, and fold under those names: `lsl x10, x10, #2 ; tst x15,
+  x10` -> `tst x15, x10, lsl #2`. They write no register, so they
+  always take the deferred tier; `CMN` and `TST` commute, `CMP` folds
+  only with the shift as its second operand, and a ROR rides only on
+  `TST`. The other `Rd = 31` consumers are dead writes and are
+  excluded.
 * Why the fuse helps -- shared by the "producer into its consumer"
   folds (this one; the bitfield-`UBFX`/`UBFIZ` shift/mask pairs;
   `MUL`/`SMULL` + `ADD` -> `MADD`/`SMADDL`; `NEG` + `ADD`/`SUB`;
@@ -118,6 +123,13 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   `ADD`/`ADDS`, `AND`/`ANDS`, `ORR`, `EOR`, and `EON` (bitwise XNOR,
   so `a ^ ~b == b ^ ~a`); `SUB`/`SUBS`, `BIC`/`BICS` and `ORN` are not
   symmetric in their two sources and so do not fold from the `Rn` slot.
+* **Corpus, 2026-12-02**, what the compare consumers add: the code
+  V8 ran for JetStream 3 **260**, SpiderMonkey's wasm code 147,
+  Firefox's libxul 57, librustc_driver 19, clang 7, and nothing in
+  SpiderMonkey's Ion and Baseline code. That is a small part of the
+  adjacent pairs -- V8's code has 3,417 -- because the shifted value
+  is usually read again: V8 shifts an index in place, tests it, and
+  goes on to use it.
 * The "independent" source (the one that is not the shift result, which
   becomes the new `Rn`) must not itself be the shift destination. The
   degenerate `lsl wt, ws, #k ; add wt, wt, wt` -- both consumer sources

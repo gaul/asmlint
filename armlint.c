@@ -3034,18 +3034,28 @@ bool check_lsl_fold(armlint_state *state, const cs_insn *insn,
     //     destination must be dead afterward: a consumer that
     //     overwrites it proves that on the spot, and one writing a
     //     fresh register defers through the forward register-liveness
-    //     scan. Rd = 31 consumers are excluded -- the non-S forms are
-    //     dead writes, and the S forms are the CMP/CMN/TST aliases,
-    //     whose rendering is a separate concern.
+    //     scan. With Rd = 31 the flag-setting forms are CMP, CMN
+    //     and TST, which fold under those names and, writing no
+    //     register, always defer; the others with Rd = 31 are dead
+    //     writes and are excluded.
     if (state->shf_active) {
         unsigned c_sf, c_rd, c_rn, c_rm;
         const char *c_mnem;
         bool c_commutes, c_is_arith;
+        const char *alias = NULL;
+        if (decode_shifted_register_consumer(op, &c_sf, &c_rd, &c_rn, &c_rm,
+                                             &c_mnem, &c_commutes,
+                                             &c_is_arith)
+                && c_rd == 31) {
+            alias = strcmp(c_mnem, "subs") == 0 ? "cmp"
+                  : strcmp(c_mnem, "adds") == 0 ? "cmn"
+                  : strcmp(c_mnem, "ands") == 0 ? "tst" : NULL;
+        }
         if (decode_shifted_register_consumer(op, &c_sf, &c_rd, &c_rn, &c_rm,
                                              &c_mnem, &c_commutes,
                                              &c_is_arith)
                 && c_sf == (state->shf_is_64bit ? 1u : 0u)
-                && c_rd != 31
+                && (c_rd != 31 || alias != NULL)
                 // Arithmetic shifted-register reserves type 11 (ROR):
                 // a rotate can ride only on a logical consumer.
                 && !(c_is_arith && state->shf_type == 3u)) {
@@ -3083,10 +3093,17 @@ bool check_lsl_fold(armlint_state *state, const cs_insn *insn,
                 out->insn_count = 2;
                 clear_finding_strings(out);
 
+                // "cmp xn" where the others have "add xd, xn".
+                char head[24];
+                if (alias != NULL) {
+                    snprintf(head, sizeof(head), "%s", alias);
+                } else {
+                    snprintf(head, sizeof(head), "%s %c%u,", c_mnem,
+                        w_or_x, c_rd);
+                }
                 snprintf(out->detail, sizeof(out->detail),
-                    "-> %s %c%u, %c%u, %c%u, %s #%u",
-                    c_mnem,
-                    w_or_x, c_rd,
+                    "-> %s %c%u, %c%u, %s #%u",
+                    head,
                     w_or_x, indep,
                     w_or_x, state->shf_rn,
                     shift_mnem,
@@ -3100,9 +3117,8 @@ bool check_lsl_fold(armlint_state *state, const cs_insn *insn,
                     w_or_x, state->shf_rn,
                     state->shf_shift);
                 snprintf(out->lines[1], sizeof(out->lines[1]),
-                    "%s %c%u, %c%u, %c%u",
-                    c_mnem,
-                    w_or_x, c_rd,
+                    "%s %c%u, %c%u",
+                    head,
                     w_or_x, c_rn,
                     w_or_x, c_rm);
 

@@ -354,9 +354,11 @@ bool check_movz_movk_bitmask(armlint_state *state, const cs_insn *insn,
 // The rewrite deletes the shift, so its destination must be dead
 // afterward: a consumer that overwrites it proves that on the spot,
 // and one writing a fresh register defers through the forward
-// register-liveness scan (see armlint_advance_pending_mz). Rd = 31
-// consumers are excluded -- the non-S forms are dead writes, the S
-// forms the CMP/CMN/TST aliases.
+// register-liveness scan (see armlint_advance_pending_mz). With
+// Rd = 31 the flag-setting consumers are CMP, CMN and TST, which fold
+// under those names (lsl x10, x10, #2 ; tst x15, x10 -> tst x15, x10,
+// lsl #2) and, writing no register, always defer; the other Rd = 31
+// consumers are dead writes and are excluded.
 //
 // The shift result may sit in the consumer's Rm slot (any consumer) or
 // its Rn slot (commutative consumers only -- ADD/ADDS/AND/ANDS/ORR/EOR

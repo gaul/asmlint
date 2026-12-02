@@ -131,7 +131,7 @@ not yet implemented live in [TODO.md](TODO.md).
 | Pattern | Rewrite |
 | --- | --- |
 | [`movz`/`movn` + `movk` (over-long constant)](analyses.md#suboptimal-movzmovk-sequence) | what LLVM's `expandMOVImm` builds it with: bitmask-immediate `mov`, minimal `movz`/`movn` + `movk` chain, `orr` + `movk`, two bitmask immediates, or `movn` + `eor`/`eon` |
-| [`lsl`/`lsr`/`asr`/`ror` + `add`/`sub`/`and`/`orr`/`eor`](analyses.md#shift-foldable-into-shifted-register-form) | `add Rd, Rn, Rm, <shift> #n` |
+| [`lsl`/`lsr`/`asr`/`ror` + `add`/`sub`/`and`/`orr`/`eor`/`cmp`/`cmn`/`tst`](analyses.md#shift-foldable-into-shifted-register-form) | `add Rd, Rn, Rm, <shift> #n` / `cmp Rn, Rm, <shift> #n` |
 | [`lsl`/`lsr` + shifted `orr`/`eor`/`add` (funnel/rotate)](analyses.md#funnel-shift-foldable-into-extr-or-ror) | `extr Rd, Rhi, Rlo, #lsb` (or `ror` when both halves match) |
 | [`sxtw`/`uxtb`/`sxtb`/`mov w, w` + `add`/`sub`/`cmp`/`cmn`](analyses.md#extend-foldable-into-shiftedextended-register-form) | `add Rd, Rn, Wm, sxtw` / `cmp Rn, Wm, uxtw` |
 | [`sxtw`/`sxtb`/`uxth` + `orr`/`eor`/`and` whose `lsl` shifts the extension out](analyses.md#extension-discarded-by-logical-op-shift) | the op reads the source, the extension deleted |
