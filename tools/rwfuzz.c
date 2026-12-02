@@ -1255,7 +1255,7 @@ static void plant_mem_shape(unsigned shape);
 // its slots past the first are no landing place for a branch -- unless
 // the plant says otherwise (mem_open), its accesses all through x28.
 // plant_mem_shape's shape 13 is its default.
-#define MEM_SHAPES 19u
+#define MEM_SHAPES 20u
 
 static bool mem_open;
 
@@ -1619,6 +1619,84 @@ static void plant_mem_shape(unsigned shape)
         push_text("%s %c%u, [x28, x%u]", st ? ak[j].st : ak[j].ld,
                   ak[j].reg, d, t);
         mostly_kill(t);
+        break;
+    }
+    case 19: {
+        // An index extended or shifted on its way to a register
+        // offset, or an address summed by an extended-register ADD:
+        // the access can do either itself. A word index carries bits
+        // above the word, which the folded access must not read; a
+        // signed one and a full-register one are now and then
+        // negative, and an unsigned one now and then has its top bit
+        // set, against a base that far below the buffer, so that
+        // extending it with the wrong sign leaves the buffer. The
+        // producer writes the index in place one time in four.
+        static const struct { const char *ld, *st; char reg; unsigned s; }
+            ak[] = {
+            { "ldr", "str", 'x', 3 }, { "ldr", "str", 'w', 2 },
+            { "ldrh", "strh", 'w', 1 }, { "ldrsw", NULL, 'x', 2 },
+            { "ldrb", "strb", 'w', 0 }, { "ldr", "str", 'd', 3 },
+            { "ldr", "str", 's', 2 },
+        };
+        unsigned j = rr(7);
+        // MOV W, UBFX, LSL, UBFIZ, SBFIZ, ADD UXTW, ADD SXTW.
+        unsigned how = rr(7);
+        bool st = !load && ak[j].st != NULL;
+        bool fp = ak[j].reg == 'd' || ak[j].reg == 's';
+        bool word = how != 2;
+        bool neg = how == 2 || how == 4 || how == 6;
+        unsigned x = rr(4) == 0 ? i : t;
+        // The shift the access scales by, or now and then another.
+        unsigned sh = rr(8) == 0 ? rr(4) : ak[j].s;
+        int v = neg ? (int)rr(64) - 32 : (int)rr(32);
+        // The base: x28, or for an unscaled unsigned word x28 - 2^31
+        // under an index of 2^31 + v.
+        unsigned base = 28;
+        if (how <= 1 && rr(3) == 0) {
+            base = reg_besides(i, x);
+            push_text("mov x%u, #0x80000000", base);
+            push_text("sub x%u, x28, x%u", base, base);
+            push_text("mov w%u, #%d", i, v);
+            push_text("orr w%u, w%u, #0x80000000", i, i);
+        } else {
+            push_text("mov %c%u, #%d", word ? 'w' : 'x', i, v);
+        }
+        if (word) {
+            push_text("movk x%u, #0x%x, lsl #32", i, 1u + rr(0xFFFFu));
+        }
+        // The value register: its own, or now and then the index
+        // register, which a load then kills and a store must not
+        // write.
+        unsigned d = fp ? rr(8)
+                   : rr(st ? 8 : 3) == 0 ? x : reg_besides(x, base);
+        const char *mnem = st ? ak[j].st : ak[j].ld;
+        if (how <= 1) {
+            push_text(how == 0 ? "mov w%u, w%u" : "ubfx x%u, x%u, #0, #32",
+                      x, i);
+            if (base == 28 && ak[j].s != 0 && rr(2) == 0) {
+                push_text("%s %c%u, [x28, x%u, lsl #%u]", mnem, ak[j].reg,
+                          d, x, ak[j].s);
+            } else {
+                push_text("%s %c%u, [x%u, x%u]", mnem, ak[j].reg, d, base,
+                          x);
+            }
+        } else if (how <= 4) {
+            if (sh == 0) {
+                sh = 1;
+            }
+            push_text(how == 2 ? "lsl x%u, x%u, #%u"
+                      : how == 3 ? "ubfiz x%u, x%u, #%u, #32"
+                      : "sbfiz x%u, x%u, #%u, #32", x, i, sh);
+            push_text("%s %c%u, [x28, x%u]", mnem, ak[j].reg, d, x);
+        } else {
+            if (rr(3) == 0) {
+                sh = 0;
+            }
+            push_text("add x%u, x28, w%u, %s #%u", x, i,
+                      how == 5 ? "uxtw" : "sxtw", sh);
+            push_text("%s %c%u, [x%u]", mnem, ak[j].reg, d, x);
+        }
+        mostly_kill(x);
         break;
     }
     default: {
@@ -4561,17 +4639,17 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 113, 123, 50, 50, 166, 50, 50, 50, 50, 50, 109, 51,
-    // mem 0..18
-    50, 193, 200, 199, 73, 68, 200, 50, 61, 140, 59, 122,
-    200, 70, 50, 50, 50, 66, 54,
+    50, 115, 128, 50, 50, 162, 50, 50, 50, 50, 50, 116, 51,
+    // mem 0..19
+    50, 195, 200, 50, 73, 68, 200, 50, 64, 145, 60, 123,
+    200, 71, 50, 50, 50, 67, 54, 200,
     // arith 0..36
-    200, 200, 110, 110, 200, 158, 134, 52, 109, 200, 200, 200,
-    109, 200, 50, 200, 200, 122, 189, 195, 166, 183, 133, 50,
-    117, 50, 108, 50, 50, 139, 50, 50, 112, 50, 61, 55,
-    60,
+    200, 200, 110, 111, 200, 159, 134, 52, 107, 200, 200, 200,
+    111, 200, 50, 200, 200, 124, 193, 184, 173, 188, 133, 50,
+    121, 50, 114, 50, 50, 141, 50, 50, 113, 50, 60, 56,
+    61,
     // fp 0..9
-    68, 80, 50, 108, 50, 50, 135, 69, 50, 50,
+    68, 82, 50, 109, 50, 50, 136, 68, 50, 50,
     // lse 0..2
     50, 50, 50,
     // frame 0..3

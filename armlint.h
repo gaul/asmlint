@@ -2880,6 +2880,12 @@ bool check_extend_add_sub_fold(armlint_state *state, const cs_insn *insn,
 // reported under the separate name "ADD + STR foldable to
 // register-offset STR".
 //
+// An extended-register ADD opens the same fold when its extend is
+// UXTW or SXTW (-> "[xn, wm, uxtw|sxtw {#s}]") or UXTX/SXTX, which
+// take the full register and are how an SP base is spelled
+// (-> "[sp, xm{, lsl #s}]"); Rn = 31 is SP in that form, as it is in
+// the access. Byte and halfword extends have no addressing form.
+//
 // The ADD's Rn = 31 case is excluded because Rn = 31 in
 // shifted-register ADD means XZR, but Rn = 31 in the register-offset
 // addressing form means SP -- the semantic mismatch would make
@@ -2913,12 +2919,26 @@ bool check_add_ldr_register_offset(armlint_state *state,
 // read the deleted extend), and PRFM is excluded (its Rt is a
 // prefetch operation, not a destination). The base Rn must NOT be
 // Xt: with the SXTW folded away the base would read its pre-SXTW
-// value, changing the address. SXTW into ZR is excluded. Only SXTW
-// is matched (the load index extend is word-width; a standalone
-// 32->64 zero-extend is normally a W-register MOV, not a literal
-// UXTW). Store findings are reported under the separate name "SXTW +
+// value, changing the address. SXTW into ZR is excluded. Store
+// findings are reported under the separate name "SXTW +
 // register-offset STR foldable into the store".
-bool check_sxtw_ldr_fold(armlint_state *state, const cs_insn *insn,
+//
+// Four more producers fold the same way, under the same conditions,
+// and FP/SIMD accesses (which never kill Xt) count as consumers for
+// all five:
+//   mov wt, ws ; ldr xt, [xn, xt]            -> [xn, ws, uxtw]
+//   ubfx xt, xs, #0, #32 ; ...               -> [xn, ws, uxtw]
+//   lsl xt, xs, #k ; ldr xt, [xn, xt]        -> [xn, xs, lsl #k]
+//   ubfiz xt, xs, #k, #32 ; ...              -> [xn, ws, uxtw #k]
+//   sbfiz xt, xs, #k, #32 ; ...              -> [xn, ws, sxtw #k]
+// The zero-extends ("zero-extend + register-offset LDR foldable into
+// the load") carry the access's scale bit over, as SXTW does. The
+// shifts ("index shift + register-offset LDR foldable into the load")
+// need an unscaled access whose own scale is k, so k is 1 to 4 and a
+// byte access never matches; a 32-bit LSL wraps and is not taken.
+// Each has a "... STR foldable into the store" twin. The consumer's
+// index option may be SXTX as well as LSL/UXTX.
+bool check_index_ldr_fold(armlint_state *state, const cs_insn *insn,
                          size_t offset, armlint_finding *out);
 
 // Detect a scaled index, an offset added to it in place, and a

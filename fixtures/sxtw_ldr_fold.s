@@ -1,4 +1,4 @@
-// Integration fixture for check_sxtw_ldr_fold.
+// Integration fixture for check_index_ldr_fold: the SXTW producer.
 
     .text
     .globl  _main

@@ -1155,6 +1155,12 @@ struct armlint_state {
     bool sxl_pending;
     unsigned sxl_rd;
     unsigned sxl_rs;
+    // What produced the index, which is how the access must extend or
+    // scale it: 0 SXTW, 1 a 32-bit zero-extend (MOV Wt, Ws or UBFX
+    // Xt, Xs, #0, #32), 2 LSL Xt, Xs, #k, 3 UBFIZ and 4 SBFIZ Xt, Xs,
+    // #k, #32. sxl_shift is the k of the last three.
+    unsigned sxl_kind;
+    unsigned sxl_shift;
     size_t sxl_offset;
     char sxl_disasm[ARMLINT_FINDING_LINE_LEN];
 
@@ -1208,6 +1214,11 @@ struct armlint_state {
     unsigned add_pending_rn;
     unsigned add_pending_rm;
     unsigned add_pending_shift;
+    // How the ADD takes Rm: 0 a full register (shifted-register LSL,
+    // or the extended-register UXTX/SXTX spelling an SP base needs),
+    // 1 a word under UXTW, 2 a word under SXTW. Only the extended
+    // spellings allow add_pending_rn to be 31, which is SP there.
+    unsigned add_pending_ext;
     size_t add_pending_offset;
     char add_pending_disasm[ARMLINT_FINDING_LINE_LEN];
 
@@ -21955,18 +21966,34 @@ bool check_add_ldr_register_offset(armlint_state *state,
                 out->insn_count = 2;
                 clear_finding_strings(out);
 
-                if (s == 0) {
-                    snprintf(out->detail, sizeof(out->detail),
-                        "-> %s %s, [x%u, x%u]",
-                        ls_mnem, rt_buf,
-                        state->add_pending_rn, state->add_pending_rm);
+                // Rn = 31 is SP in both the extended-register ADD and
+                // the access's base.
+                char base_buf[8];
+                if (state->add_pending_rn == 31) {
+                    snprintf(base_buf, sizeof(base_buf), "sp");
                 } else {
-                    snprintf(out->detail, sizeof(out->detail),
-                        "-> %s %s, [x%u, x%u, lsl #%u]",
-                        ls_mnem, rt_buf,
-                        state->add_pending_rn, state->add_pending_rm,
-                        s);
+                    snprintf(base_buf, sizeof(base_buf), "x%u",
+                        state->add_pending_rn);
                 }
+                char index_buf[24];
+                unsigned ext = state->add_pending_ext;
+                int n = snprintf(index_buf, sizeof(index_buf), "%c%u",
+                    ext == 0 ? 'x' : 'w', state->add_pending_rm);
+                if (ext != 0) {
+                    n += snprintf(index_buf + n,
+                        sizeof(index_buf) - (size_t)n,
+                        ", %s", ext == 1 ? "uxtw" : "sxtw");
+                    if (s != 0) {
+                        snprintf(index_buf + n,
+                            sizeof(index_buf) - (size_t)n, " #%u", s);
+                    }
+                } else if (s != 0) {
+                    snprintf(index_buf + n, sizeof(index_buf) - (size_t)n,
+                        ", lsl #%u", s);
+                }
+                snprintf(out->detail, sizeof(out->detail),
+                    "-> %s %s, [%s, %s]",
+                    ls_mnem, rt_buf, base_buf, index_buf);
                 finding_rewrite_tail(out);
                 snprintf(out->lines[0], sizeof(out->lines[0]),
                     "%s", state->add_pending_disasm);
@@ -21998,6 +22025,7 @@ bool check_add_ldr_register_offset(armlint_state *state,
             state->add_pending_rn = a_rn;
             state->add_pending_rm = a_rm;
             state->add_pending_shift = a_shift;
+            state->add_pending_ext = 0;
             state->add_pending_offset = offset;
             if (a_shift == 0) {
                 snprintf(state->add_pending_disasm,
@@ -22009,6 +22037,34 @@ bool check_add_ldr_register_offset(armlint_state *state,
                     "add x%u, x%u, x%u, lsl #%u",
                     a_rd, a_rn, a_rm, a_shift);
             }
+        }
+    } else if ((op & 0xFFE00000u) == 0x8B200000u) {
+        // ADD Xd|SP, Xn|SP, Rm, <extend> {#imm3}: the extended-register
+        // form, whose word extends are the ones a register offset has.
+        //   add x9, x9, w10, uxtw #3 ; ldr x9, [x9]
+        //     -> ldr x9, [x9, w10, uxtw #3]
+        // UXTX and SXTX take the full register, as LSL does; they are
+        // how an ADD with an SP base is spelled. The byte and halfword
+        // extends have no addressing form.
+        unsigned e_option = (op >> 13) & 0x7u;
+        unsigned e_imm3 = (op >> 10) & 0x7u;
+        unsigned e_rm = (op >> 16) & 0x1Fu;
+        unsigned e_rn = (op >> 5) & 0x1Fu;
+        unsigned e_rd = op & 0x1Fu;
+        bool word = e_option == 2u || e_option == 6u;
+        bool full = e_option == 3u || e_option == 7u;
+        // Rd = 31 writes SP and Rm = 31 is the zero register.
+        if ((word || full) && e_rd != 31 && e_rm != 31 && e_imm3 <= 3) {
+            state->add_pending = true;
+            state->add_pending_rd = e_rd;
+            state->add_pending_rn = e_rn;
+            state->add_pending_rm = e_rm;
+            state->add_pending_shift = e_imm3;
+            state->add_pending_ext = full ? 0u : (e_option == 2u ? 1u : 2u);
+            state->add_pending_offset = offset;
+            snprintf(state->add_pending_disasm,
+                sizeof(state->add_pending_disasm), "%s %s",
+                insn->mnemonic, insn->op_str);
         }
     }
 
@@ -22039,8 +22095,79 @@ static bool decode_ldr_reg_offset(uint32_t op, unsigned *out_size,
     return true;
 }
 
-bool check_sxtw_ldr_fold(armlint_state *state, const cs_insn *insn,
-                         size_t offset, armlint_finding *out)
+// A register-offset load or store, integer or FP/SIMD:
+//   size 111 V 00 opc 1 Rm option S 10 Rn Rt
+// PRFM is refused: its Rt is a prefetch operation. scale is the log2
+// of the access size, which is what the S bit scales the index by: the
+// size field, or 4 for a 128-bit register (opc<1> with size 00).
+typedef struct {
+    unsigned scale;
+    unsigned rm;
+    unsigned option;
+    unsigned s;
+    unsigned rn;
+    unsigned rt;
+    bool is_store;
+    bool is_fp;
+    const char *mnem;
+    char rt_buf[8];
+} reg_offset_access;
+
+static bool decode_reg_offset_access(uint32_t op, reg_offset_access *a)
+{
+    if ((op & 0x3B200C00u) != 0x38200800u) {
+        return false;
+    }
+    unsigned size = (op >> 30) & 0x3u;
+    unsigned opc = (op >> 22) & 0x3u;
+    a->scale = size;
+    a->rm = (op >> 16) & 0x1Fu;
+    a->option = (op >> 13) & 0x7u;
+    a->s = (op >> 12) & 0x1u;
+    a->rn = (op >> 5) & 0x1Fu;
+    a->rt = op & 0x1Fu;
+    a->is_fp = ((op >> 26) & 1u) != 0;
+    a->is_store = false;
+    if (a->is_fp) {
+        static const char fp_reg[4] = { 'b', 'h', 's', 'd' };
+        char reg = fp_reg[size];
+        if ((opc & 2u) != 0) {
+            if (size != 0) {
+                return false;
+            }
+            reg = 'q';
+            a->scale = 4;
+        }
+        a->is_store = (opc & 1u) == 0;
+        a->mnem = a->is_store ? "str" : "ldr";
+        snprintf(a->rt_buf, sizeof(a->rt_buf), "%c%u", reg, a->rt);
+        return true;
+    }
+    char rt_wx;
+    if (!classify_int_load(size, opc, &a->mnem, &rt_wx)) {
+        if (!classify_int_store(size, opc, &a->mnem, &rt_wx)) {
+            return false;
+        }
+        a->is_store = true;
+    }
+    // Rt = 31 is WZR/XZR here (a zero store, or a load to the discard
+    // register), never SP.
+    format_reg(a->rt_buf, sizeof(a->rt_buf), rt_wx, a->rt);
+    return true;
+}
+
+// === index extend or shift + register-offset access -> its index ===
+//
+// A register offset extends a word index and scales it by the access
+// size, so an instruction that only does one of those to the index can
+// go:
+//   sxtw  x0, w1           ; ldr x0, [x3, x0]   -> [x3, w1, sxtw]
+//   mov   w0, w1           ; ldr x0, [x3, x0]   -> [x3, w1, uxtw]
+//   lsl   x0, x1, #3       ; ldr x0, [x3, x0]   -> [x3, x1, lsl #3]
+//   ubfiz x0, x1, #3, #32  ; ldr x0, [x3, x0]   -> [x3, w1, uxtw #3]
+//   sbfiz x0, x1, #3, #32  ; ldr x0, [x3, x0]   -> [x3, w1, sxtw #3]
+bool check_index_ldr_fold(armlint_state *state, const cs_insn *insn,
+                          size_t offset, armlint_finding *out)
 {
     if (insn->size != 4) {
         state->sxl_pending = false;
@@ -22052,79 +22179,76 @@ bool check_sxtw_ldr_fold(armlint_state *state, const cs_insn *insn,
     bool produced = false;
 
     // (1) Try to close: a register-offset load or store that uses the
-    //     SXTW result as a plain X-register index? The rewrite deletes
-    //     the SXTW, so the extended index must be dead afterward: a
-    //     load whose Rt IS the index proves that on the spot (it
-    //     overwrites the full X register), and every other consumer --
-    //     a store, or a load into a different register -- defers
-    //     through the forward register-liveness scan until the index
-    //     is provably overwritten before any read.
+    //     pending result as a plain X-register index? The rewrite
+    //     deletes the producer, so its result must be dead afterward:
+    //     an integer load whose Rt IS the index proves that on the
+    //     spot (it overwrites the full X register), and every other
+    //     consumer -- a store, an FP/SIMD access, or a load into a
+    //     different register -- defers through the forward
+    //     register-liveness scan until the index is provably
+    //     overwritten before any read.
     if (state->sxl_pending) {
-        unsigned size, opc, rm, option, s, rn, rt;
-        const char *ls_mnem;
-        char rt_wx;
-        bool is_store = false;
-        bool classified = false;
-        if (decode_ldr_reg_offset(op, &size, &opc, &rm, &option, &s,
-                                  &rn, &rt)) {
-            // Any integer load, zero- or sign-extending, or STRB/STRH/
-            // STR (not PRFM, whose Rt is a prefetch op, so the index
-            // register can never be proven dead through it).
-            classified = classify_int_load(size, opc, &ls_mnem, &rt_wx);
-            if (!classified
-                    && classify_int_store(size, opc, &ls_mnem, &rt_wx)) {
-                classified = true;
-                is_store = true;
-            }
-        }
-        // A store whose data register is the index cannot fold: the
-        // rewritten store would read the deleted extend's result.
-        if (classified
-                && option == 3u         // LSL/UXTX: a full 64-bit offset
-                && rm == state->sxl_rd  // index is the SXTW result
-                && rn != state->sxl_rd
-                && !(is_store && rt == state->sxl_rd)) {
-            // Rn == index would make the fold read the base's pre-SXTW
-            // value (the SXTW is removed), changing the address; excluded
-            // above. The scale bit S carries over unchanged: it scales
-            // the sign-extended index either way.
+        reg_offset_access a = { 0 };
+        unsigned kind = state->sxl_kind;
+        // The index is read whole: LSL/UXTX, or SXTX, which names the
+        // same 64 bits. An extend carries the access's scale bit over
+        // unchanged; a shift needs an unscaled access whose own scale
+        // is the shift. The base is not the index register: with the
+        // producer gone it would read the value from before it. A
+        // store whose data register is the index cannot fold either,
+        // since the rewritten store would write that earlier value.
+        if (decode_reg_offset_access(op, &a)
+                && (a.option | 4u) == 7u
+                && a.rm == state->sxl_rd
+                && a.rn != state->sxl_rd
+                && (kind <= 1u
+                    || (a.s == 0 && a.scale == state->sxl_shift))
+                && !(a.is_store && !a.is_fp && a.rt == state->sxl_rd)) {
             char base_buf[8];
-            if (rn == 31) {
+            if (a.rn == 31) {
                 snprintf(base_buf, sizeof(base_buf), "sp");
             } else {
-                snprintf(base_buf, sizeof(base_buf), "x%u", rn);
+                snprintf(base_buf, sizeof(base_buf), "x%u", a.rn);
             }
-            // Rt = 31 is WZR/XZR here (a zero store, or a load to the
-            // discard register), never SP.
-            char rt_buf[8];
-            format_reg(rt_buf, sizeof(rt_buf), rt_wx, rt);
-
-            out->name = is_store
-                ? "SXTW + register-offset STR foldable into the store"
-                : "SXTW + register-offset LDR foldable into the load";
+            static const char *const names[3][2] = {
+                { "SXTW + register-offset LDR foldable into the load",
+                  "SXTW + register-offset STR foldable into the store" },
+                { "zero-extend + register-offset LDR foldable into the "
+                  "load",
+                  "zero-extend + register-offset STR foldable into the "
+                  "store" },
+                { "index shift + register-offset LDR foldable into the "
+                  "load",
+                  "index shift + register-offset STR foldable into the "
+                  "store" },
+            };
+            out->name = names[kind <= 1u ? kind : 2u][a.is_store ? 1 : 0];
             out->start_offset = state->sxl_offset;
             out->insn_count = 2;
             clear_finding_strings(out);
 
-            if (s == 0) {
-                snprintf(out->detail, sizeof(out->detail),
-                    "-> %s %s, [%s, w%u, sxtw]",
-                    ls_mnem, rt_buf, base_buf, state->sxl_rs);
-                snprintf(out->lines[1], sizeof(out->lines[1]),
-                    "%s %s, [%s, x%u]",
-                    ls_mnem, rt_buf, base_buf, rm);
+            char index_buf[24];
+            if (kind == 2u) {
+                snprintf(index_buf, sizeof(index_buf), "x%u, lsl #%u",
+                    state->sxl_rs, state->sxl_shift);
             } else {
-                snprintf(out->detail, sizeof(out->detail),
-                    "-> %s %s, [%s, w%u, sxtw #%u]",
-                    ls_mnem, rt_buf, base_buf, state->sxl_rs, size);
-                snprintf(out->lines[1], sizeof(out->lines[1]),
-                    "%s %s, [%s, x%u, lsl #%u]",
-                    ls_mnem, rt_buf, base_buf, rm, size);
+                bool is_signed = kind == 0u || kind == 4u;
+                int n = snprintf(index_buf, sizeof(index_buf), "w%u, %s",
+                    state->sxl_rs, is_signed ? "sxtw" : "uxtw");
+                if (kind >= 3u || a.s != 0) {
+                    snprintf(index_buf + n, sizeof(index_buf) - (size_t)n,
+                        " #%u", a.scale);
+                }
             }
+            snprintf(out->detail, sizeof(out->detail),
+                "-> %s %s, [%s, %s]",
+                a.mnem, a.rt_buf, base_buf, index_buf);
             finding_rewrite_tail(out);
             snprintf(out->lines[0], sizeof(out->lines[0]),
                 "%s", state->sxl_disasm);
-            if (!is_store && rt == state->sxl_rd) {
+            snprintf(out->lines[1], sizeof(out->lines[1]),
+                "%s %s", insn->mnemonic, insn->op_str);
+            if (!a.is_store && !a.is_fp && a.rt == state->sxl_rd) {
                 produced = true;
             } else {
                 defer_dead_mov(state, out, state->sxl_rd);
@@ -22134,17 +22258,50 @@ bool check_sxtw_ldr_fold(armlint_state *state, const cs_insn *insn,
         state->sxl_pending = false;
     }
 
-    // (2) Try to open: is this an SXTW Xd, Wn (SBFM with imms=31)?
-    unsigned s_s, s_w, s_rd, s_rn;
-    if (decode_sbfm_sext(op, &s_s, &s_w, &s_rd, &s_rn)
-            && s_s == 32u            // SXTW (sign-extend word -> dword)
-            && s_rd != 31 && s_rn != 31) {
+    // (2) Try to open. Every producer is a 64-bit result in Xd made
+    //     from Xn or Wn alone; ZR as either is another check's shape.
+    unsigned rd = op & 0x1Fu;
+    unsigned rs = (op >> 5) & 0x1Fu;
+    unsigned immr = (op >> 16) & 0x3Fu;
+    unsigned imms = (op >> 10) & 0x3Fu;
+    bool is_ubfm = (op & 0xFFC00000u) == 0xD3400000u;
+    bool is_sbfm = (op & 0xFFC00000u) == 0x93400000u;
+    unsigned k = (64u - immr) & 0x3Fu;
+    bool open = false;
+    unsigned kind = 0;
+    if ((op & 0xFFE0FFE0u) == 0x2A0003E0u) {
+        // MOV Wd, Wm (ORR Wd, WZR, Wm): the write clears the top half.
+        rs = (op >> 16) & 0x1Fu;
+        open = true;
+        kind = 1;
+        k = 0;
+    } else if ((is_ubfm || is_sbfm) && immr == 0 && imms == 31u) {
+        // SXTW Xd, Wn, or UBFX Xd, Xn, #0, #32.
+        open = true;
+        kind = is_sbfm ? 0u : 1u;
+        k = 0;
+    } else if ((is_ubfm || is_sbfm) && k >= 1 && k <= 4) {
+        // immr = 64 - k: LSL Xd, Xn, #k has imms = 63 - k, and
+        // UBFIZ/SBFIZ Xd, Xn, #k, #32 has imms = 31. A 32-bit LSL is
+        // not taken: it wraps at 32 bits where the access's scaling
+        // does not.
+        if (is_ubfm && imms == 63u - k) {
+            open = true;
+            kind = 2;
+        } else if (imms == 31u) {
+            open = true;
+            kind = is_ubfm ? 3u : 4u;
+        }
+    }
+    if (open && rd != 31 && rs != 31) {
         state->sxl_pending = true;
-        state->sxl_rd = s_rd;
-        state->sxl_rs = s_rn;
+        state->sxl_rd = rd;
+        state->sxl_rs = rs;
+        state->sxl_kind = kind;
+        state->sxl_shift = k;
         state->sxl_offset = offset;
-        snprintf(state->sxl_disasm, sizeof(state->sxl_disasm),
-            "sxtw x%u, w%u", s_rd, s_rn);
+        snprintf(state->sxl_disasm, sizeof(state->sxl_disasm), "%s %s",
+            insn->mnemonic, insn->op_str);
     }
 
     return produced;
@@ -22174,48 +22331,13 @@ bool check_index_offset_fold(armlint_state *state, const cs_insn *insn,
 
     if (state->ixo_stage == 2) {
         state->ixo_stage = 0;
-        // A register-offset load or store, integer or FP/SIMD:
-        //   size 111 V 00 opc 1 Rm option S 10 Rn Rt
-        unsigned size = (op >> 30) & 0x3u;
-        unsigned opc = (op >> 22) & 0x3u;
-        unsigned rm = (op >> 16) & 0x1Fu;
-        unsigned option = (op >> 13) & 0x7u;
-        unsigned s = (op >> 12) & 0x1u;
-        unsigned rn = (op >> 5) & 0x1Fu;
-        unsigned rt = op & 0x1Fu;
-        bool is_fp = ((op >> 26) & 1u) != 0;
-        bool is_store = false;
-        bool classified = false;
-        unsigned scale = size;
-        const char *mnem = NULL;
-        char rt_buf[8];
-        if ((op & 0x3B200C00u) != 0x38200800u) {
-            // Not a register-offset access.
-        } else if (is_fp) {
-            // opc<1> with size 00 is the 128-bit register.
-            static const char fp_reg[4] = { 'b', 'h', 's', 'd' };
-            char reg = fp_reg[size];
-            if ((opc & 2u) != 0) {
-                classified = size == 0;
-                reg = 'q';
-                scale = 4;
-            } else {
-                classified = true;
-            }
-            is_store = (opc & 1u) == 0;
-            mnem = is_store ? "str" : "ldr";
-            snprintf(rt_buf, sizeof(rt_buf), "%c%u", reg, rt);
-        } else {
-            char rt_wx;
-            classified = classify_int_load(size, opc, &mnem, &rt_wx);
-            if (!classified && classify_int_store(size, opc, &mnem, &rt_wx)) {
-                classified = true;
-                is_store = true;
-            }
-            if (classified) {
-                format_reg(rt_buf, sizeof(rt_buf), rt_wx, rt);
-            }
-        }
+        reg_offset_access a = { 0 };
+        bool classified = decode_reg_offset_access(op, &a);
+        unsigned rm = a.rm, option = a.option, s = a.s;
+        unsigned rn = a.rn, rt = a.rt, scale = a.scale;
+        bool is_fp = a.is_fp, is_store = a.is_store;
+        const char *mnem = a.mnem;
+        const char *rt_buf = a.rt_buf;
         // The access reads the sum as a full, unscaled offset, and the
         // shift is the one its own scaling applies. The base is not
         // the index register (the rewrite's ADD overwrites it), and a
@@ -26285,7 +26407,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_extend_add_sub_fold,
     check_ext_shift_discard,
     check_add_ldr_register_offset,
-    check_sxtw_ldr_fold,
+    check_index_ldr_fold,
     check_index_offset_fold,
     check_ldr_sext_fold,
     check_add_ldr_imm_offset,

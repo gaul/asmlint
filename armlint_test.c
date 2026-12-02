@@ -14327,6 +14327,159 @@ static void test_sxtw_ldr_fold(void)
     assert(run_x0_dead(code, 12) == 0);
 }
 
+static void test_index_ldr_fold_kinds(void)
+{
+    // The producers beyond SXTW, FP/SIMD accesses, and the
+    // extended-register ADD under check_add_ldr_register_offset.
+    static const char *const ZL =
+        "zero-extend + register-offset LDR foldable into the load";
+    static const char *const ZS =
+        "zero-extend + register-offset STR foldable into the store";
+    static const char *const IL =
+        "index shift + register-offset LDR foldable into the load";
+    static const char *const IS =
+        "index shift + register-offset STR foldable into the store";
+    static const char *const SL =
+        "SXTW + register-offset LDR foldable into the load";
+    static const char *const AL =
+        "ADD + LDR foldable to register-offset LDR";
+    static const char *const AS =
+        "ADD + STR foldable to register-offset STR";
+    char detail[ARMLINT_FINDING_DETAIL_LEN];
+    const struct {
+        const char *name;
+        uint32_t words[4];
+        size_t n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // mov w9, w1 ; ldr x9, [x2, x9]: the load kills the index
+        { ZL, { 0x2A0103E9u, 0xF8696849u }, 2, 1,
+          "-> ldr x9, [x2, w1, uxtw]" },
+        // mov w9, w9 ; ldrb w9, [x8, x9]: V8's in-place form
+        { ZL, { 0x2A0903E9u, 0x38696909u }, 2, 1,
+          "-> ldrb w9, [x8, w9, uxtw]" },
+        // ubfx x9, x1, #0, #32 ; ldr x3, [x21, x9, lsl #3] ; mov x9,
+        // #0xd1ed: SpiderMonkey's wasm heap access
+        { ZL, { 0xD3407C29u, 0xF8697AA3u, 0xD29A3DA9u }, 3, 1,
+          "-> ldr x3, [x21, w1, uxtw #3]" },
+        // ubfx x9, x1, #0, #32 ; ldr x3, [x21, x9, lsl #3]: nothing
+        // proves x9 dead
+        { ZL, { 0xD3407C29u, 0xF8697AA3u }, 2, 0, NULL },
+        // mov w9, w1 ; str d0, [sp, x9, lsl #3] ; mov x9, #0xd1ed
+        { ZS, { 0x2A0103E9u, 0xFC297BE0u, 0xD29A3DA9u }, 3, 1,
+          "-> str d0, [sp, w1, uxtw #3]" },
+        // mov w9, w1 ; ldr q0, [x2, x9, lsl #4] ; mov x9, #0xd1ed
+        { ZL, { 0x2A0103E9u, 0x3CE97840u, 0xD29A3DA9u }, 3, 1,
+          "-> ldr q0, [x2, w1, uxtw #4]" },
+        // mov w9, w1 ; ldr x9, [x2, x9, sxtx]: SXTX reads the same 64
+        // bits as LSL
+        { ZL, { 0x2A0103E9u, 0xF869E849u }, 2, 1,
+          "-> ldr x9, [x2, w1, uxtw]" },
+        // mov w9, w1 ; str w9, [x2, x9] ; mov x9, #0xd1ed: the store
+        // writes the extended value
+        { ZS, { 0x2A0103E9u, 0xB8296849u, 0xD29A3DA9u }, 3, 0, NULL },
+        // mov w9, w1 ; ldr x9, [x9, x9]: the base is the index register
+        { ZL, { 0x2A0103E9u, 0xF8696929u }, 2, 0, NULL },
+        // mov x9, x1 ; ldr x9, [x2, x9]: a 64-bit copy extends nothing
+        { ZL, { 0xAA0103E9u, 0xF8696849u }, 2, 0, NULL },
+        // mov w9, wzr ; ldr x9, [x2, x9]: a zero, not an index
+        { ZL, { 0x2A1F03E9u, 0xF8696849u }, 2, 0, NULL },
+        // mov w9, w1 ; ldr x9, [x2, w9, uxtw]: the access already
+        // extends
+        { ZL, { 0x2A0103E9u, 0xF8694849u }, 2, 0, NULL },
+        // mov w9, w1 ; prfm pldl1keep, [x2, x9] ; mov x9, #0xd1ed
+        { ZL, { 0x2A0103E9u, 0xF8A96840u, 0xD29A3DA9u }, 3, 0, NULL },
+        // mov w9, w1 ; ldr x3, [x2, x9] ; add x4, x4, x9 ; mov x9,
+        // #0xd1ed: x9 is read afterwards
+        { ZL, { 0x2A0103E9u, 0xF8696843u, 0x8B090084u, 0xD29A3DA9u }, 4, 0, NULL },
+        // lsl x9, x1, #3 ; ldr x9, [x2, x9]
+        { IL, { 0xD37DF029u, 0xF8696849u }, 2, 1,
+          "-> ldr x9, [x2, x1, lsl #3]" },
+        // lsl x9, x9, #2 ; str w3, [x2, x9] ; mov x9, #0xd1ed: shifted
+        // in place
+        { IS, { 0xD37EF529u, 0xB8296843u, 0xD29A3DA9u }, 3, 1,
+          "-> str w3, [x2, x9, lsl #2]" },
+        // ubfiz x9, x1, #1, #32 ; ldrsh x9, [x2, x9]
+        { IL, { 0xD37F7C29u, 0x78A96849u }, 2, 1,
+          "-> ldrsh x9, [x2, w1, uxtw #1]" },
+        // sbfiz x9, x1, #3, #32 ; ldr d1, [x2, x9] ; mov x9, #0xd1ed
+        { IL, { 0x937D7C29u, 0xFC696841u, 0xD29A3DA9u }, 3, 1,
+          "-> ldr d1, [x2, w1, sxtw #3]" },
+        // lsl x9, x1, #4 ; ldr q0, [x2, x9] ; mov x9, #0xd1ed
+        { IL, { 0xD37CEC29u, 0x3CE96840u, 0xD29A3DA9u }, 3, 1,
+          "-> ldr q0, [x2, x1, lsl #4]" },
+        // lsl x9, x1, #2 ; ldr x9, [x2, x9]: a shift of 2 under an
+        // 8-byte load
+        { IL, { 0xD37EF429u, 0xF8696849u }, 2, 0, NULL },
+        // lsl x9, x1, #3 ; ldr x9, [x2, x9, lsl #3]: the access scales
+        // the shifted index again
+        { IL, { 0xD37DF029u, 0xF8697849u }, 2, 0, NULL },
+        // lsl w9, w1, #3 ; ldr x9, [x2, x9]: a 32-bit shift wraps
+        { IL, { 0x531D7029u, 0xF8696849u }, 2, 0, NULL },
+        // ubfiz x9, x1, #3, #16 ; ldr x9, [x2, x9]: a 16-bit field has
+        // no extend
+        { IL, { 0xD37D3C29u, 0xF8696849u }, 2, 0, NULL },
+        // lsl x9, x1, #3 ; ldrb w9, [x2, x9]: a byte access has no scale
+        { IL, { 0xD37DF029u, 0x38696849u }, 2, 0, NULL },
+        // lsl x9, x1, #3 ; str x9, [x2, x9] ; mov x9, #0xd1ed: the store
+        // writes the shifted value
+        { IS, { 0xD37DF029u, 0xF8296849u, 0xD29A3DA9u }, 3, 0, NULL },
+        // sxtw x9, w1 ; ldr d0, [x2, x9, lsl #3] ; mov x9, #0xd1ed: an
+        // FP load
+        { SL, { 0x93407C29u, 0xFC697840u, 0xD29A3DA9u }, 3, 1,
+          "-> ldr d0, [x2, w1, sxtw #3]" },
+        // add x9, x9, w10, uxtw #3 ; ldr x9, [x9]: LLVM's bitset word
+        // load
+        { AL, { 0x8B2A4D29u, 0xF9400129u }, 2, 1,
+          "-> ldr x9, [x9, w10, uxtw #3]" },
+        // add x9, x2, w1, sxtw ; ldr w9, [x9]
+        { AL, { 0x8B21C049u, 0xB9400129u }, 2, 1,
+          "-> ldr w9, [x2, w1, sxtw]" },
+        // add x9, sp, x1, lsl #3 ; ldr x9, [x9]: an SP base: the UXTX
+        // spelling
+        { AL, { 0x8B216FE9u, 0xF9400129u }, 2, 1,
+          "-> ldr x9, [sp, x1, lsl #3]" },
+        // add x9, x2, w1, sxtw #2 ; str w3, [x9] ; mov x9, #0xd1ed
+        { AS, { 0x8B21C849u, 0xB9000123u, 0xD29A3DA9u }, 3, 1,
+          "-> str w3, [x2, w1, sxtw #2]" },
+        // add x9, x2, w1, uxtw #2 ; ldr x9, [x9]: a shift of 2 under an
+        // 8-byte load
+        { AL, { 0x8B214849u, 0xF9400129u }, 2, 0, NULL },
+        // add x9, x2, w1, uxtb ; ldr x9, [x9]: no byte extend in an
+        // address
+        { AL, { 0x8B210049u, 0xF9400129u }, 2, 0, NULL },
+        // add x9, x2, w1, sxtw #3 ; ldr x9, [x9, #8]: an offset the
+        // register form cannot carry
+        { AL, { 0x8B21CC49u, 0xF9400529u }, 2, 0, NULL },
+        // adds x9, x2, w1, uxtw ; ldr x9, [x9]: the flags are a second
+        // result
+        { AL, { 0xAB214049u, 0xF9400129u }, 2, 0, NULL },
+        // add w9, w2, w1, uxtw ; ldr x9, [x9]: a 32-bit sum
+        { AL, { 0x0B214049u, 0xF9400129u }, 2, 0, NULL },
+        // add x9, x2, w1, uxtw ; str x9, [x9] ; mov x9, #0xd1ed: the
+        // store writes the sum
+        { AS, { 0x8B214049u, 0xF9000129u, 0xD29A3DA9u }, 3, 0, NULL },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint8_t code[16];
+        for (size_t k = 0; k < cases[i].n; k++) {
+            write_le32(&code[4 * k], cases[i].words[k]);
+        }
+        detail[0] = '\0';
+        int got = run_named_buffer_check(code, cases[i].n * 4u,
+                                         cases[i].name, detail,
+                                         sizeof(detail));
+        if (got != cases[i].expect
+                || (cases[i].detail != NULL
+                    && strcmp(detail, cases[i].detail) != 0)) {
+            fprintf(stderr, "index_ldr_fold_kinds case %zu: %d findings, "
+                    "detail \"%s\"\n", i, got, detail);
+            assert(0);
+        }
+    }
+}
+
 static void test_index_offset_fold(void)
 {
     const char *name = "index shift + ADD + register-offset LDR/STR "
@@ -21482,6 +21635,7 @@ int main(void)
     test_extend_add_sub_fold();
     test_add_ldr_register_offset();
     test_sxtw_ldr_fold();
+    test_index_ldr_fold_kinds();
     test_index_offset_fold();
     test_ldr_sext_fold();
     test_add_ldr_imm_offset();

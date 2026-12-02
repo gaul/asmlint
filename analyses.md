@@ -5102,6 +5102,18 @@ there, so they would want the pool bit alone.
 * Rn = XZR in the ADD is excluded because Rn = 31 in the LDR's
   register-offset form means SP, a semantic mismatch. Rm = XZR
   (degenerate ADD) is skipped for cleanliness.
+* An extended-register ADD folds the same way where its extend is one
+  a register offset has: `add x9, x9, w10, uxtw #3 ; ldr x9, [x9]` ->
+  `ldr x9, [x9, w10, uxtw #3]`, and likewise `sxtw`. `UXTX` and `SXTX`
+  take the whole register, as LSL does, and are how an ADD with an SP
+  base is spelled: `add x9, sp, x1, lsl #3 ; ldr x9, [x9]` ->
+  `ldr x9, [sp, x1, lsl #3]` (Rn = 31 is SP in both instructions
+  here). The byte and halfword extends have no addressing form. The
+  shift rule is unchanged: none, or the access's own scale.
+  librustc_driver has 20 of these (2026-12-01), all loads. LLVM
+  leaves far more such pairs than that, and nearly all of the rest
+  are right to stay: the address is used again, or a branch lands on
+  the load from a path that computed the address another way.
 
 ## SXTW + register-offset LDR foldable into the load
 
@@ -5114,7 +5126,8 @@ there, so they would want the pool bit alone.
   All four zero-extending sizes (LDRB/LDRH/LDR W/LDR X), the
   sign-extending loads (`LDRSB`/`LDRSH`, Wt or Xt; `LDRSW`), and the
   `STRB`/`STRH`/`STR` stores are handled, and the scale bit carries
-  over.
+  over. So are the FP/SIMD registers, `b` through `q`, whose loads
+  never kill the index and so always take the deferred tier below.
 * Why it helps: one fewer instruction, and the sign-extend leaves the
   critical path -- the load's address-generation unit does it for free
   rather than a separate dependent op feeding the load. (Same profile
@@ -5133,9 +5146,77 @@ there, so they would want the pool bit alone.
   a destination). The base `Rn` must NOT be `Xt`: with the `SXTW`
   folded away the base would read its pre-`SXTW` value, changing the
   address. `SXTW` into ZR is excluded.
-* Only `SXTW` is matched: the load-index extend is word-width, and a
-  standalone 32->64 zero-extend is normally a `W`-register `MOV`, not a
-  literal `UXTW` instruction.
+* The consumer's index option may also be `SXTX`, which reads the
+  same 64 bits as LSL/UXTX.
+* The zero-extending and shifting producers are the two checks below;
+  all three share one implementation (`check_index_ldr_fold`).
+
+## zero-extend + register-offset LDR foldable into the load
+
+* The unsigned twin of the check above. A 32-bit zero-extend is a
+  W-register `MOV`, or the `UBFX` some JITs spell it as, and the
+  access's `uxtw` option does the same:
+  * `mov w11, w11 ; ldrb w11, [x8, x11]` -> `ldrb w11, [x8, w11, uxtw]`
+  * `ubfx x0, x0, #0, #32 ; ldr x1, [x21, x0]`
+    -> `ldr x1, [x21, w0, uxtw]`
+  * `mov w9, w1 ; str d0, [sp, x9, lsl #3]`
+    -> `str d0, [sp, w1, uxtw #3]`
+  Stores are reported as "zero-extend + register-offset STR foldable
+  into the store".
+* Soundness is the SXTW check's, word for word: a full-register index
+  option with `Rm == Xt`, the base not `Xt`, a store not writing `Xt`,
+  PRFM excluded, and `Xt` dead afterwards -- at once for an integer
+  load into it, through the forward liveness scan otherwise. The
+  extend may be in place (`mov w11, w11`): with it gone the access
+  reads the same low word, and the unextended top half is in a
+  register already shown dead. `mov w9, wzr` is a zero rather than
+  an index and is left to the constant checks.
+* **Where it comes from.** A 32-bit index that the compiler extends
+  as its own step. SpiderMonkey's wasm code clears the top of a
+  32-bit result before using it against the heap base in `x21`,
+  most often straight after a call returns; V8 extends an index in
+  place before a byte or word load. clang and rustc select `uxtw`
+  themselves.
+* **Corpus, 2026-12-01.** SpiderMonkey's wasm code for JetStream 3
+  (32.5M instructions): **1,800**, 1,789 loads and 11 stores. The
+  code V8 ran for JetStream 3 on a Cortex-A76 (12.9M): **547**, 536
+  and 11. SpiderMonkey's Ion and Baseline JavaScript code: none.
+  librustc_driver 7, clang 2, Firefox's libxul 2.
+* **Verification.** `test_index_ldr_fold_kinds`,
+  `fixtures/index_ldr_fold.s`, and `tools/rwfuzz`'s mem shape 19,
+  whose word indexes carry bits above the word and, one time in three,
+  have bit 31 set against a base 2^31 below the buffer, so an access
+  that extended with the wrong sign would leave it.
+
+## index shift + register-offset LDR foldable into the load
+
+* The same fold for an index that was scaled rather than extended.
+  A register offset scales by the access size, so a shift by exactly
+  that much, feeding an unscaled access, moves into it:
+  * `lsl x9, x1, #3 ; ldr x9, [x2, x9]` -> `ldr x9, [x2, x1, lsl #3]`
+  * `ubfiz x9, x1, #1, #32 ; ldrsh x9, [x2, x9]`
+    -> `ldrsh x9, [x2, w1, uxtw #1]`
+  * `sbfiz x9, x1, #2, #32 ; str w3, [x2, x9]`
+    -> `str w3, [x2, w1, sxtw #2]`
+  A `UBFIZ` or `SBFIZ` of a word both extends and scales, and so
+  does the access. Stores are reported as "index shift +
+  register-offset STR foldable into the store".
+* This is the two-instruction form of the
+  [index shift + ADD](#index-shift--add--register-offset-ldrstr-foldable-to-scaled-register-offset)
+  check, without the offset in between, and it shares that check's
+  conditions: the shift is the access's scale (1 to 4, so never a
+  byte access), the access does not scale again, and a 32-bit `lsl w,
+  w, #k` is left alone because it wraps at 32 bits where the
+  access's scaling does not. Here the shift may be in place, since
+  nothing is rewritten around it.
+* **Corpus, 2026-12-01.** Small everywhere: librustc_driver 5, clang
+  4, none in the V8 and SpiderMonkey code or in libxul. Compilers
+  select the scaled form whenever the shifted index has one use;
+  rustc's 137 adjacent `lsl` + access pairs nearly all reuse the
+  shifted index for a second access, which keeps the shift.
+* **Verification.** As for the zero-extend check; mem shape 19 draws
+  a shift other than the access's scale one time in eight, which the
+  check must refuse.
 
 ## index shift + ADD + register-offset LDR/STR foldable to scaled register offset
 
