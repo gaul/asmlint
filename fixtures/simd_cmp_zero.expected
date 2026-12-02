@@ -26,10 +26,14 @@ MOVI #0 + vector compare foldable to compare-with-zero at offset: 0x30 <_main+0x
   movi v3.8b, #0
   cmeq v3.16b, v3.16b, v7.16b
 
+MOVI #0 + vector compare foldable to compare-with-zero at offset: 0x38 <_main+0x38>: -> fcmlt v31.4s, v1.4s, #0.0 (2 instructions)
+  movi v16.2d, #0000000000000000
+  fcmgt v31.4s, v16.4s, v1.4s
+
 Optimization opportunities by type:
-       7  MOVI #0 + vector compare foldable to compare-with-zero
+       8  MOVI #0 + vector compare foldable to compare-with-zero
 
 Optimization opportunities by function:
-       7  _main
+       8  _main
 
-7 optimization opportunities in 21 instructions
+8 optimization opportunities in 25 instructions

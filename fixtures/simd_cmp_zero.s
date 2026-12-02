@@ -35,15 +35,22 @@ _main:
     movi    v3.8b, #0
     cmeq    v3.16b, v3.16b, v7.16b       // -> cmeq v3.16b, v7.16b, #0
 
+    // 8) The compare writes another register and the zero dies at the
+    //    load that follows: the deferred tier.
+    movi    v16.2d, #0
+    fcmgt   v31.4s, v16.4s, v1.4s        // -> fcmlt v31.4s, v1.4s, #0.0
+    ldr     q16, [x0]
+
     // Negatives (no finding):
     // N1) MVNI materializes all-ones, not zero.
     mvni    v16.4s, #0
     cmeq    v16.4s, v16.4s, v0.4s
 
-    // N2) The compare does not overwrite the zero register (Vd != Vz), so
-    //     the zero is not proven dead.
+    // N2) The compare does not overwrite the zero register (Vd != Vz),
+    //     and the zero is read again.
     movi    v16.4s, #0
     cmeq    v5.4s, v16.4s, v0.4s
+    orr     v6.16b, v6.16b, v16.16b
 
     // N3) Unsigned CMHI has no compare-with-#0 equivalent.
     movi    v16.4s, #0

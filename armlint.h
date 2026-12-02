@@ -3422,9 +3422,11 @@ bool check_stp_wzr_to_str_xzr(armlint_state *state, const cs_insn *insn,
 // A zeroing MOVI (all-zero vector) feeding an adjacent SIMD compare in
 // register form folds into the compare-with-#0 form, dropping the MOVI.
 // Matched compares are the signed integer CMEQ/CMGE/CMGT and the FP
-// FCMEQ/FCMGE/FCMGT; the compare must overwrite the zero register
-// (Vd == the MOVI's destination), which proves the zero is dead. A zero
-// left operand flips the ordered sense (0 >= X => X <= 0, etc.).
+// FCMEQ/FCMGE/FCMGT. The MOVI is deleted, so the zero must be dead: a
+// compare that overwrites the zero register (Vd == the MOVI's
+// destination) proves that and reports at once, and one into another
+// register defers through the vector liveness scan. A zero left
+// operand flips the ordered sense (0 >= X => X <= 0, etc.).
 bool check_simd_cmp_zero(armlint_state *state, const cs_insn *insn,
                          size_t offset, armlint_finding *out);
 

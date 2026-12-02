@@ -1449,13 +1449,20 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
     X` becomes `cmle Vd, X, #0` and `cmgt Vd, Vz, X` becomes `cmlt Vd, X,
     #0` (likewise `fcmle`/`fcmlt`); a zero *right* operand keeps the
     mnemonic (`cmge`/`cmgt`/`fcmge`/`fcmgt ..., #0`).
-* Soundness rests on structural liveness: the fold fires only when the
-  compare overwrites the zero register (`Vd == Vz`), proving the
-  materialized zero is dead. The common compiler output -- a throwaway
-  zero temp that the compare reuses as its destination -- has exactly this
-  shape. A compare that writes a *different* register leaves the zero
-  potentially live, so removing the `MOVI` would need a register-liveness
-  pass; that case is left un-flagged.
+* Soundness: the `MOVI` is deleted, so the zero must be dead
+  afterwards. A compare that overwrites the zero register (`Vd == Vz`)
+  proves that on the spot -- the common compiler output, a throwaway
+  zero temp that the compare reuses as its destination. A compare that
+  writes a *different* register (`movi v0.2d, #0 ; fcmgt v31.4s,
+  v0.4s, v1.4s`) defers through the forward vector-register liveness
+  scan and reports once the zero is overwritten before any read. That
+  scan takes only scalar and load writes as overwrites (a write through
+  a vector arrangement counts as a read as well), so it under-reports.
+* **Corpus, 2026-12-02**, the deferred tier: SpiderMonkey's wasm code
+  for JetStream 3 gains **484** (483 -> 967), its SIMD code zeroing
+  a scratch register in front of each compare. Nothing changes in
+  its Ion and Baseline code, the code V8 ran for JetStream 3, clang,
+  librustc_driver or Firefox's libxul.
 * The producer's arrangement is irrelevant: any zeroing `MOVI` clears all
   128 bits (a 64-bit form zeros the upper half too), so `movi v3.8b, #0`
   feeds a `.16b` compare as well as a matching `.4s` zero does. Only a

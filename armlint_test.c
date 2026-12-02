@@ -15107,6 +15107,88 @@ static void test_fmov_str_fold(void)
     }
 }
 
+static void test_simd_cmp_zero_deferred(void)
+{
+    static const char *const V =
+        "MOVI #0 + vector compare foldable to compare-with-zero";
+    char detail[ARMLINT_FINDING_DETAIL_LEN];
+    const struct {
+        const char *name;
+        uint32_t words[4];
+        size_t n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; ldr q0, [x0]
+        { V, { 0x6F00E400u, 0x4EA03423u, 0x3DC00000u }, 3, 1,
+          "-> cmgt v3.4s, v1.4s, #0" },
+        // movi v0.2d, #0 ; cmgt v3.4s, v0.4s, v1.4s ; ldr q0, [x0]: zero
+        // first: the condition reverses
+        { V, { 0x6F00E400u, 0x4EA13403u, 0x3DC00000u }, 3, 1,
+          "-> cmlt v3.4s, v1.4s, #0" },
+        // movi v0.2d, #0 ; cmge v3.16b, v0.16b, v1.16b ; ldr q0, [x0]
+        { V, { 0x6F00E400u, 0x4E213C03u, 0x3DC00000u }, 3, 1,
+          "-> cmle v3.16b, v1.16b, #0" },
+        // movi v0.16b, #0 ; cmeq v0.2d, v0.2d, v1.2d: the compare
+        // overwrites the zero
+        { V, { 0x4F00E400u, 0x6EE18C00u }, 2, 1,
+          "-> cmeq v0.2d, v1.2d, #0" },
+        // movi v0.2d, #0 ; fcmgt v31.4s, v0.4s, v1.4s ; ldr q0, [x0]:
+        // SpiderMonkey's wasm code
+        { V, { 0x6F00E400u, 0x6EA1E41Fu, 0x3DC00000u }, 3, 1,
+          "-> fcmlt v31.4s, v1.4s, #0.0" },
+        // movi d0, #0 ; fcmge v3.2d, v1.2d, v0.2d ; ldr q0, [x0]
+        { V, { 0x2F00E400u, 0x6E60E423u, 0x3DC00000u }, 3, 1,
+          "-> fcmge v3.2d, v1.2d, #0.0" },
+        // movi v0.4s, #0 ; fcmeq v3.2s, v0.2s, v1.2s ; ldr q0, [x0]
+        { V, { 0x4F000400u, 0x0E21E403u, 0x3DC00000u }, 3, 1,
+          "-> fcmeq v3.2s, v1.2s, #0.0" },
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s: nothing proves v0
+        // dead
+        { V, { 0x6F00E400u, 0x4EA03423u }, 2, 0, NULL },
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; add v4.4s, v4.4s,
+        // v0.4s ; ldr q0, [x0]: the zero is read again
+        { V, { 0x6F00E400u, 0x4EA03423u, 0x4EA08484u, 0x3DC00000u }, 4, 0, NULL },
+        // movi v0.2d, #0 ; cmhi v3.4s, v1.4s, v0.4s ; ldr q0, [x0]: no
+        // unsigned compare with zero
+        { V, { 0x6F00E400u, 0x6EA03423u, 0x3DC00000u }, 3, 0, NULL },
+        // movi v0.2d, #0 ; cmhs v3.4s, v0.4s, v1.4s ; ldr q0, [x0]
+        { V, { 0x6F00E400u, 0x6EA13C03u, 0x3DC00000u }, 3, 0, NULL },
+        // movi v0.2d, #0 ; cmeq v3.4s, v0.4s, v0.4s ; ldr q0, [x0]: both
+        // operands are the zero
+        { V, { 0x6F00E400u, 0x6EA08C03u, 0x3DC00000u }, 3, 0, NULL },
+        // movi v0.4s, #1 ; cmgt v3.4s, v1.4s, v0.4s ; ldr q0, [x0]: not
+        // a zero
+        { V, { 0x4F000420u, 0x4EA03423u, 0x3DC00000u }, 3, 0, NULL },
+        // mvni v0.4s, #0 ; cmgt v3.4s, v1.4s, v0.4s ; ldr q0, [x0]: all
+        // ones
+        { V, { 0x6F000400u, 0x4EA03423u, 0x3DC00000u }, 3, 0, NULL },
+        // movi v0.2d, #0 ; cmgt d3, d1, d0 ; ldr q0, [x0]: a scalar
+        // compare
+        { V, { 0x6F00E400u, 0x5EE03423u, 0x3DC00000u }, 3, 0, NULL },
+        // movi v0.2d, #0 ; cmtst v3.4s, v1.4s, v0.4s ; ldr q0, [x0]: not
+        // a compare with a zero form
+        { V, { 0x6F00E400u, 0x4EA08C23u, 0x3DC00000u }, 3, 0, NULL },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint8_t code[16];
+        for (size_t k = 0; k < cases[i].n; k++) {
+            write_le32(&code[4 * k], cases[i].words[k]);
+        }
+        detail[0] = '\0';
+        int got = run_named_buffer_check(code, cases[i].n * 4u,
+                                         cases[i].name, detail,
+                                         sizeof(detail));
+        if (got != cases[i].expect
+                || (cases[i].detail != NULL
+                    && strcmp(detail, cases[i].detail) != 0)) {
+            fprintf(stderr, "test_simd_cmp_zero_deferred case %zu: %d findings, "
+                    "detail \"%s\"\n", i, got, detail);
+            assert(0);
+        }
+    }
+}
+
 static void test_index_offset_fold(void)
 {
     const char *name = "index shift + ADD + register-offset LDR/STR "
@@ -22271,6 +22353,7 @@ int main(void)
     test_copy_store_fold();
     test_ldr_fmov_fold();
     test_fmov_str_fold();
+    test_simd_cmp_zero_deferred();
     test_index_offset_fold();
     test_ldr_sext_fold();
     test_add_ldr_imm_offset();

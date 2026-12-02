@@ -21230,13 +21230,15 @@ bool check_simd_cmp_zero(armlint_state *state, const cs_insn *insn,
 
     uint32_t op = insn_word(insn);
 
-    // (1) Close: a vector compare consuming the pending zero vector. Require
-    //     Vd == the zero register so the compare overwrites it (the zero is
-    //     structurally dead), and exactly one source to be the zero vector
-    //     -- the other is the live operand X.
+    // (1) Close: a vector compare consuming the pending zero vector, with
+    //     exactly one source the zero vector -- the other is the live
+    //     operand X. The rewrite deletes the MOVI, so the zero must be
+    //     dead afterwards: a compare with Vd == the zero register
+    //     overwrites it and proves that on the spot, and one into
+    //     another register defers through the vector liveness scan.
     if (state->simd_zero_active) {
         simd_cmp_reg_t c;
-        if (decode_simd_cmp_reg(op, &c) && c.vd == state->simd_zero_reg) {
+        if (decode_simd_cmp_reg(op, &c)) {
             unsigned vz = state->simd_zero_reg;
             bool zero_in_vn = (c.vn == vz);
             bool zero_in_vm = (c.vm == vz);
@@ -21270,7 +21272,11 @@ bool check_simd_cmp_zero(armlint_state *state, const cs_insn *insn,
                     "%s", state->simd_zero_disasm);
                 snprintf(out->lines[1], sizeof(out->lines[1]),
                     "%s %s", insn->mnemonic, insn->op_str);
-                produced = true;
+                if (c.vd == vz) {
+                    produced = true;
+                } else {
+                    defer_dead_fpreg(state, out, vz);
+                }
             }
         }
         // Strict adjacency: any non-matching instruction expires the window.

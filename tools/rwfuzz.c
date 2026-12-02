@@ -2875,11 +2875,24 @@ static void plant_fp_at(unsigned shape)
                                            "fcmge", "fcmgt" };
         unsigned j = rr(6);
         bool left = rr(2) == 0;
+        // The compare writes the zero's register, or one time in
+        // three another, and then the zero is mostly ended by a load
+        // (a write the vector liveness scan takes as one) and now and
+        // then read again first.
+        unsigned to = rr(3) == 0 ? c : a;
         push_text("movi v%u.2d, #0", a);
         if (left) {
-            push_text("%s v%u.4s, v%u.4s, v%u.4s", cmp[j], a, a, b);
+            push_text("%s v%u.4s, v%u.4s, v%u.4s", cmp[j], to, a, b);
         } else {
-            push_text("%s v%u.4s, v%u.4s, v%u.4s", cmp[j], a, b, a);
+            push_text("%s v%u.4s, v%u.4s, v%u.4s", cmp[j], to, b, a);
+        }
+        if (to != a) {
+            if (rr(6) == 0) {
+                push_text("orr v%u.16b, v%u.16b, v%u.16b", b, b, a);
+            }
+            if (rr(8) != 0) {
+                push_text("ldr q%u, [x28, #%u]", a, 16u * rr(8));
+            }
         }
         break;
     }
@@ -4850,17 +4863,17 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 122, 138, 50, 50, 182, 50, 50, 50, 50, 50, 124, 55,
+    50, 122, 139, 50, 50, 183, 50, 50, 50, 50, 50, 124, 55,
     // mem 0..21
-    59, 200, 200, 65, 78, 72, 200, 50, 68, 148, 64, 129,
+    58, 200, 200, 63, 78, 72, 200, 50, 68, 148, 64, 130,
     200, 75, 50, 50, 51, 71, 59, 200, 63, 57,
     // arith 0..40
-    200, 200, 119, 118, 200, 171, 144, 56, 85, 200, 200, 200,
-    119, 200, 50, 200, 200, 131, 200, 200, 191, 194, 141, 50,
-    129, 50, 122, 50, 51, 153, 50, 50, 121, 50, 65, 60,
+    200, 200, 119, 118, 200, 171, 144, 56, 86, 200, 200, 200,
+    118, 200, 50, 200, 200, 130, 200, 200, 191, 193, 141, 50,
+    128, 50, 122, 50, 51, 152, 50, 50, 121, 50, 65, 60,
     65, 50, 50, 53, 130,
     // fp 0..11
-    73, 89, 50, 58, 53, 50, 143, 73, 50, 50, 55, 104,
+    73, 89, 50, 57, 53, 51, 143, 73, 50, 50, 55, 105,
     // lse 0..2
     50, 50, 50,
     // frame 0..3
