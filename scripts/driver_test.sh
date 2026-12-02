@@ -220,6 +220,10 @@ run 2 --bogus two.o
 expect_err "unexpected argument '--bogus'"
 run 2 -m nosuch two.o
 expect_err 'unknown --assume feature'
+run 2 -m aapcs64 -m v8 two.o
+expect_err 'cannot be combined'
+run 2 -m spidermonkey -m aapcs64 two.o
+expect_err 'cannot be combined'
 run 2 --enable nosuch two.o
 expect_err 'unknown --enable audit'
 run 2 --verbose=1 two.o

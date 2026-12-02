@@ -3154,7 +3154,29 @@ static void plant_lse_loop(unsigned shape)
 // the caller's flags and leaves none of its own -- so a program that
 // read flags across either would test armlint against code no compiler
 // writes.
-#define FRAME_SHAPES 4u
+//
+// And the procedure call standard's temporaries (4, 5), for the
+// AAPCS64 bit this harness asserts of its own programs: a constant
+// added through a register that then meets the call (4), or built
+// inside the leaf and met by its return (5). The register is one the
+// standard ends there -- x11..x14 or x17, and at a return x8 -- or one
+// it does not, and then the other side reads it: the leaf its argument
+// or x8, the caller its result. (x9, x10, x15 and x16 are the
+// harness's.)
+#define FRAME_SHAPES 6u
+
+static unsigned pcs_reg(unsigned besides)
+{
+    static const unsigned temps[] = { 11, 12, 13, 14, 17 };
+    switch (rr(4)) {
+    case 0:
+        return 8;
+    case 1:
+        return reg_besides(besides, besides);
+    default:
+        return temps[rr(5)];
+    }
+}
 
 static void plant_frame_at(unsigned shape)
 {
@@ -3163,7 +3185,49 @@ static void plant_frame_at(unsigned shape)
     }
     int first = nbody;
     unsigned at = (unsigned)(body_start + nbody) * 4u;
-    if (shape == 3) {
+    if (shape == 4) {
+        unsigned a = body_reg();
+        unsigned b = body_reg();
+        unsigned t = pcs_reg(a);
+        unsigned fill = 1u + rr(2);
+        bool reads = t <= 8;
+        push_text("mov x%u, #%u", t, 1u + rr(4095));
+        push_text("add x%u, x%u, x%u", a, b, t);
+        push_text("bl #%u", at + 16u);
+        push_text("b #%u", at + 4u * (6u + (reads ? 1u : 0u) + fill));
+        push_text("cmp x%u, x%u", body_reg(), body_reg());
+        if (reads) {
+            unsigned c = body_reg();
+            push_text("add x%u, x%u, x%u", c, c, t);
+        }
+        int body_at = nbody;
+        for (unsigned f = 0; f < fill; f++) {
+            push(filler());
+        }
+        push_text(rr(4) != 0 ? "ret" : "br x30");
+        push_text("cmp x%u, x%u", body_reg(), body_reg());
+        for (int i = first; i < nbody; i++) {
+            body[i].structural = i < body_at || i >= body_at + (int)fill;
+        }
+    } else if (shape == 5) {
+        unsigned a = body_reg();
+        unsigned b = body_reg();
+        unsigned t = pcs_reg(a);
+        push_text("bl #%u", at + 8u);
+        push_text("b #%u", at + 24u);
+        push_text("cmp x%u, x%u", body_reg(), body_reg());
+        push_text("mov x%u, #%u", t, 1u + rr(4095));
+        push_text("add x%u, x%u, x%u", a, b, t);
+        push_text(rr(4) != 0 ? "ret" : "br x30");
+        push_text("cmp x%u, x%u", body_reg(), body_reg());
+        if (t < 8) {
+            unsigned c = body_reg();
+            push_text("add x%u, x%u, x%u", c, c, t);
+        }
+        for (int i = first; i < nbody; i++) {
+            body[i].structural = true;
+        }
+    } else if (shape == 3) {
         push_text("mov x10, sp");
         push_text("mov sp, x10");
         push_text("sub sp, x10, #%u", 16u * (1u + rr(4)));
@@ -4932,21 +4996,21 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 126, 138, 50, 50, 169, 50, 50, 50, 50, 50, 128, 56,
+    50, 127, 137, 50, 50, 171, 50, 50, 50, 50, 50, 130, 56,
     // mem 0..21
-    52, 200, 200, 63, 76, 74, 200, 50, 63, 154, 64, 134,
-    200, 85, 50, 50, 53, 72, 61, 200, 65, 56,
+    54, 200, 200, 70, 80, 76, 200, 50, 65, 157, 66, 136,
+    200, 87, 50, 50, 54, 71, 62, 200, 68, 58,
     // arith 0..41
-    200, 200, 121, 119, 200, 173, 147, 57, 84, 200, 200, 200,
-    120, 200, 50, 200, 200, 129, 200, 200, 176, 198, 146, 50,
-    135, 50, 122, 50, 53, 156, 51, 50, 122, 50, 66, 61,
-    65, 50, 50, 54, 132, 50,
+    200, 200, 124, 124, 200, 177, 151, 59, 85, 200, 200, 200,
+    123, 200, 50, 200, 200, 132, 200, 200, 181, 200, 147, 50,
+    134, 50, 121, 50, 53, 162, 52, 50, 126, 50, 68, 62,
+    65, 50, 50, 55, 138, 50,
     // fp 0..11
-    74, 90, 50, 57, 54, 54, 150, 75, 50, 50, 57, 108,
+    74, 90, 50, 63, 55, 55, 152, 77, 50, 50, 57, 106,
     // lse 0..2
     50, 50, 50,
-    // frame 0..3
-    50, 50, 50, 56,
+    // frame 0..5
+    50, 50, 50, 57, 50, 50,
 };
 
 // The weights all draws its shapes by, as running totals: shape_weights,
@@ -6012,7 +6076,10 @@ int main(int argc, char **argv)
     // The const audit's rewrites are as concrete as the folds': the
     // consumer takes the immediate and the chain stays. The V8 cage fold
     // holds where x28 is 4 GB-aligned, as it is here (jit_open).
-    features = host_features() | ARMLINT_AUDIT_CONST | ARMLINT_FEATURE_V8CAGE;
+    // And the programs follow the procedure call standard: their only
+    // calls and returns are the frame shapes' and the harness's own.
+    features = host_features() | ARMLINT_AUDIT_CONST | ARMLINT_FEATURE_V8CAGE
+        | ARMLINT_FEATURE_AAPCS64;
     if (calibrate_only) {
         if (!calibrate(programs)) {
             return 2;

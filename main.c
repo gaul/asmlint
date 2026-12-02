@@ -4232,7 +4232,8 @@ static const struct option_spec options[] = {
     // v8 and spidermonkey name the JIT whose dump the input is.
     {OPT_ASSUME, "-m", "--assume", "FEATURE",
      "the target has FEATURE: cssc, lrcpc2, pauth, lse,\n"
-     "cmpbr, sha3 or fp16; v8 and spidermonkey name a JIT dump"},
+     "cmpbr, sha3 or fp16; v8 and spidermonkey name a JIT dump;\n"
+     "aapcs64 says calls and returns follow the standard"},
     {OPT_ENABLE, "-a", "--enable", "AUDIT",
      "also run the pac, imm or const audit"},
     {OPT_SLICE, "-s", "--slice", "SLICE",
@@ -4391,10 +4392,16 @@ int main(int argc, char **argv)
                 // inline-cache pointers over the all-ones literals
                 // they are loaded from (see ARMLINT_FEATURE_SMPATCH).
                 g_features |= ARMLINT_FEATURE_SMPATCH;
+            } else if (strcmp(value, "aapcs64") == 0) {
+                // A fact about the code, like the two above: every
+                // call and return in it follows the procedure call
+                // standard, so the temporaries x9..x17 die there (see
+                // ARMLINT_FEATURE_AAPCS64).
+                g_features |= ARMLINT_FEATURE_AAPCS64;
             } else {
                 fprintf(stderr, "%s: unknown --assume feature '%s' "
                     "(known: cssc, lrcpc2, pauth, lse, cmpbr, "
-                    "sha3, fp16, v8, spidermonkey)\n",
+                    "sha3, fp16, v8, spidermonkey, aapcs64)\n",
                     argv[0], value);
                 return 2;
             }
@@ -4469,6 +4476,16 @@ int main(int argc, char **argv)
         return 2;
     }
     g_json_path = path;
+
+    // A JIT dump's stubs and calls keep their engine's conventions.
+    if ((g_features & ARMLINT_FEATURE_AAPCS64) != 0
+            && (g_features & (ARMLINT_FEATURE_V8
+                              | ARMLINT_FEATURE_SMPATCH)) != 0) {
+        fprintf(stderr, "%s: -m aapcs64 cannot be combined with -m v8 or "
+            "-m spidermonkey: JIT code does not follow the procedure "
+            "call standard\n", argv[0]);
+        return 2;
+    }
 
     FILE *f = fopen(path, "rb");
     if (f == NULL) {

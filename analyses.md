@@ -340,6 +340,30 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   77, 32 and 26 at 48 instructions, and 123, 79, 73, 17 and 5 more at
   64. The store-forwarding note of the LDP/STP folds keeps its own
   16 (`FORWARDING_WINDOW`): that distance describes the store buffer.
+* **Calls and returns under `-m aapcs64`, 2026-12-02.** The register
+  proof (`armlint_advance_pending_mz` and `reg_dead_at_target`) stops
+  unproven at a call or return, and in compiled code that is where
+  most deferrals end: about half of librustc_driver's, clang's and
+  libxul's. The flag asserts the procedure call standard, under which
+  x9..x17 are dead at a `BL`/`BLR` and x8..x17 at a `RET`
+  (`pcs_ends_reg`); the register a `BLR` or `RET` goes through, and
+  `BLRAA`'s modifier, are read. x0..x7, x18 and x19..x30 are as
+  before, and so are `B` and `BR`: a jump is followed or refused, not
+  taken for a tail call. The flag proofs have always ended NZCV at a
+  call or return on the same standard; registers get it only on
+  request because a private convention is common where a flag-passing
+  one is not (Go's x0..x15, JIT stubs, `__chkstk`'s x15, ftrace's x9).
+  Gained with the flag: librustc_driver **7,565** (ADD/SUB immediate
+  chains 1,367, MOV + two immediate ADDs 1,170, MOV + register-offset
+  access 1,064), Firefox's libxul 4,738 (the INT_MIN/INT_MAX B.VS fold
+  1,719, immediate chains 1,517), clang 2,406. The counts that fall
+  are consumer-only findings whose full fold now proves (rustc 416,
+  clang 37, libxul 46). Without the flag no count moves on any corpus.
+  Verified by `test_aapcs64_liveness`, the `aapcs64_liveness`
+  fixture, and `tools/rwfuzz`'s frame shapes 4 and 5, which run with
+  the bit set: a temporary meets a call or a return, and where the
+  standard keeps the register alive the other side reads it. Mutants
+  that end an argument register or x8 at a call fail them.
 * The taken edge gets the same scan, run from the branch target before
   the finding is even deferred (`nzcv_dead_at_target`, shared with the
   CMPBR fold), because compiled code does not always retire the flags

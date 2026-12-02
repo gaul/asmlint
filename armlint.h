@@ -184,6 +184,29 @@ void armlint_state_reset(armlint_state *state);
 // it.
 #define ARMLINT_FEATURE_SMPATCH (1u << 9)
 
+// Not an ISA extension either, but a fact about the scanned code: it
+// follows the AArch64 procedure call standard (AAPCS64) at every call
+// and return. The standard leaves x9..x15 (temporaries) and x16/x17
+// (the linker's veneer scratch) without meaning across a call, so a
+// callee cannot read what its caller left there and a caller cannot
+// read what its callee left; x8, the indirect-result pointer, carries
+// meaning into a call and none out of it. Under this bit the forward
+// register-liveness proof (armlint_advance_pending_mz and its branch-
+// target walk) takes a BL or BLR as the death of x9..x17 and a RET as
+// the death of x8..x17, where it otherwise stops unproven. The
+// register a BLR or RET branches through, or authenticates with, is
+// read. x0..x7 (arguments and results), x18 (the platform register)
+// and the callee-saved registers are left as they were.
+//
+// Unsound for code with its own convention: Go's register ABI passes
+// arguments and results in x0..x15; JIT code and its stubs (the CLI
+// refuses this with -m v8 or -m spidermonkey); hand-written assembly
+// and helpers with private conventions (Windows' __chkstk takes x15,
+// the Linux kernel's patched-in ftrace call reads x9). The flag proofs
+// have always ended NZCV at a call or return on the same standard. The
+// CLI's -m aapcs64 sets it.
+#define ARMLINT_FEATURE_AAPCS64 (1u << 10)
+
 // Audit bits, kept in the high half of the same features word. They
 // are different in kind from the ISA bits above: -m asserts what the
 // target supports so rewrites may use it, while an audit opts into

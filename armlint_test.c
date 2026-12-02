@@ -385,15 +385,16 @@ static int run_features_buffer_check(const uint8_t *code, size_t code_size,
 // matching finding's detail into `detail` when it is not NULL: for
 // the checks whose proofs read the scanned buffer (a branch target's
 // NZCV) and whose rendering is the point of the test.
-static int run_named_buffer_check(const uint8_t *code, size_t code_size,
-                                  const char *name, char *detail,
-                                  size_t detail_size)
+static int run_named_buffer_features(const uint8_t *code, size_t code_size,
+                                     unsigned features, const char *name,
+                                     char *detail, size_t detail_size)
 {
     cs_insn *insn = cs_malloc(g_handle);
     assert(insn != NULL);
     armlint_state *state = armlint_state_create();
     assert(state != NULL);
     armlint_state_set_buffer(state, code, code_size);
+    armlint_state_set_features(state, features);
 
     int findings = 0;
     const uint8_t *p = code;
@@ -424,6 +425,24 @@ static int run_named_buffer_check(const uint8_t *code, size_t code_size,
     armlint_state_destroy(state);
     cs_free(insn, 1);
     return findings;
+}
+
+static int run_named_buffer_check(const uint8_t *code, size_t code_size,
+                                  const char *name, char *detail,
+                                  size_t detail_size)
+{
+    return run_named_buffer_features(code, code_size, 0, name, detail,
+                                     detail_size);
+}
+
+// The same with feature bits set and no detail wanted.
+static int run_named_features_buffer_check(const uint8_t *code,
+                                           size_t code_size,
+                                           unsigned features,
+                                           const char *name)
+{
+    return run_named_buffer_features(code, code_size, features, name, NULL,
+                                     0);
 }
 
 // Like run_check, but with the given ISA-extension features enabled.
@@ -15402,6 +15421,105 @@ static void test_vreg_overwrite_forms(void)
     }
 }
 
+// -m aapcs64 (ARMLINT_FEATURE_AAPCS64): the register-liveness proof
+// takes a call as the death of x9..x17 and a return as the death of
+// x8..x17. Without the bit every case here stays unproven.
+static void test_aapcs64_liveness(void)
+{
+    static const char *const N =
+        "MOV + ADD/SUB foldable to immediate form";
+    const struct {
+        uint32_t words[5];
+        size_t n;
+        int expect;
+    } cases[] = {
+        // mov w9, #5 ; add w0, w1, w9 ; bl .+8: a temporary dies at a
+        // call
+        { { 0x528000A9u, 0x0B090020u, 0x94000002u }, 3, 1 },
+        // mov w15, #5 ; add w0, w1, w15 ; bl .+8
+        { { 0x528000AFu, 0x0B0F0020u, 0x94000002u }, 3, 1 },
+        // mov w16, #5 ; add w0, w1, w16 ; bl .+8: the veneer scratch
+        { { 0x528000B0u, 0x0B100020u, 0x94000002u }, 3, 1 },
+        // mov w17, #5 ; add w0, w1, w17 ; blr x3
+        { { 0x528000B1u, 0x0B110020u, 0xD63F0060u }, 3, 1 },
+        // mov w12, #5 ; add w0, w1, w12 ; blraaz x3
+        { { 0x528000ACu, 0x0B0C0020u, 0xD63F087Fu }, 3, 1 },
+        // mov w12, #5 ; add w0, w1, w12 ; blraa x3, x4
+        { { 0x528000ACu, 0x0B0C0020u, 0xD73F0864u }, 3, 1 },
+        // mov w9, #5 ; add w0, w1, w9 ; ret: and at a return
+        { { 0x528000A9u, 0x0B090020u, 0xD65F03C0u }, 3, 1 },
+        // mov w8, #5 ; add w0, w1, w8 ; ret: x8 means nothing to the
+        // caller
+        { { 0x528000A8u, 0x0B080020u, 0xD65F03C0u }, 3, 1 },
+        // mov w17, #5 ; add w0, w1, w17 ; retaa
+        { { 0x528000B1u, 0x0B110020u, 0xD65F0BFFu }, 3, 1 },
+        // mov w10, #5 ; add w0, w1, w10 ; retab
+        { { 0x528000AAu, 0x0B0A0020u, 0xD65F0FFFu }, 3, 1 },
+        // mov w11, #5 ; add w0, w1, w11 ; ret x3
+        { { 0x528000ABu, 0x0B0B0020u, 0xD65F0060u }, 3, 1 },
+        // mov w9, #5 ; add w0, w1, w9 ; cbz w2, .+8 ; mov w9, #1 ; bl
+        // .+8: at a branch target that reaches a call
+        { { 0x528000A9u, 0x0B090020u, 0x34000042u, 0x52800029u,
+            0x94000002u }, 5, 1 },
+        // mov w9, #5 ; add w0, w1, w9 ; b .+8 ; nop ; ret: a jump is
+        // followed to its return
+        { { 0x528000A9u, 0x0B090020u, 0x14000002u, 0xD503201Fu,
+            0xD65F03C0u }, 5, 1 },
+        // mov w8, #5 ; add w0, w1, w8 ; bl .+8: x8 carries the indirect-
+        // result pointer in
+        { { 0x528000A8u, 0x0B080020u, 0x94000002u }, 3, 0 },
+        // mov w8, #5 ; add w0, w1, w8 ; blr x3
+        { { 0x528000A8u, 0x0B080020u, 0xD63F0060u }, 3, 0 },
+        // mov w7, #5 ; add w0, w1, w7 ; bl .+8: an argument
+        { { 0x528000A7u, 0x0B070020u, 0x94000002u }, 3, 0 },
+        // mov w2, #5 ; add w0, w1, w2 ; ret: a result
+        { { 0x528000A2u, 0x0B020020u, 0xD65F03C0u }, 3, 0 },
+        // mov w18, #5 ; add w0, w1, w18 ; bl .+8: the platform register
+        { { 0x528000B2u, 0x0B120020u, 0x94000002u }, 3, 0 },
+        // mov w18, #5 ; add w0, w1, w18 ; ret
+        { { 0x528000B2u, 0x0B120020u, 0xD65F03C0u }, 3, 0 },
+        // mov w19, #5 ; add w0, w1, w19 ; bl .+8: callee-saved
+        { { 0x528000B3u, 0x0B130020u, 0x94000002u }, 3, 0 },
+        // mov w28, #5 ; add w0, w1, w28 ; ret
+        { { 0x528000BCu, 0x0B1C0020u, 0xD65F03C0u }, 3, 0 },
+        // mov x12, #5 ; add x0, x1, x12 ; blr x12: the register called
+        // through is read
+        { { 0xD28000ACu, 0x8B0C0020u, 0xD63F0180u }, 3, 0 },
+        // mov x12, #5 ; add x0, x1, x12 ; blraaz x12
+        { { 0xD28000ACu, 0x8B0C0020u, 0xD63F099Fu }, 3, 0 },
+        // mov x12, #5 ; add x0, x1, x12 ; blraa x12, x4
+        { { 0xD28000ACu, 0x8B0C0020u, 0xD73F0984u }, 3, 0 },
+        // mov x12, #5 ; add x0, x1, x12 ; blraa x3, x12: the modifier is
+        // read
+        { { 0xD28000ACu, 0x8B0C0020u, 0xD73F086Cu }, 3, 0 },
+        // mov x12, #5 ; add x0, x1, x12 ; ret x12
+        { { 0xD28000ACu, 0x8B0C0020u, 0xD65F0180u }, 3, 0 },
+        // mov w9, #5 ; add w0, w1, w9 ; br x3: an indirect jump is not a
+        // call
+        { { 0x528000A9u, 0x0B090020u, 0xD61F0060u }, 3, 0 },
+        // mov w9, #5 ; add w0, w1, w9 ; svc #0: nor is a system call
+        { { 0x528000A9u, 0x0B090020u, 0xD4000001u }, 3, 0 },
+        // mov w9, #5 ; add w0, w1, w9 ; add w2, w2, w9 ; bl .+8: read
+        // before the call
+        { { 0x528000A9u, 0x0B090020u, 0x0B090042u, 0x94000002u }, 4, 0 },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint8_t code[20];
+        for (size_t k = 0; k < cases[i].n; k++) {
+            write_le32(&code[4 * k], cases[i].words[k]);
+        }
+        int with = run_named_features_buffer_check(code, cases[i].n * 4u,
+                                                   ARMLINT_FEATURE_AAPCS64, N);
+        int without = run_named_buffer_check(code, cases[i].n * 4u, N,
+                                             NULL, 0);
+        if (with != cases[i].expect || without != 0) {
+            fprintf(stderr, "test_aapcs64_liveness case %zu: %d with the "
+                    "bit, %d without\n", i, with, without);
+            assert(0);
+        }
+    }
+}
+
 static void test_index_offset_fold(void)
 {
     const char *name = "index shift + ADD + register-offset LDR/STR "
@@ -22569,6 +22687,7 @@ int main(void)
     test_simd_cmp_zero_deferred();
     test_deferral_slots();
     test_vreg_overwrite_forms();
+    test_aapcs64_liveness();
     test_index_offset_fold();
     test_ldr_sext_fold();
     test_add_ldr_imm_offset();

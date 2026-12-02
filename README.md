@@ -448,7 +448,7 @@ next argument or joined with `=` (`--function=_main`).
 | `-d`, `--duplicates` | also report the functions that copy one another |
 | `-c`, `--constants` | also report the constants MOVZ/MOVK chains build |
 | `--json` | the findings as a JSON document on stdout |
-| `-m FEATURE`, `--assume FEATURE` | the target has FEATURE: `cssc`, `lrcpc2`, `pauth`, `lse`, `cmpbr`, `sha3` or `fp16`; `v8` and `spidermonkey` name a JIT dump |
+| `-m FEATURE`, `--assume FEATURE` | the target has FEATURE: `cssc`, `lrcpc2`, `pauth`, `lse`, `cmpbr`, `sha3` or `fp16`; `v8` and `spidermonkey` name a JIT dump; `aapcs64` says calls and returns follow the standard |
 | `-a AUDIT`, `--enable AUDIT` | also run the `pac`, `imm` or `const` audit |
 | `-s SLICE`, `--slice SLICE` | the slice of a universal binary: `all`, INDEX or NAME |
 | `-L DIR`, `--library-path DIR` | with `-b`, find the libraries it loads in DIR (repeatable) and report their BTI and GCS markers |
@@ -548,6 +548,30 @@ placeholders each site loads from the constant pool, so the dump
 shows `ldr x16, <literal -1>` where the running code loads a real
 pointer. The mode keeps the literal-load fold from reporting those as
 `mov x16, #-1`; nothing else changes.
+
+`-m aapcs64` asserts that the scanned code follows the AArch64
+procedure call standard at every call and return. A fold that deletes
+the instruction producing a temporary must prove the register dead,
+and by default a call or a return ends that proof unproven: the
+callee, or the caller, might read it. The standard says which
+registers they may: x9-x15 and x16/x17 carry nothing across a call in
+either direction, and x8 carries the indirect-result pointer in and
+nothing out. Under the flag the proof succeeds for x9-x17 at a
+`bl`/`blr` and for x8-x17 at a `ret`:
+
+```
+mov  w9, #5
+add  w0, w1, w9      ; -> add w0, w1, #5, reported only with -m aapcs64
+bl   callee
+```
+
+The findings it adds are true if the code keeps the standard, where
+every other finding is unconditional, so it stays opt-in. It is wrong
+for Go (arguments and results in x0-x15), for JIT code (refused with
+`-m v8` and `-m spidermonkey`), and for assembly with a private
+convention, such as Windows' `__chkstk` (x15) or the Linux kernel's
+ftrace call sites (x9). librustc_driver gains 7,565 findings under it
+(6.7%), Firefox's libxul 4,738, clang 2,406.
 
 `-a <audit>` (`--enable <audit>`) enables opt-in informational checks
 whose findings are review items rather than missed folds; `pac` audits

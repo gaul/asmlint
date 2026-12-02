@@ -2966,6 +2966,7 @@ static bool nzcv_bits_dead_at_target(const armlint_state *state,
 static bool reg_dead_at_target(const armlint_state *state, int64_t target,
                                unsigned reg);
 static bool branch_reads_reg(uint32_t op, int reg);
+static bool pcs_ends_reg(unsigned features, uint32_t op, unsigned reg);
 static bool direct_branch_target(uint32_t op, size_t offset,
                                  int64_t *target, bool *conditional);
 
@@ -5349,6 +5350,33 @@ static bool branch_reads_reg(uint32_t op, int reg)
         && reg >= 0 && (op & 0x1Fu) == (unsigned)reg;
 }
 
+// Whether the procedure call standard ends GPR `reg`'s life at this
+// word: a call, past which x9..x17 mean nothing to the callee, or a
+// return, past which x8..x17 mean nothing to the caller (see
+// ARMLINT_FEATURE_AAPCS64). The register a BLR or RET branches through
+// is read, as is the modifier of BLRAA/BLRAB.
+static bool pcs_ends_reg(unsigned features, uint32_t op, unsigned reg)
+{
+    if ((features & ARMLINT_FEATURE_AAPCS64) == 0 || reg < 8 || reg > 17) {
+        return false;
+    }
+    unsigned rn = (op >> 5) & 0x1Fu;
+    if ((op & 0xFC000000u) == 0x94000000u) {
+        return reg != 8;                        // BL
+    }
+    if ((op & 0xFFFFFC1Fu) == 0xD63F0000u
+            || (op & 0xFFFFF81Fu) == 0xD63F081Fu) {
+        return reg != 8 && rn != reg;           // BLR, BLRAAZ/BLRABZ
+    }
+    if ((op & 0xFFFFF800u) == 0xD73F0800u) {
+        return reg != 8 && rn != reg && (op & 0x1Fu) != reg;    // BLRAA/AB
+    }
+    if ((op & 0xFFFFFC1Fu) == 0xD65F0000u) {
+        return rn != reg;                       // RET
+    }
+    return op == 0xD65F0BFFu || op == 0xD65F0FFFu;      // RETAA, RETAB
+}
+
 static bool advance_pending_mz_slot(armlint_state *state, unsigned slot,
                                     const cs_insn *insn, size_t offset,
                                     armlint_finding *out)
@@ -5379,6 +5407,9 @@ static bool advance_pending_mz_slot(armlint_state *state, unsigned slot,
             return pending_mz_fail(s, out);
         }
         return false;
+    }
+    if (pcs_ends_reg(state->features, op, (unsigned)s->reg)) {
+        return pending_mz_prove(s, out);
     }
     switch (classify_reg_liveness(insn, s->reg)) {
     case LIV_OVERWRITE:
@@ -7799,7 +7830,8 @@ static bool nzcv_bits_dead_at_target(const armlint_state *state,
 // under classify_word_reg_liveness, following a B to its destination
 // and a B.cond, CBZ/CBNZ or TBZ/TBNZ down both edges (a CBZ or TBZ of
 // the register itself reads it). A call or return ends a path
-// unproven, as in the streaming scan: no PCS assumption.
+// unproven, as in the streaming scan, unless the scanned code is
+// asserted to follow the PCS (pcs_ends_reg).
 static bool reg_dead_at_target(const armlint_state *state, int64_t target,
                                unsigned reg)
 {
@@ -7862,6 +7894,9 @@ static bool reg_dead_at_target(const armlint_state *state, int64_t target,
                 at += 4;
                 window = LIVENESS_WINDOW;
                 continue;
+            }
+            if (pcs_ends_reg(state->features, op, reg)) {
+                break;              // dead at the call or return
             }
             liveness_t c = classify_word_reg_liveness(op, reg);
             if (c == LIV_OVERWRITE) {
