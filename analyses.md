@@ -5496,6 +5496,34 @@ there, so they would want the pool bit alone.
   Verified by `test_copy_store_fold` and `tools/rwfuzz`'s mem shape
   21.
 
+## LDR + FMOV foldable to FP load
+
+* A word or doubleword loaded into a general register and moved
+  straight to an FP register can be loaded there:
+  * `ldr x0, [sp, #80] ; fmov d0, x0` -> `ldr d0, [sp, #80]`
+  * `ldr w8, [x1, x2] ; fmov s1, w8` -> `ldr s1, [x1, x2]`
+  * `ldur x9, [x1, #-8] ; fmov d3, x9` -> `ldur d3, [x1, #-8]`
+* The load is `LDR Wt` or `LDR Xt` by unsigned, unscaled or register
+  offset, without writeback; the `FMOV` is `Sd, Wn` after a word and
+  `Dd, Xn` after a doubleword. The load keeps its addressing mode --
+  the FP register forms encode the same offsets for the same size --
+  and reads the same bytes at the same address, so nothing about the
+  access changes. Both the `FMOV` and the FP load clear the rest of
+  the vector register.
+* Soundness. The general register is no longer written, so it must be
+  dead afterwards; the `FMOV` overwrites no general register, so that
+  is always the forward register-liveness scan's to show.
+* Why it helps: one instruction fewer, and the value skips the
+  general-to-FP transfer, which costs several cycles on most cores.
+* **Where it comes from.** A compiler that reloads a spilled FP value
+  through the integer path. SpiderMonkey's wasm baseline does it for
+  frame slots.
+* **Corpus, 2026-12-02.** SpiderMonkey's wasm code for JetStream 3:
+  **551**. The code V8 ran for JetStream 3 19, librustc_driver 11,
+  Firefox's libxul 9, clang none. No other check's count moves.
+* **Verification.** `test_ldr_fmov_fold`, `fixtures/ldr_fmov_fold.s`,
+  and `tools/rwfuzz`'s fp shape 10.
+
 ## LDR + MOV of the loaded value foldable into the load
 
 * An integer load whose value a register copy moves elsewhere, the

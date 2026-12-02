@@ -14957,6 +14957,78 @@ static void test_copy_store_fold(void)
     }
 }
 
+static void test_ldr_fmov_fold(void)
+{
+    static const char *const L =
+        "LDR + FMOV foldable to FP load";
+    char detail[ARMLINT_FINDING_DETAIL_LEN];
+    const struct {
+        const char *name;
+        uint32_t words[4];
+        size_t n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // ldr x9, [sp, #80] ; fmov d0, x9 ; mov x9, #0xd1ed:
+        // SpiderMonkey's wasm baseline
+        { L, { 0xF9402BE9u, 0x9E670120u, 0xD29A3DA9u }, 3, 1,
+          "-> ldr d0, [sp, #0x50]" },
+        // ldr w9, [x1, x2] ; fmov s1, w9 ; mov x9, #0xd1ed
+        { L, { 0xB8626829u, 0x1E270121u, 0xD29A3DA9u }, 3, 1,
+          "-> ldr s1, [x1, x2]" },
+        // ldur x9, [x1, #-8] ; fmov d3, x9 ; mov x9, #0xd1ed
+        { L, { 0xF85F8029u, 0x9E670123u, 0xD29A3DA9u }, 3, 1,
+          "-> ldur d3, [x1, #-8]" },
+        // ldr x9, [x9, #8] ; fmov d0, x9 ; mov x9, #0xd1ed: the load's
+        // own base
+        { L, { 0xF9400529u, 0x9E670120u, 0xD29A3DA9u }, 3, 1,
+          "-> ldr d0, [x9, #8]" },
+        // ldr x9, [x1, x2, lsl #3] ; fmov d0, x9 ; mov x9, #0xd1ed
+        { L, { 0xF8627829u, 0x9E670120u, 0xD29A3DA9u }, 3, 1,
+          "-> ldr d0, [x1, x2, lsl #3]" },
+        // ldr x9, [sp, #80] ; fmov d0, x9: nothing proves x9 dead
+        { L, { 0xF9402BE9u, 0x9E670120u }, 2, 0, NULL },
+        // ldr x9, [sp, #80] ; fmov d0, x9 ; add x2, x2, x9 ; mov x9,
+        // #0xd1ed: x9 is read again
+        { L, { 0xF9402BE9u, 0x9E670120u, 0x8B090042u, 0xD29A3DA9u }, 4, 0, NULL },
+        // ldr w9, [sp, #80] ; fmov d0, x9 ; mov x9, #0xd1ed: a word load
+        // under a doubleword FMOV
+        { L, { 0xB94053E9u, 0x9E670120u, 0xD29A3DA9u }, 3, 0, NULL },
+        // ldr x9, [sp, #80] ; fmov s0, w9 ; mov x9, #0xd1ed: the FMOV
+        // takes half of the load
+        { L, { 0xF9402BE9u, 0x1E270120u, 0xD29A3DA9u }, 3, 0, NULL },
+        // ldrsw x9, [sp, #80] ; fmov d0, x9 ; mov x9, #0xd1ed: a sign-
+        // extending load
+        { L, { 0xB98053E9u, 0x9E670120u, 0xD29A3DA9u }, 3, 0, NULL },
+        // ldr x9, [x1], #8 ; fmov d0, x9 ; mov x9, #0xd1ed: a writeback
+        // load
+        { L, { 0xF8408429u, 0x9E670120u, 0xD29A3DA9u }, 3, 0, NULL },
+        // ldr x9, [sp, #80] ; fmov d0, x3 ; mov x9, #0xd1ed: the FMOV
+        // reads another register
+        { L, { 0xF9402BE9u, 0x9E670060u, 0xD29A3DA9u }, 3, 0, NULL },
+        // ldr x9, [sp, #80] ; fmov v0.d[1], x9 ; mov x9, #0xd1ed: the
+        // high half, not an FP load
+        { L, { 0xF9402BE9u, 0x9EAF0120u, 0xD29A3DA9u }, 3, 0, NULL },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint8_t code[16];
+        for (size_t k = 0; k < cases[i].n; k++) {
+            write_le32(&code[4 * k], cases[i].words[k]);
+        }
+        detail[0] = '\0';
+        int got = run_named_buffer_check(code, cases[i].n * 4u,
+                                         cases[i].name, detail,
+                                         sizeof(detail));
+        if (got != cases[i].expect
+                || (cases[i].detail != NULL
+                    && strcmp(detail, cases[i].detail) != 0)) {
+            fprintf(stderr, "test_ldr_fmov_fold case %zu: %d findings, "
+                    "detail \"%s\"\n", i, got, detail);
+            assert(0);
+        }
+    }
+}
+
 static void test_index_offset_fold(void)
 {
     const char *name = "index shift + ADD + register-offset LDR/STR "
@@ -22119,6 +22191,7 @@ int main(void)
     test_sext_lsl_sbfiz();
     test_copy_branch_fold();
     test_copy_store_fold();
+    test_ldr_fmov_fold();
     test_index_offset_fold();
     test_ldr_sext_fold();
     test_add_ldr_imm_offset();

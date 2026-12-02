@@ -1,0 +1,40 @@
+LDR + FMOV foldable to FP load at offset: 0x0 <_main>: -> ldr d0, [sp, #0x50] (2 instructions)
+  ldr x9, [sp, #0x50]
+  fmov d0, x9
+
+register write overwritten unread at offset: 0x8 <_main+0x8>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #1
+  ldr w9, [x1, x2]
+
+LDR + FMOV foldable to FP load at offset: 0xc <_main+0xc>: -> ldr s1, [x1, x2] (2 instructions)
+  ldr w9, [x1, x2]
+  fmov s1, w9
+
+register write overwritten unread at offset: 0x14 <_main+0x14>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #2
+  ldur x9, [x1, #-8]
+
+LDR + FMOV foldable to FP load at offset: 0x18 <_main+0x18>: -> ldur d3, [x1, #-8] (2 instructions)
+  ldur x9, [x1, #-8]
+  fmov d3, x9
+
+register write overwritten unread at offset: 0x20 <_main+0x20>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #3
+  ldr x9, [sp, #0x50]
+
+register write overwritten unread at offset: 0x30 <_main+0x30>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #4
+  ldr w9, [sp, #0x50]
+
+register write overwritten unread at offset: 0x3c <_main+0x3c>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #5
+  ldrsw x9, [sp, #0x50]
+
+Optimization opportunities by type:
+       5  register write overwritten unread
+       3  LDR + FMOV foldable to FP load
+
+Optimization opportunities by function:
+       8  _main
+
+8 optimization opportunities in 20 instructions

@@ -2793,8 +2793,8 @@ static void plant_arith(void)
     plant_arith_at(rr(ARITH_SHAPES));
 }
 
-// fp's shapes: cases 0..8, and its default.
-#define FP_SHAPES 10u
+// fp's shapes: cases 0..8, its default (9), and 10.
+#define FP_SHAPES 11u
 
 static void plant_fp_at(unsigned shape)
 {
@@ -2915,6 +2915,22 @@ static void plant_fp_at(unsigned shape)
         bool back = rr(2) == 0;
         push_text("fmov %c%u, %c%u", f, a, f, b);
         push_text("fmov %c%u, %c%u", f, back ? b : d, f, a);
+        break;
+    }
+    case 10: {
+        // A word or doubleword loaded into a general register and
+        // moved to an FP one: the FP load. Now and then the FMOV is
+        // the other width's, which is no fold.
+        bool fx = rr(8) == 0 ? !dbl : dbl;
+        unsigned off = 8u * rr(16);
+        if (rr(4) == 0) {
+            push_text("ldur %c%u, [x28, #%d]", g, a, (int)rr(120) + 1);
+        } else {
+            push_text("ldr %c%u, [x28, #%u]", g, a, off);
+        }
+        push_text("fmov %c%u, %c%u", fx ? 'd' : 's', rr(8), fx ? 'x' : 'w',
+                  a);
+        mostly_kill(a);
         break;
     }
     default: {
@@ -4810,17 +4826,17 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 120, 131, 50, 50, 161, 50, 50, 50, 50, 50, 120, 55,
+    50, 122, 134, 50, 50, 167, 50, 50, 50, 50, 50, 126, 54,
     // mem 0..21
-    62, 200, 200, 60, 75, 72, 200, 50, 67, 147, 63, 130,
-    200, 74, 50, 50, 51, 73, 58, 200, 62, 54,
+    51, 200, 200, 57, 78, 73, 200, 50, 69, 147, 63, 130,
+    200, 75, 50, 50, 51, 71, 58, 200, 64, 56,
     // arith 0..40
-    200, 200, 114, 116, 200, 166, 141, 56, 84, 200, 200, 200,
-    117, 200, 50, 200, 200, 131, 200, 200, 175, 196, 139, 50,
-    128, 50, 121, 50, 51, 147, 50, 50, 118, 50, 64, 59,
-    65, 50, 50, 52, 132,
-    // fp 0..9
-    72, 85, 50, 114, 52, 50, 142, 73, 50, 50,
+    200, 200, 121, 117, 200, 167, 145, 56, 84, 200, 200, 200,
+    117, 200, 50, 200, 200, 134, 200, 200, 184, 196, 144, 50,
+    127, 50, 119, 50, 51, 146, 50, 50, 120, 50, 65, 59,
+    66, 50, 50, 52, 129,
+    // fp 0..10
+    72, 87, 50, 117, 53, 50, 145, 73, 50, 50, 55,
     // lse 0..2
     50, 50, 50,
     // frame 0..3

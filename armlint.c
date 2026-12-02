@@ -1220,6 +1220,18 @@ struct armlint_state {
     size_t cpy_offset;
     char cpy_disasm[ARMLINT_FINDING_LINE_LEN];
 
+    // An LDR Wt/Xt awaiting the adjacent FMOV that moves the loaded
+    // value into an FP register (check_ldr_fmov_fold). lfm_addr is the
+    // load's address operand as disassembled, lfm_mnem its mnemonic
+    // (ldr or ldur).
+    bool lfm_active;
+    unsigned lfm_bits;
+    unsigned lfm_rt;
+    size_t lfm_offset;
+    char lfm_mnem[8];
+    char lfm_addr[48];
+    char lfm_disasm[ARMLINT_FINDING_LINE_LEN];
+
     bool lsx_active;
     bool lsx_signed;
     unsigned lsx_size;
@@ -2663,6 +2675,7 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     state->sxl_pending = false;
     state->ixo_stage = 0;
     state->cpy_active = false;
+    state->lfm_active = false;
     state->lsx_active = false;
     state->nrl_active = false;
     state->lcf_active = false;
@@ -26671,6 +26684,70 @@ bool check_copy_use_fold(armlint_state *state, const cs_insn *insn,
     return false;
 }
 
+// === integer load + FMOV to FP -> FP load ===
+//
+//   ldr x0, [sp, #80] ; fmov d0, x0   -> ldr d0, [sp, #80]
+// A value loaded into a general register only to be moved to an FP
+// register can be loaded there. The access is the same bytes at the
+// same address.
+bool check_ldr_fmov_fold(armlint_state *state, const cs_insn *insn,
+                         size_t offset, armlint_finding *out)
+{
+    if (insn->size != 4) {
+        state->lfm_active = false;
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+
+    if (state->lfm_active) {
+        state->lfm_active = false;
+        // FMOV Sd, Wn or FMOV Dd, Xn of the loaded register, the same
+        // width as the load.
+        bool to_s = (op & 0xFFFFFC00u) == 0x1E270000u;
+        bool to_d = (op & 0xFFFFFC00u) == 0x9E670000u;
+        if ((to_s || to_d) && ((op >> 5) & 0x1Fu) == state->lfm_rt
+                && state->lfm_bits == (to_d ? 64u : 32u)) {
+            out->name = "LDR + FMOV foldable to FP load";
+            out->start_offset = state->lfm_offset;
+            out->insn_count = 2;
+            clear_finding_strings(out);
+            snprintf(out->detail, sizeof(out->detail), "-> %s %c%u,%s",
+                state->lfm_mnem, to_d ? 'd' : 's', op & 0x1Fu,
+                state->lfm_addr);
+            finding_rewrite_tail(out);
+            snprintf(out->lines[0], sizeof(out->lines[0]), "%s",
+                state->lfm_disasm);
+            snprintf(out->lines[1], sizeof(out->lines[1]), "%s %s",
+                insn->mnemonic, insn->op_str);
+            // The FMOV writes no general register, so the loaded one
+            // is shown dead by the scan or not at all.
+            return defer_dead_mov(state, out, state->lfm_rt);
+        }
+    }
+
+    // Open: LDR Wt or LDR Xt by unsigned, unscaled or register offset,
+    // without writeback. opc = 01 with size 1x is the plain load.
+    bool uimm = (op & 0x3FC00000u) == 0x39400000u;
+    bool simm = (op & 0x3FE00C00u) == 0x38400000u;
+    bool roff = (op & 0x3FE00C00u) == 0x38600800u;
+    const char *comma = strchr(insn->op_str, ',');
+    if ((uimm || simm || roff) && ((op >> 31) & 1u) != 0
+            && (op & 0x1Fu) != 31 && comma != NULL
+            && strlen(comma + 1) < sizeof(state->lfm_addr)
+            && strlen(insn->mnemonic) < sizeof(state->lfm_mnem)) {
+        state->lfm_active = true;
+        state->lfm_bits = ((op >> 30) & 1u) != 0 ? 64u : 32u;
+        state->lfm_rt = op & 0x1Fu;
+        state->lfm_offset = offset;
+        snprintf(state->lfm_mnem, sizeof(state->lfm_mnem), "%s",
+            insn->mnemonic);
+        snprintf(state->lfm_addr, sizeof(state->lfm_addr), "%s", comma + 1);
+        snprintf(state->lfm_disasm, sizeof(state->lfm_disasm), "%s %s",
+            insn->mnemonic, insn->op_str);
+    }
+    return false;
+}
+
 const armlint_check_fn armlint_check_registry[] = {
     armlint_advance_pending,
     armlint_advance_pending_dc,
@@ -26794,6 +26871,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_ldr_sext_fold,
     check_load_narrow,
     check_copy_use_fold,
+    check_ldr_fmov_fold,
     check_add_ldr_imm_offset,
     check_add_ldr_str_multi_fold,
     check_add_stlr_fold,

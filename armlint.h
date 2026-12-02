@@ -3070,6 +3070,20 @@ bool check_load_narrow(armlint_state *state, const cs_insn *insn,
 bool check_copy_use_fold(armlint_state *state, const cs_insn *insn,
                          size_t offset, armlint_finding *out);
 
+// Detect an LDR Wt or LDR Xt immediately followed by the FMOV that
+// moves the loaded value to an FP register of the same width; the
+// pair is the FP load:
+//   ldr x0, [sp, #80] ; fmov d0, x0   -> ldr d0, [sp, #80]
+//   ldr w8, [x1, x2]  ; fmov s1, w8   -> ldr s1, [x1, x2]
+// The load is by unsigned, unscaled (LDUR) or register offset, with
+// no writeback, and keeps its addressing mode: the FP register forms
+// encode the same offsets for the same size. The memory access is
+// identical. The general register is no longer written, so it must be
+// dead afterwards, which only the forward register-liveness scan can
+// show.
+bool check_ldr_fmov_fold(armlint_state *state, const cs_insn *insn,
+                         size_t offset, armlint_finding *out);
+
 // Detect an X-form ADD-immediate (non-S-variant) immediately followed
 // by an unsigned-offset LDR or STR whose base register equals Rd of
 // the ADD. The pair folds to a single immediate-offset access,
