@@ -26557,10 +26557,12 @@ bool check_load_narrow(armlint_state *state, const cs_insn *insn,
 
 // === register copy + its one use -> the use on the source ===
 //
-// A copy made only to be tested:
-//   mov w1, w3 ; cbnz w1, L   -> cbnz w3, L
-// The branch reads the source instead and the copy goes, when the
-// copy is dead both at the target and on the fall-through.
+// A copy made only to be tested or stored:
+//   mov w1, w3 ; cbnz w1, L         -> cbnz w3, L
+//   mov w3, w0 ; str w3, [sp, #108] -> str w0, [sp, #108]
+// The consumer reads the source instead and the copy goes, when the
+// copy is dead afterwards: for a branch, both at the target and on
+// the fall-through.
 bool check_copy_use_fold(armlint_state *state, const cs_insn *insn,
                          size_t offset, armlint_finding *out)
 {
@@ -26615,6 +26617,40 @@ bool check_copy_use_fold(armlint_state *state, const cs_insn *insn,
                 // Dead at the target; the scan settles the fall-through.
                 return defer_dead_mov(state, out, t);
             }
+        }
+        // An integer store of the copy, by unsigned, unscaled or
+        // register offset and without writeback, that does not use
+        // the copy in its address: it can store the source. A W copy
+        // feeds only stores of 32 bits or fewer; an X store of it
+        // writes the zeros the copy put in the top half.
+        bool st_uimm = (op & 0x3FC00000u) == 0x39000000u;
+        bool st_simm = (op & 0x3FE00C00u) == 0x38000000u;
+        bool st_roff = (op & 0x3FE00C00u) == 0x38200800u;
+        const char *comma = strchr(insn->op_str, ',');
+        if ((st_uimm || st_simm || st_roff) && (op & 0x1Fu) == t
+                && ((op >> 5) & 0x1Fu) != t
+                && !(st_roff && ((op >> 16) & 0x1Fu) == t)
+                && (state->cpy_is_64bit || ((op >> 30) & 0x3u) != 3u)
+                && comma != NULL
+                // The deferral slot holds one finding, and this pair
+                // rarely survives the scan (a value stored to its
+                // frame slot usually stays in use): it does not take
+                // the slot from a finding already waiting there.
+                && !state->pending_mz_active) {
+            out->name = "register copy + STR foldable to a store of the "
+                        "source";
+            out->start_offset = state->cpy_offset;
+            out->insn_count = 2;
+            clear_finding_strings(out);
+            snprintf(out->detail, sizeof(out->detail), "-> %s %c%u%s",
+                insn->mnemonic, ((op >> 30) & 0x3u) == 3u ? 'x' : 'w',
+                state->cpy_rs, comma);
+            finding_rewrite_tail(out);
+            snprintf(out->lines[0], sizeof(out->lines[0]), "%s",
+                state->cpy_disasm);
+            snprintf(out->lines[1], sizeof(out->lines[1]), "%s %s",
+                insn->mnemonic, insn->op_str);
+            return defer_dead_mov(state, out, t);
         }
     }
 

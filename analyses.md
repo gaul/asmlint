@@ -5473,6 +5473,28 @@ there, so they would want the pool bit alone.
 * **Verification.** `test_copy_branch_fold`,
   `fixtures/copy_use_fold.s`, and `tools/rwfuzz`'s arith shape 40,
   whose copies are read past the branch about half the time.
+* A store of the copy folds the same way, reported as "register copy
+  + STR foldable to a store of the source":
+  * `mov w3, w0 ; str w3, [sp, #108]` -> `str w0, [sp, #108]`
+  * `mov x9, x0 ; strb w9, [x1, x2]` -> `strb w0, [x1, x2]`
+  `STRB`/`STRH`/`STR` by unsigned, unscaled or register offset,
+  without writeback and with the copy not in the address. A `W` copy
+  feeds only stores of 32 bits or fewer: an `X` store of it writes
+  the zeros the copy put in the top half. The copy must be dead
+  afterwards, by the forward scan.
+* The store arm does not take the deferral slot from a finding
+  already waiting in it. The slot holds one finding, and the pair
+  itself is far commoner than its findings -- SpiderMonkey's wasm
+  code has 148,060 -- because a baseline compiler stores a value to
+  its frame slot and keeps using the register, so the copy almost
+  never dies. Deferring every one cost that corpus 1,343 findings of
+  other checks to gain 234.
+* **Corpus, 2026-12-02**, the store arm: the code V8 ran for
+  JetStream 3 **515**, SpiderMonkey's wasm code 146 and Ion code 51,
+  librustc_driver 17, clang 10, Firefox's libxul 1. No other check's
+  count moves.
+  Verified by `test_copy_store_fold` and `tools/rwfuzz`'s mem shape
+  21.
 
 ## LDR + MOV of the loaded value foldable into the load
 

@@ -3057,6 +3057,16 @@ bool check_load_narrow(armlint_state *state, const cs_insn *insn,
 // edges: at the branch's target (reg_dead_at_target) before anything
 // is reported, and on the fall-through through the forward
 // register-liveness scan.
+//
+// A store of the copy folds the same way, under the name "register
+// copy + STR foldable to a store of the source":
+//   mov w3, w0 ; str w3, [sp, #108]   -> str w0, [sp, #108]
+// STRB/STRH/STR by unsigned, unscaled or register offset, without
+// writeback, the copy not in the address. A W copy feeds only stores
+// of 32 bits or fewer (an X store of it writes the zeros the copy put
+// in the top half). The copy must be dead afterwards, by the forward
+// scan; and since the pair is common and seldom survives it, this arm
+// defers only when the single deferral slot is free.
 bool check_copy_use_fold(armlint_state *state, const cs_insn *insn,
                          size_t offset, armlint_finding *out);
 

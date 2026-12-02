@@ -14892,6 +14892,71 @@ static void test_copy_branch_fold(void)
     }
 }
 
+static void test_copy_store_fold(void)
+{
+    static const char *const C =
+        "register copy + STR foldable to a store of the source";
+    char detail[ARMLINT_FINDING_DETAIL_LEN];
+    const struct {
+        const char *name;
+        uint32_t words[4];
+        size_t n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // mov w9, w0 ; str w9, [sp, #108] ; mov x9, #0xd1ed:
+        // SpiderMonkey's wasm baseline
+        { C, { 0x2A0003E9u, 0xB9006FE9u, 0xD29A3DA9u }, 3, 1,
+          "-> str w0, [sp, #0x6c]" },
+        // mov x9, x0 ; strb w9, [x1, x2] ; mov x9, #0xd1ed
+        { C, { 0xAA0003E9u, 0x38226829u, 0xD29A3DA9u }, 3, 1,
+          "-> strb w0, [x1, x2]" },
+        // mov x9, x0 ; stur x9, [x1, #-8] ; mov x9, #0xd1ed
+        { C, { 0xAA0003E9u, 0xF81F8029u, 0xD29A3DA9u }, 3, 1,
+          "-> stur x0, [x1, #-8]" },
+        // mov x9, x0 ; str x9, [x0] ; mov x9, #0xd1ed: the source may be
+        // the base
+        { C, { 0xAA0003E9u, 0xF9000009u, 0xD29A3DA9u }, 3, 1,
+          "-> str x0, [x0]" },
+        // mov w9, w0 ; str w9, [sp, #108]: nothing proves x9 dead
+        { C, { 0x2A0003E9u, 0xB9006FE9u }, 2, 0, NULL },
+        // mov w9, w0 ; str w9, [sp, #108] ; add x2, x2, x9 ; mov x9,
+        // #0xd1ed: the copy is read again
+        { C, { 0x2A0003E9u, 0xB9006FE9u, 0x8B090042u, 0xD29A3DA9u }, 4, 0, NULL },
+        // mov w9, w0 ; str x9, [sp, #104] ; mov x9, #0xd1ed: an X store
+        // of a W copy writes the cleared top half
+        { C, { 0x2A0003E9u, 0xF90037E9u, 0xD29A3DA9u }, 3, 0, NULL },
+        // mov x9, x0 ; str x9, [x9] ; mov x9, #0xd1ed: the copy is the
+        // base
+        { C, { 0xAA0003E9u, 0xF9000129u, 0xD29A3DA9u }, 3, 0, NULL },
+        // mov x9, x0 ; str x1, [x2, x9] ; mov x9, #0xd1ed: the copy is
+        // the index, not the data
+        { C, { 0xAA0003E9u, 0xF8296841u, 0xD29A3DA9u }, 3, 0, NULL },
+        // mov x9, x0 ; str x9, [x1], #8 ; mov x9, #0xd1ed: a writeback
+        // store
+        { C, { 0xAA0003E9u, 0xF8008429u, 0xD29A3DA9u }, 3, 0, NULL },
+        // mov x9, x0 ; stp x9, x2, [x1] ; mov x9, #0xd1ed: a pair
+        { C, { 0xAA0003E9u, 0xA9000829u, 0xD29A3DA9u }, 3, 0, NULL },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint8_t code[16];
+        for (size_t k = 0; k < cases[i].n; k++) {
+            write_le32(&code[4 * k], cases[i].words[k]);
+        }
+        detail[0] = '\0';
+        int got = run_named_buffer_check(code, cases[i].n * 4u,
+                                         cases[i].name, detail,
+                                         sizeof(detail));
+        if (got != cases[i].expect
+                || (cases[i].detail != NULL
+                    && strcmp(detail, cases[i].detail) != 0)) {
+            fprintf(stderr, "test_copy_store_fold case %zu: %d findings, "
+                    "detail \"%s\"\n", i, got, detail);
+            assert(0);
+        }
+    }
+}
+
 static void test_index_offset_fold(void)
 {
     const char *name = "index shift + ADD + register-offset LDR/STR "
@@ -22053,6 +22118,7 @@ int main(void)
     test_lsl_fold_compare();
     test_sext_lsl_sbfiz();
     test_copy_branch_fold();
+    test_copy_store_fold();
     test_index_offset_fold();
     test_ldr_sext_fold();
     test_add_ldr_imm_offset();

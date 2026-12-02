@@ -1255,7 +1255,7 @@ static void plant_mem_shape(unsigned shape);
 // its slots past the first are no landing place for a branch -- unless
 // the plant says otherwise (mem_open), its accesses all through x28.
 // plant_mem_shape's shape 13 is its default.
-#define MEM_SHAPES 21u
+#define MEM_SHAPES 22u
 
 static bool mem_open;
 
@@ -1758,6 +1758,25 @@ static void plant_mem_shape(unsigned shape)
         if (d != t) {
             mostly_kill(t);
         }
+        break;
+    }
+    case 21: {
+        // A register copied and the copy stored: the store of the
+        // source. A W copy under an X store wrote zeros to the top
+        // half, which the source's store would not.
+        static const char *const st[] = { "strb w", "strh w", "str w",
+                                          "str x" };
+        bool cx = rr(2) == 0;
+        unsigned j = rr(4);
+        unsigned off = 8u * rr(16);
+        push_text("mov %c%u, %c%u", cx ? 'x' : 'w', t, cx ? 'x' : 'w', i);
+        if (rr(4) == 0) {
+            push_text("stur %c%u, [x28, #%d]", j == 3 ? 'x' : 'w', t,
+                      (int)rr(120) + 1);
+        } else {
+            push_text("%s%u, [x28, #%u]", st[j], t, off);
+        }
+        mostly_kill(t);
         break;
     }
     default: {
@@ -4791,21 +4810,21 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 119, 131, 50, 50, 166, 50, 50, 50, 50, 50, 122, 52,
-    // mem 0..20
-    54, 200, 200, 56, 76, 72, 200, 50, 66, 144, 61, 127,
-    200, 73, 50, 50, 50, 69, 57, 200, 62,
+    50, 120, 131, 50, 50, 161, 50, 50, 50, 50, 50, 120, 55,
+    // mem 0..21
+    62, 200, 200, 60, 75, 72, 200, 50, 67, 147, 63, 130,
+    200, 74, 50, 50, 51, 73, 58, 200, 62, 54,
     // arith 0..40
-    200, 200, 113, 115, 200, 165, 140, 56, 82, 200, 200, 200,
-    114, 200, 50, 200, 200, 129, 200, 199, 187, 200, 135, 50,
-    125, 50, 116, 50, 50, 146, 50, 50, 117, 50, 63, 58,
-    64, 50, 50, 52, 132,
+    200, 200, 114, 116, 200, 166, 141, 56, 84, 200, 200, 200,
+    117, 200, 50, 200, 200, 131, 200, 200, 175, 196, 139, 50,
+    128, 50, 121, 50, 51, 147, 50, 50, 118, 50, 64, 59,
+    65, 50, 50, 52, 132,
     // fp 0..9
-    70, 84, 50, 113, 52, 50, 141, 72, 50, 50,
+    72, 85, 50, 114, 52, 50, 142, 73, 50, 50,
     // lse 0..2
     50, 50, 50,
     // frame 0..3
-    50, 50, 50, 53,
+    50, 50, 50, 54,
 };
 
 // The weights all draws its shapes by, as running totals: shape_weights,

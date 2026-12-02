@@ -44,4 +44,30 @@ _main:
     mov     x9, #10
 7:  mov     x9, #11
 
+    // Stores of a copy.
+    // 4) A stack store, as SpiderMonkey's wasm baseline leaves it.
+    mov     w9, w0
+    str     w9, [sp, #108]          // -> str w0, [sp, #108]
+    mov     x9, #12
+
+    // 5) A byte of an X copy, by register offset.
+    mov     x9, x0
+    strb    w9, [x1, x2]            // -> strb w0, [x1, x2]
+    mov     x9, #13
+
+    // N4) An X store of a W copy writes the cleared top half.
+    mov     w9, w0
+    str     x9, [sp, #104]
+    mov     x9, #14
+
+    // N5) The copy is the base.
+    mov     x9, x0
+    str     x9, [x9]
+    mov     x9, #15
+
+    // N6) The copy is read again.
+    mov     w9, w0
+    str     w9, [sp, #108]
+    add     x2, x2, x9
+
     ret
