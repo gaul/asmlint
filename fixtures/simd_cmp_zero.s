@@ -41,7 +41,34 @@ _main:
     fcmgt   v31.4s, v16.4s, v1.4s        // -> fcmlt v31.4s, v1.4s, #0.0
     ldr     q16, [x0]
 
+    // 9) The zero also dies at a vector write of the whole register:
+    //    a MOVI, a DUP, a vector MOV, a widening shift.
+    movi    v16.2d, #0
+    cmgt    v30.4s, v1.4s, v16.4s        // -> cmgt v30.4s, v1.4s, #0
+    movi    v16.4s, #0x7f, msl #16
+    movi    v17.2d, #0
+    cmge    v29.4s, v17.4s, v1.4s        // -> cmle v29.4s, v1.4s, #0
+    dup     v17.4s, w2
+    movi    v18.2d, #0
+    cmeq    v28.4s, v1.4s, v18.4s        // -> cmeq v28.4s, v1.4s, #0
+    mov     v18.16b, v2.16b
+    movi    v19.2d, #0
+    fcmeq   v27.4s, v1.4s, v19.4s        // -> fcmeq v27.4s, v1.4s, #0.0
+    sshll   v19.8h, v2.8b, #0
+
     // Negatives (no finding):
+    // N0) A write that keeps part of the zero reads it: an ORR
+    //     immediate, a lane insert, a widening shift of itself.
+    movi    v20.2d, #0
+    cmgt    v26.4s, v1.4s, v20.4s
+    orr     v20.4s, #1
+    movi    v21.2d, #0
+    cmgt    v25.4s, v1.4s, v21.4s
+    mov     v21.s[1], w2
+    movi    v22.2d, #0
+    cmgt    v24.4s, v1.4s, v22.4s
+    sshll   v22.8h, v22.8b, #0
+
     // N1) MVNI materializes all-ones, not zero.
     mvni    v16.4s, #0
     cmeq    v16.4s, v16.4s, v0.4s

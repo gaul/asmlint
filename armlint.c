@@ -5509,6 +5509,18 @@ static int arm64_vreg_num(unsigned reg)
     return -1;
 }
 
+// AdvSIMD modified immediate that replaces its destination: MOVI,
+// MVNI and the vector FMOV. ORR and BIC share the class under the odd
+// cmode values below 12 and keep the bits they do not set or clear.
+static bool is_vector_imm_move(uint32_t op)
+{
+    if ((op & 0x9FF80C00u) != 0x0F000400u) {
+        return false;
+    }
+    unsigned cmode = (op >> 12) & 0xFu;
+    return (cmode & 1u) == 0 || cmode >= 12u;
+}
+
 // True for instruction classes whose vector-register DESTINATION is a
 // full pure overwrite. The FP world inverts the GPR arbiter's default:
 // where GPR read-modify-writers are two enumerable encodings (MOVK,
@@ -5530,6 +5542,15 @@ static int arm64_vreg_num(unsigned reg)
 //     as a read of Ra and stops the scan anyway).
 //   - SIMD&FP loads: unsigned-offset, the other addressing modes,
 //     the literal form, and LDP. Loads replace the register.
+//   - Four vector forms that write every bit of the destination from
+//     their sources alone (a 64-bit arrangement clears the top half),
+//     the ones that end a zeroed register's life in SpiderMonkey's
+//     wasm code: MOVI/MVNI and the vector FMOV immediate, but not the
+//     ORR/BIC immediates of the same class, which modify; DUP from a
+//     general register or an element; the vector ORR, whose alias is
+//     the vector MOV; and SSHLL/USHLL with their upper-half forms. A
+//     source that is the destination arrives as a read of it and
+//     stops the scan, as for the scalar classes.
 static bool insn_overwrites_vreg_dest(uint32_t op)
 {
     if ((op & 0x5F200000u) == 0x1E200000u) {
@@ -5550,6 +5571,19 @@ static bool insn_overwrites_vreg_dest(uint32_t op)
     if ((op & 0x3A000000u) == 0x28000000u && (op & (1u << 26)) != 0) {
         return true;    // SIMD&FP LDP/STP (all addressing modes)
     }
+    if (is_vector_imm_move(op)) {
+        return true;    // MOVI/MVNI/FMOV, vector immediate
+    }
+    if ((op & 0xBFE0FC00u) == 0x0E000C00u
+            || (op & 0xBFE0FC00u) == 0x0E000400u) {
+        return true;    // DUP Vd.T, Rn / DUP Vd.T, Vn.Ts[i]
+    }
+    if ((op & 0xBFE0FC00u) == 0x0EA01C00u) {
+        return true;    // ORR Vd.T, Vn.T, Vm.T (MOV when Vn is Vm)
+    }
+    if ((op & 0x9F80FC00u) == 0x0F00A400u) {
+        return true;    // SSHLL/USHLL(2); immh 0 is a MOVI of this class
+    }
     return false;
 }
 
@@ -5563,6 +5597,13 @@ static void insn_vreg_access(const cs_insn *insn, int reg,
     *reads = false;
     *writes = false;
     uint32_t op = insn->size == 4 ? insn_word(insn) : 0;
+    // An immediate move has no register source, so its encoding
+    // settles the access: Capstone 5 marks the destination of MVNI
+    // and of the vector FMOV as read and written, MOVI's as written.
+    if (is_vector_imm_move(op)) {
+        *writes = (int)(op & 0x1Fu) == reg;
+        return;
+    }
     const cs_detail *detail = insn->detail;
     if (detail == NULL) {
         *reads = true;

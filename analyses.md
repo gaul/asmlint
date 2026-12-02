@@ -1456,13 +1456,31 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   writes a *different* register (`movi v0.2d, #0 ; fcmgt v31.4s,
   v0.4s, v1.4s`) defers through the forward vector-register liveness
   scan and reports once the zero is overwritten before any read. That
-  scan takes only scalar and load writes as overwrites (a write through
-  a vector arrangement counts as a read as well), so it under-reports.
+  scan takes a written vector operand as read too unless the writer is
+  on its list of full overwrites, because vector writers that keep
+  part of the register are everywhere (accumulators, lane inserts,
+  bitwise selects, the ORR/BIC immediates, the narrowing `*2` forms).
+  The list is the scalar FP classes, the SIMD&FP loads, and four
+  vector forms: `MOVI`/`MVNI` and the vector `FMOV` immediate, `DUP`,
+  the vector `ORR` (`MOV`), and `SSHLL`/`USHLL`. An immediate move's
+  access is read off its encoding, since Capstone 5 marks the
+  destination of `MVNI` and of the vector `FMOV` as read.
 * **Corpus, 2026-12-02**, the deferred tier: SpiderMonkey's wasm code
   for JetStream 3 gains **484** (483 -> 967), its SIMD code zeroing
   a scratch register in front of each compare. Nothing changes in
   its Ion and Baseline code, the code V8 ran for JetStream 3, clang,
   librustc_driver or Firefox's libxul.
+* **Corpus, 2026-12-02**, the four vector forms: of that code's 1,595
+  deferrals 484 proved, 842 stopped at a write the scan did not list
+  (`movi` 579, `dup vN.4s, wN` 116, `mov vN.16b, vM.16b` 83, `sshll`
+  64), 183 ran out the window, 65 met a branch and 21 a read. With
+  the four listed every one of the 842 proves: 967 -> **1,809**. No
+  other corpus has more than one such deferral, and no other count
+  moves. Verified by `test_vreg_overwrite_forms`, the fixture's cases
+  9 and N0, and `tools/rwfuzz`'s fp shape 5, whose tail now ends the
+  zero with each listed form and with four that keep part of it; a
+  mutant that takes the ORR/BIC immediates as overwrites fails it, as
+  does one that takes every AdvSIMD write.
 * The producer's arrangement is irrelevant: any zeroing `MOVI` clears all
   128 bits (a 64-bit form zeros the upper half too), so `movi v3.8b, #0`
   feeds a `.16b` compare as well as a matching `.4s` zero does. Only a
@@ -4120,7 +4138,8 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   dependent pairs of this shape, 71 have the in-place destination and
   35 do not -- and none of the 35 commit, because that scan treats a
   written vector operand as also read unless the writer is on the
-  pure-overwrite whitelist (loads and scalar FP), so a following
+  pure-overwrite whitelist (loads and scalar FP then; four vector
+  forms since, see the MOVI + vector compare fold), so a following
   vector op merely fails to prove the temp dead. False negatives only.
 * **The side-entry gate is load-bearing here, not a formality.** 19 of
   those 71 pairs are suppressed because the consumer is a direct

@@ -15258,6 +15258,139 @@ static void test_deferral_slots(void)
     }
 }
 
+static void test_vreg_overwrite_forms(void)
+{
+    static const char *const V =
+        "MOVI #0 + vector compare foldable to compare-with-zero";
+    char detail[ARMLINT_FINDING_DETAIL_LEN];
+    const struct {
+        const char *name;
+        uint32_t words[4];
+        size_t n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; movi v0.4s, #1: a
+        // MOVI ends the zero
+        { V, { 0x6F00E400u, 0x4EA03423u, 0x4F000420u }, 3, 1,
+          "-> cmgt v3.4s, v1.4s, #0" },
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; movi v0.2d,
+        // #0xff00ff00ff00ff00
+        { V, { 0x6F00E400u, 0x4EA03423u, 0x6F05E540u }, 3, 1,
+          "-> cmgt v3.4s, v1.4s, #0" },
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; movi v0.8b, #7: a
+        // 64-bit arrangement clears the top half
+        { V, { 0x6F00E400u, 0x4EA03423u, 0x0F00E4E0u }, 3, 1,
+          "-> cmgt v3.4s, v1.4s, #0" },
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; movi v0.4s, #0x7f,
+        // msl #16
+        { V, { 0x6F00E400u, 0x4EA03423u, 0x4F03D7E0u }, 3, 1,
+          "-> cmgt v3.4s, v1.4s, #0" },
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; movi v0.8h, #1,
+        // lsl #8: cmode 1010
+        { V, { 0x6F00E400u, 0x4EA03423u, 0x4F00A420u }, 3, 1,
+          "-> cmgt v3.4s, v1.4s, #0" },
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; mvni v0.4s, #1,
+        // lsl #8
+        { V, { 0x6F00E400u, 0x4EA03423u, 0x6F002420u }, 3, 1,
+          "-> cmgt v3.4s, v1.4s, #0" },
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; mvni v0.8h, #1
+        { V, { 0x6F00E400u, 0x4EA03423u, 0x6F008420u }, 3, 1,
+          "-> cmgt v3.4s, v1.4s, #0" },
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; fmov v0.4s, #1.0:
+        // the vector FMOV immediate
+        { V, { 0x6F00E400u, 0x4EA03423u, 0x4F03F600u }, 3, 1,
+          "-> cmgt v3.4s, v1.4s, #0" },
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; dup v0.4s, w2
+        { V, { 0x6F00E400u, 0x4EA03423u, 0x4E040C40u }, 3, 1,
+          "-> cmgt v3.4s, v1.4s, #0" },
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; dup v0.2d, x2
+        { V, { 0x6F00E400u, 0x4EA03423u, 0x4E080C40u }, 3, 1,
+          "-> cmgt v3.4s, v1.4s, #0" },
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; dup v0.8h, v2.h[3]
+        { V, { 0x6F00E400u, 0x4EA03423u, 0x4E0E0440u }, 3, 1,
+          "-> cmgt v3.4s, v1.4s, #0" },
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; mov v0.16b, v2.16b
+        { V, { 0x6F00E400u, 0x4EA03423u, 0x4EA21C40u }, 3, 1,
+          "-> cmgt v3.4s, v1.4s, #0" },
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; mov v0.8b, v2.8b
+        { V, { 0x6F00E400u, 0x4EA03423u, 0x0EA21C40u }, 3, 1,
+          "-> cmgt v3.4s, v1.4s, #0" },
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; orr v0.16b,
+        // v2.16b, v4.16b
+        { V, { 0x6F00E400u, 0x4EA03423u, 0x4EA41C40u }, 3, 1,
+          "-> cmgt v3.4s, v1.4s, #0" },
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; sshll v0.8h,
+        // v2.8b, #0
+        { V, { 0x6F00E400u, 0x4EA03423u, 0x0F08A440u }, 3, 1,
+          "-> cmgt v3.4s, v1.4s, #0" },
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; ushll v0.2d,
+        // v2.2s, #5
+        { V, { 0x6F00E400u, 0x4EA03423u, 0x2F25A440u }, 3, 1,
+          "-> cmgt v3.4s, v1.4s, #0" },
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; sshll2 v0.4s,
+        // v2.8h, #3: the upper-half form still writes all of v0
+        { V, { 0x6F00E400u, 0x4EA03423u, 0x4F13A440u }, 3, 1,
+          "-> cmgt v3.4s, v1.4s, #0" },
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; orr v0.4s, #1: the
+        // ORR immediate keeps the other bits
+        { V, { 0x6F00E400u, 0x4EA03423u, 0x4F001420u }, 3, 0, NULL },
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; orr v0.8h, #1, lsl
+        // #8
+        { V, { 0x6F00E400u, 0x4EA03423u, 0x4F00B420u }, 3, 0, NULL },
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; bic v0.4s, #1
+        { V, { 0x6F00E400u, 0x4EA03423u, 0x6F001420u }, 3, 0, NULL },
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; bic v0.8h, #1
+        { V, { 0x6F00E400u, 0x4EA03423u, 0x6F009420u }, 3, 0, NULL },
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; mov v0.s[1], w2: a
+        // lane insert
+        { V, { 0x6F00E400u, 0x4EA03423u, 0x4E0C1C40u }, 3, 0, NULL },
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; mov v0.s[1],
+        // v2.s[0]
+        { V, { 0x6F00E400u, 0x4EA03423u, 0x6E0C0440u }, 3, 0, NULL },
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; mov v0.16b,
+        // v0.16b: a copy of itself
+        { V, { 0x6F00E400u, 0x4EA03423u, 0x4EA01C00u }, 3, 0, NULL },
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; orr v0.16b,
+        // v2.16b, v0.16b
+        { V, { 0x6F00E400u, 0x4EA03423u, 0x4EA01C40u }, 3, 0, NULL },
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; dup v0.4s, v0.s[1]
+        { V, { 0x6F00E400u, 0x4EA03423u, 0x4E0C0400u }, 3, 0, NULL },
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; sshll v0.8h,
+        // v0.8b, #0
+        { V, { 0x6F00E400u, 0x4EA03423u, 0x0F08A400u }, 3, 0, NULL },
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; xtn2 v0.16b,
+        // v2.8h: a narrowing into the top half
+        { V, { 0x6F00E400u, 0x4EA03423u, 0x4E212840u }, 3, 0, NULL },
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; bsl v0.16b,
+        // v2.16b, v4.16b
+        { V, { 0x6F00E400u, 0x4EA03423u, 0x6E641C40u }, 3, 0, NULL },
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; sli v0.4s, v2.4s,
+        // #3
+        { V, { 0x6F00E400u, 0x4EA03423u, 0x6F235440u }, 3, 0, NULL },
+        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; and v0.16b,
+        // v2.16b, v4.16b: a full write, but not a listed one
+        { V, { 0x6F00E400u, 0x4EA03423u, 0x4E241C40u }, 3, 0, NULL },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint8_t code[16];
+        for (size_t k = 0; k < cases[i].n; k++) {
+            write_le32(&code[4 * k], cases[i].words[k]);
+        }
+        detail[0] = '\0';
+        int got = run_named_buffer_check(code, cases[i].n * 4u,
+                                         cases[i].name, detail,
+                                         sizeof(detail));
+        if (got != cases[i].expect
+                || (cases[i].detail != NULL
+                    && strcmp(detail, cases[i].detail) != 0)) {
+            fprintf(stderr, "test_vreg_overwrite_forms case %zu: %d findings, "
+                    "detail \"%s\"\n", i, got, detail);
+            assert(0);
+        }
+    }
+}
+
 static void test_index_offset_fold(void)
 {
     const char *name = "index shift + ADD + register-offset LDR/STR "
@@ -22424,6 +22557,7 @@ int main(void)
     test_fmov_str_fold();
     test_simd_cmp_zero_deferred();
     test_deferral_slots();
+    test_vreg_overwrite_forms();
     test_index_offset_fold();
     test_ldr_sext_fold();
     test_add_ldr_imm_offset();

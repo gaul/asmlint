@@ -2430,7 +2430,8 @@ bool check_sha3_fold(armlint_state *state, const cs_insn *insn,
 // pervasive (accumulators, lane inserts, bitwise selects, the vector
 // ORR/BIC immediates), a written vector operand is treated as also
 // read unless its class is on the pure-overwrite whitelist (scalar FP
-// data processing, FP 3-source, SIMD&FP loads) -- unlisted writers
+// data processing, FP 3-source, SIMD&FP loads, and the vector
+// MOVI/MVNI/FMOV immediates, DUP, ORR and SSHLL/USHLL) -- unlisted writers
 // merely fail to commit, keeping all error in the false-negative
 // direction. Used by the FMUL + FNEG fold's fresh-destination
 // consumer; unlocks the MOVI + vector-compare fresh destination, the

@@ -2900,9 +2900,12 @@ static void plant_fp_at(unsigned shape)
         unsigned j = rr(6);
         bool left = rr(2) == 0;
         // The compare writes the zero's register, or one time in
-        // three another, and then the zero is mostly ended by a load
-        // (a write the vector liveness scan takes as one) and now and
-        // then read again first.
+        // three another, and then the zero is mostly ended by a write
+        // the vector liveness scan takes as one -- a load, a MOVI, a
+        // DUP, a vector MOV, a widening shift -- and now and then read
+        // again first, or met by a write that keeps some of it: an
+        // ORR or BIC immediate, a lane insert, a narrowing into the
+        // top half, a widening shift of itself.
         unsigned to = rr(3) == 0 ? c : a;
         push_text("movi v%u.2d, #0", a);
         if (left) {
@@ -2914,8 +2917,50 @@ static void plant_fp_at(unsigned shape)
             if (rr(6) == 0) {
                 push_text("orr v%u.16b, v%u.16b, v%u.16b", b, b, a);
             }
-            if (rr(8) != 0) {
+            switch (rr(16)) {
+            case 0:
+                break;
+            case 1:
+                push_text("movi v%u.4s, #%u", a, 1u + rr(255));
+                break;
+            case 2:
+                push_text("mvni v%u.4s, #%u, msl #8", a, rr(256));
+                break;
+            case 3:
+                push_text("movi v%u.2d, #0xff00ff00ff00ff", a);
+                break;
+            case 4:
+                push_text("dup v%u.4s, w%u", a, rr(8));
+                break;
+            case 5:
+                push_text("dup v%u.2d, v%u.d[%u]", a, b, rr(2));
+                break;
+            case 6:
+                push_text("mov v%u.16b, v%u.16b", a, b);
+                break;
+            case 7:
+                if (rr(2) == 0) {
+                    push_text("sshll v%u.8h, v%u.8b, #%u", a, b, rr(8));
+                } else {
+                    push_text("ushll2 v%u.8h, v%u.16b, #%u", a, b, rr(8));
+                }
+                break;
+            case 8:
+                push_text("%s v%u.4s, #%u", rr(2) == 0 ? "orr" : "bic", a,
+                          1u + rr(255));
+                break;
+            case 9:
+                push_text("mov v%u.s[%u], w%u", a, rr(4), rr(8));
+                break;
+            case 10:
+                push_text("xtn2 v%u.16b, v%u.8h", a, b);
+                break;
+            case 11:
+                push_text("ushll v%u.8h, v%u.8b, #%u", a, a, rr(8));
+                break;
+            default:
                 push_text("ldr q%u, [x28, #%u]", a, 16u * rr(8));
+                break;
             }
         }
         break;
@@ -4889,15 +4934,15 @@ static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
     50, 126, 138, 50, 50, 169, 50, 50, 50, 50, 50, 129, 56,
     // mem 0..21
-    52, 200, 200, 63, 76, 74, 200, 50, 63, 154, 64, 134,
+    52, 200, 200, 63, 76, 74, 200, 50, 63, 153, 64, 134,
     200, 85, 50, 50, 53, 72, 61, 200, 65, 56,
     // arith 0..41
-    200, 200, 121, 119, 200, 173, 147, 57, 83, 200, 200, 200,
+    200, 200, 120, 119, 200, 173, 147, 57, 83, 200, 200, 200,
     120, 200, 50, 200, 200, 129, 200, 200, 176, 199, 146, 50,
-    135, 50, 122, 50, 53, 156, 51, 50, 122, 50, 66, 61,
+    135, 50, 122, 50, 53, 157, 51, 50, 122, 50, 66, 61,
     64, 50, 50, 54, 132, 50,
     // fp 0..11
-    74, 90, 50, 57, 54, 52, 150, 75, 50, 50, 57, 108,
+    74, 90, 50, 57, 54, 54, 149, 75, 50, 50, 57, 108,
     // lse 0..2
     50, 50, 50,
     // frame 0..3
