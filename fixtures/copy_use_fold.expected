@@ -1,0 +1,61 @@
+register copy + CBZ/TBZ foldable to a branch on the source at offset: 0x0 <_main>: -> cbnz w3, 0xc (drop mov w9, w3) (2 instructions)
+  mov w9, w3
+  cbnz w9, #0xc
+
+register write overwritten unread at offset: 0x8 <_main+0x8>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #1
+  mov x9, #2
+
+register write overwritten unread at offset: 0xc <_main+0xc>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #2
+  mov w9, w3
+
+register copy + CBZ/TBZ foldable to a branch on the source at offset: 0x10 <_main+0x10>: -> cbz w3, 0x1c (drop mov w9, w3) (2 instructions)
+  mov w9, w3
+  cbz x9, #0x1c
+
+register write overwritten unread at offset: 0x18 <_main+0x18>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #3
+  mov x9, #4
+
+register write overwritten unread at offset: 0x1c <_main+0x1c>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #4
+  mov x9, x3
+
+register copy + CBZ/TBZ foldable to a branch on the source at offset: 0x20 <_main+0x20>: -> tbnz x3, #40, 0x2c (drop mov x9, x3) (2 instructions)
+  mov x9, x3
+  tbnz x9, #0x28, #0x2c
+
+register write overwritten unread at offset: 0x28 <_main+0x28>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #5
+  mov x9, #6
+
+register write overwritten unread at offset: 0x2c <_main+0x2c>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #6
+  mov w9, w3
+
+register write overwritten unread at offset: 0x44 <_main+0x44>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #8
+  mov w9, w3
+
+register write overwritten unread at offset: 0x54 <_main+0x54>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #9
+  mov w9, w3
+
+conditional branch that is always taken at offset: 0x5c <_main+0x5c>: -> b 0x64; always taken: bit 40 of x9 is 0 (known 0x4 bytes back) (1 instructions)
+  mov w9, w3
+  tbz x9, #0x28, #0x64
+
+register write overwritten unread at offset: 0x60 <_main+0x60>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #0xa
+  mov x9, #0xb
+
+Optimization opportunities by type:
+       9  register write overwritten unread
+       3  register copy + CBZ/TBZ foldable to a branch on the source
+       1  conditional branch that is always taken
+
+Optimization opportunities by function:
+      13  _main
+
+13 optimization opportunities in 27 instructions

@@ -5441,6 +5441,39 @@ there, so they would want the pool bit alone.
   it must refuse (off a byte boundary, an odd width, a sign from
   above the loaded bits).
 
+## register copy + CBZ/TBZ foldable to a branch on the source
+
+* A register is copied and the copy's only use is the zero or bit
+  test in the next instruction. The branch can test the source:
+  * `mov w1, w3 ; cbnz w1, L` -> `cbnz w3, L`
+  * `mov x9, x3 ; tbnz x9, #40, L` -> `tbnz x3, #40, L`
+* The copy is `MOV Wt, Ws` or `MOV Xt, Xs` between two different
+  registers, neither ZR. A `W` copy cleared the top half, so an
+  `X`-form `CBZ`/`CBNZ` of it is a `W`-form test of the source
+  (`mov w9, w3 ; cbz x9, L` -> `cbz w3, L`), and a `TBZ`/`TBNZ` folds
+  only for a bit below 32: a higher bit of the copy is a constant
+  zero, a decided branch and another check's finding.
+* Soundness. The copy is deleted, so it must be dead on both edges of
+  the branch. The target is proved first, by the walk the forward
+  scan uses when it meets a branch; then the finding defers through
+  the forward register-liveness scan for the fall-through.
+* **Where it comes from.** A register allocator that gives a value a
+  second home for a test and then abandons it, or a lowering that
+  materializes an operand into a fixed scratch register before every
+  compare-and-branch. A copy that is still wanted on either edge
+  stays, and most are: of the adjacent pairs in SpiderMonkey's Ion
+  code two in three are read again at the target.
+* **Corpus, 2026-12-02.** SpiderMonkey's Ion code for JetStream 3:
+  **2,140**. Its wasm code 644, clang 38, librustc_driver 22, the
+  code V8 ran for JetStream 3 17, Firefox's libxul 13. In the wasm
+  code the new deferred findings displace 252 of other checks' from
+  the single deferral slot (MOV chain + register-offset 128, LDR +
+  MOV 84, MOV #0 39), so the net there is 392; nothing else moves in
+  Ion.
+* **Verification.** `test_copy_branch_fold`,
+  `fixtures/copy_use_fold.s`, and `tools/rwfuzz`'s arith shape 40,
+  whose copies are read past the branch about half the time.
+
 ## LDR + MOV of the loaded value foldable into the load
 
 * An integer load whose value a register copy moves elsewhere, the

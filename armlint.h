@@ -3045,6 +3045,21 @@ bool check_ldr_sext_fold(armlint_state *state, const cs_insn *insn,
 bool check_load_narrow(armlint_state *state, const cs_insn *insn,
                        size_t offset, armlint_finding *out);
 
+// Detect a register copy whose only use is the adjacent instruction,
+// which can read the copy's source instead:
+//   mov w1, w3 ; cbnz w1, L       -> cbnz w3, L
+//   mov x1, x3 ; tbz x1, #40, L   -> tbz x3, #40, L
+// The copy is MOV Wt, Ws or MOV Xt, Xs between two different
+// registers, neither ZR. A W copy cleared the top half, so an X-form
+// CBZ/CBNZ of it becomes a W-form test of the source, and a TBZ/TBNZ
+// folds only for a bit below 32 (a higher bit of the copy is a
+// constant zero). The copy is deleted, so it must be dead on both
+// edges: at the branch's target (reg_dead_at_target) before anything
+// is reported, and on the fall-through through the forward
+// register-liveness scan.
+bool check_copy_use_fold(armlint_state *state, const cs_insn *insn,
+                         size_t offset, armlint_finding *out);
+
 // Detect an X-form ADD-immediate (non-S-variant) immediately followed
 // by an unsigned-offset LDR or STR whose base register equals Rd of
 // the ADD. The pair folds to a single immediate-offset access,

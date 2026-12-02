@@ -14818,6 +14818,80 @@ static void test_sext_lsl_sbfiz(void)
     }
 }
 
+static void test_copy_branch_fold(void)
+{
+    static const char *const C =
+        "register copy + CBZ/TBZ foldable to a branch on the source";
+    char detail[ARMLINT_FINDING_DETAIL_LEN];
+    const struct {
+        const char *name;
+        uint32_t words[6];
+        size_t n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // mov w9, w3 ; cbnz w9, 1f; mov x9, #0xd1ed ; ret ; 1: mov x9,
+        // #0xd1ed ; ret: Ion's copy before a test
+        { C, { 0x2A0303E9u, 0x35000069u, 0xD29A3DA9u, 0xD65F03C0u, 0xD29A3DA9u, 0xD65F03C0u }, 6, 1,
+          "-> cbnz w3, 0x10 (drop mov w9, w3)" },
+        // mov x9, x3 ; cbz x9, 1f; mov x9, #0xd1ed ; ret ; 1: mov x9,
+        // #0xd1ed ; ret
+        { C, { 0xAA0303E9u, 0xB4000069u, 0xD29A3DA9u, 0xD65F03C0u, 0xD29A3DA9u, 0xD65F03C0u }, 6, 1,
+          "-> cbz x3, 0x10 (drop mov x9, x3)" },
+        // mov w9, w3 ; cbz x9, 1f; mov x9, #0xd1ed ; ret ; 1: mov x9,
+        // #0xd1ed ; ret: the W copy cleared the top half
+        { C, { 0x2A0303E9u, 0xB4000069u, 0xD29A3DA9u, 0xD65F03C0u, 0xD29A3DA9u, 0xD65F03C0u }, 6, 1,
+          "-> cbz w3, 0x10 (drop mov w9, w3)" },
+        // mov x9, x3 ; cbz w9, 1f; mov x9, #0xd1ed ; ret ; 1: mov x9,
+        // #0xd1ed ; ret
+        { C, { 0xAA0303E9u, 0x34000069u, 0xD29A3DA9u, 0xD65F03C0u, 0xD29A3DA9u, 0xD65F03C0u }, 6, 1,
+          "-> cbz w3, 0x10 (drop mov x9, x3)" },
+        // mov x9, x3 ; tbnz x9, #40, 1f; mov x9, #0xd1ed ; ret ; 1: mov
+        // x9, #0xd1ed ; ret
+        { C, { 0xAA0303E9u, 0xB7400069u, 0xD29A3DA9u, 0xD65F03C0u, 0xD29A3DA9u, 0xD65F03C0u }, 6, 1,
+          "-> tbnz x3, #40, 0x10 (drop mov x9, x3)" },
+        // mov w9, w3 ; tbz w9, #5, 1f; mov x9, #0xd1ed ; ret ; 1: mov
+        // x9, #0xd1ed ; ret
+        { C, { 0x2A0303E9u, 0x36280069u, 0xD29A3DA9u, 0xD65F03C0u, 0xD29A3DA9u, 0xD65F03C0u }, 6, 1,
+          "-> tbz w3, #5, 0x10 (drop mov w9, w3)" },
+        // mov w9, w3 ; tbz x9, #40, 1f; mov x9, #0xd1ed ; ret ; 1: mov
+        // x9, #0xd1ed ; ret: bit 40 of a W copy is a constant
+        { C, { 0x2A0303E9u, 0xB6400069u, 0xD29A3DA9u, 0xD65F03C0u, 0xD29A3DA9u, 0xD65F03C0u }, 6, 0, NULL },
+        // mov w9, w3 ; cbnz w9, 1f ; mov x9, #0xd1ed ; ret ; 1: add x2,
+        // x2, x9 ; ret: the copy is read at the target
+        { C, { 0x2A0303E9u, 0x35000069u, 0xD29A3DA9u, 0xD65F03C0u, 0x8B090042u, 0xD65F03C0u }, 6, 0, NULL },
+        // mov w9, w3 ; cbnz w9, 1f ; add x2, x2, x9 ; ret ; 1: mov x9,
+        // #0xd1ed ; ret: the copy is read on the fall-through
+        { C, { 0x2A0303E9u, 0x35000069u, 0x8B090042u, 0xD65F03C0u, 0xD29A3DA9u, 0xD65F03C0u }, 6, 0, NULL },
+        // mov w9, w3 ; cbnz w4, 1f; mov x9, #0xd1ed ; ret ; 1: mov x9,
+        // #0xd1ed ; ret: the branch tests another register
+        { C, { 0x2A0303E9u, 0x35000064u, 0xD29A3DA9u, 0xD65F03C0u, 0xD29A3DA9u, 0xD65F03C0u }, 6, 0, NULL },
+        // mov w9, wzr ; cbnz w9, 1f; mov x9, #0xd1ed ; ret ; 1: mov x9,
+        // #0xd1ed ; ret: a zero, not a copy
+        { C, { 0x2A1F03E9u, 0x35000069u, 0xD29A3DA9u, 0xD65F03C0u, 0xD29A3DA9u, 0xD65F03C0u }, 6, 0, NULL },
+        // mov w9, w9 ; cbnz w9, 1f; mov x9, #0xd1ed ; ret ; 1: mov x9,
+        // #0xd1ed ; ret: a zero-extend in place
+        { C, { 0x2A0903E9u, 0x35000069u, 0xD29A3DA9u, 0xD65F03C0u, 0xD29A3DA9u, 0xD65F03C0u }, 6, 0, NULL },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint8_t code[24];
+        for (size_t k = 0; k < cases[i].n; k++) {
+            write_le32(&code[4 * k], cases[i].words[k]);
+        }
+        detail[0] = '\0';
+        int got = run_named_buffer_check(code, cases[i].n * 4u,
+                                         cases[i].name, detail,
+                                         sizeof(detail));
+        if (got != cases[i].expect
+                || (cases[i].detail != NULL
+                    && strcmp(detail, cases[i].detail) != 0)) {
+            fprintf(stderr, "test_copy_branch_fold case %zu: %d findings, "
+                    "detail \"%s\"\n", i, got, detail);
+            assert(0);
+        }
+    }
+}
+
 static void test_index_offset_fold(void)
 {
     const char *name = "index shift + ADD + register-offset LDR/STR "
@@ -21978,6 +22052,7 @@ int main(void)
     test_extend_cmp_zext_fold();
     test_lsl_fold_compare();
     test_sext_lsl_sbfiz();
+    test_copy_branch_fold();
     test_index_offset_fold();
     test_ldr_sext_fold();
     test_add_ldr_imm_offset();

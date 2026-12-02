@@ -1,0 +1,47 @@
+// Integration fixture for check_copy_use_fold.
+
+    .text
+    .globl  _main
+    .p2align 2
+_main:
+    // Positives: a copy tested and then dead on both edges.
+    // 1) As SpiderMonkey's Ion leaves it.
+    mov     w9, w3
+    cbnz    w9, 1f                  // -> cbnz w3
+    mov     x9, #1
+1:  mov     x9, #2
+
+    // 2) An X-form test of a W copy is a W-form test of the source.
+    mov     w9, w3
+    cbz     x9, 2f                  // -> cbz w3
+    mov     x9, #3
+2:  mov     x9, #4
+
+    // 3) A bit test.
+    mov     x9, x3
+    tbnz    x9, #40, 3f             // -> tbnz x3, #40
+    mov     x9, #5
+3:  mov     x9, #6
+
+    // Negatives:
+    // N1) The copy is read at the target.
+    mov     w9, w3
+    cbnz    w9, 4f
+    mov     x9, #7
+    b       5f
+4:  add     x2, x2, x9
+5:  mov     x9, #8
+
+    // N2) The copy is read on the fall-through.
+    mov     w9, w3
+    cbnz    w9, 6f
+    add     x2, x2, x9
+6:  mov     x9, #9
+
+    // N3) Bit 40 of a W copy is a constant zero.
+    mov     w9, w3
+    tbz     x9, #40, 7f
+    mov     x9, #10
+7:  mov     x9, #11
+
+    ret

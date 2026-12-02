@@ -1210,6 +1210,16 @@ struct armlint_state {
     size_t nrl_offset;
     char nrl_disasm[ARMLINT_FINDING_LINE_LEN];
 
+    // A register copy (MOV Wt, Ws or MOV Xt, Xs) awaiting the adjacent
+    // instruction that only tests or stores the copy
+    // (check_copy_use_fold).
+    bool cpy_active;
+    bool cpy_is_64bit;
+    unsigned cpy_rd;
+    unsigned cpy_rs;
+    size_t cpy_offset;
+    char cpy_disasm[ARMLINT_FINDING_LINE_LEN];
+
     bool lsx_active;
     bool lsx_signed;
     unsigned lsx_size;
@@ -2652,6 +2662,7 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     state->ext_pending = false;
     state->sxl_pending = false;
     state->ixo_stage = 0;
+    state->cpy_active = false;
     state->lsx_active = false;
     state->nrl_active = false;
     state->lcf_active = false;
@@ -26544,6 +26555,86 @@ bool check_load_narrow(armlint_state *state, const cs_insn *insn,
     return produced;
 }
 
+// === register copy + its one use -> the use on the source ===
+//
+// A copy made only to be tested:
+//   mov w1, w3 ; cbnz w1, L   -> cbnz w3, L
+// The branch reads the source instead and the copy goes, when the
+// copy is dead both at the target and on the fall-through.
+bool check_copy_use_fold(armlint_state *state, const cs_insn *insn,
+                         size_t offset, armlint_finding *out)
+{
+    if (insn->size != 4) {
+        state->cpy_active = false;
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+
+    if (state->cpy_active) {
+        state->cpy_active = false;
+        unsigned t = state->cpy_rd;
+        bool is_cb = (op & 0x7E000000u) == 0x34000000u;
+        bool is_tb = (op & 0x7E000000u) == 0x36000000u;
+        int64_t target;
+        bool conditional;
+        if ((is_cb || is_tb) && (op & 0x1Fu) == t
+                && direct_branch_target(op, offset, &target, &conditional)) {
+            unsigned sf = (op >> 31) & 1u;
+            unsigned bit = (sf << 5) | ((op >> 19) & 0x1Fu);
+            bool nz = ((op >> 24) & 1u) != 0;
+            // A W copy cleared the top half, so an X-form zero test of
+            // it is a W-form test of the source, and a test of one of
+            // its low 32 bits is the same bit of the source. A bit
+            // above them is a constant, which is another check's.
+            bool ok = is_cb || state->cpy_is_64bit || bit < 32u;
+            if (ok && reg_dead_at_target(state, target, t)) {
+                uint64_t target_addr = insn->address
+                    + (uint64_t)(target - (int64_t)offset);
+                out->name = "register copy + CBZ/TBZ foldable to a branch "
+                            "on the source";
+                out->start_offset = state->cpy_offset;
+                out->insn_count = 2;
+                clear_finding_strings(out);
+                if (is_cb) {
+                    snprintf(out->detail, sizeof(out->detail),
+                        "-> %s %c%u, 0x%" PRIx64 " (drop %s)",
+                        nz ? "cbnz" : "cbz",
+                        sf != 0 && state->cpy_is_64bit ? 'x' : 'w',
+                        state->cpy_rs, target_addr, state->cpy_disasm);
+                } else {
+                    snprintf(out->detail, sizeof(out->detail),
+                        "-> %s %c%u, #%u, 0x%" PRIx64 " (drop %s)",
+                        nz ? "tbnz" : "tbz", bit >= 32u ? 'x' : 'w',
+                        state->cpy_rs, bit, target_addr, state->cpy_disasm);
+                }
+                finding_rewrite_tail(out);
+                snprintf(out->lines[0], sizeof(out->lines[0]), "%s",
+                    state->cpy_disasm);
+                snprintf(out->lines[1], sizeof(out->lines[1]), "%s %s",
+                    insn->mnemonic, insn->op_str);
+                // Dead at the target; the scan settles the fall-through.
+                return defer_dead_mov(state, out, t);
+            }
+        }
+    }
+
+    // Open: MOV Rt, Rs between two different registers, neither ZR.
+    if ((op & 0x7FE0FFE0u) == 0x2A0003E0u) {
+        unsigned rd = op & 0x1Fu;
+        unsigned rs = (op >> 16) & 0x1Fu;
+        if (rd != 31 && rs != 31 && rd != rs) {
+            state->cpy_active = true;
+            state->cpy_is_64bit = ((op >> 31) & 1u) != 0;
+            state->cpy_rd = rd;
+            state->cpy_rs = rs;
+            state->cpy_offset = offset;
+            snprintf(state->cpy_disasm, sizeof(state->cpy_disasm), "%s %s",
+                insn->mnemonic, insn->op_str);
+        }
+    }
+    return false;
+}
+
 const armlint_check_fn armlint_check_registry[] = {
     armlint_advance_pending,
     armlint_advance_pending_dc,
@@ -26666,6 +26757,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_index_offset_fold,
     check_ldr_sext_fold,
     check_load_narrow,
+    check_copy_use_fold,
     check_add_ldr_imm_offset,
     check_add_ldr_str_multi_fold,
     check_add_stlr_fold,
