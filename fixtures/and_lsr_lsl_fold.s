@@ -47,7 +47,21 @@ _main:
     mov     w0, w0
     lsl     x0, x0, #2             // -> ubfiz x0, x0, #2, #32
 
+    // Sign extensions fold to SBFIZ.
+    sxtw    x0, w0
+    lsl     x0, x0, #8             // -> sbfiz x0, x0, #8, #32
+    sxtb    w0, w1
+    lsl     w0, w0, #3             // -> sbfiz w0, w1, #3, #8
+    // Only four bits of the halfword stay in the register.
+    sxth    x0, w1
+    lsl     x0, x0, #60            // -> sbfiz x0, x1, #60, #4
+
     // Negatives:
+    // N0) A W-form sign extension under an X-form shift: the extension
+    //     cleared the top half, where SBFIZ would carry the sign.
+    sxtb    w0, w1
+    lsl     x0, x0, #3
+
     // N1) LSR + LSL with unequal shifts: no single-instruction form.
     lsr     w0, w1, #4
     lsl     w0, w0, #6

@@ -745,6 +745,15 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
     .NET 7 idiom). The producer's result width must match the `lsl`
     and the emitted `ubfiz`, so a cross-width pair such as
     `uxtb w0, w1 ; lsl x0, x0, #4` is conservatively left unflagged.
+  * A *sign-extension* is the signed twin (reported as "sign-extend +
+    LSL foldable into SBFIZ"): `sxtb`/`sxth` (W or X) and `sxtw`,
+    whose result is the low field with every bit above it a copy of
+    the field's top bit, which is what `SBFIZ` leaves above the field
+    it inserts. Example: `sxtw x0, w0 ; lsl x0, x0, #8` -> `sbfiz x0,
+    x0, #8, #32`. The width is capped the same way: `sxth x9, w1 ;
+    lsl x9, x9, #60` keeps four bits. Here the widths must match for
+    a second reason: a `W`-form `sxtb` clears the top half, where an
+    `X`-form `sbfiz` would carry the sign into it.
   * `lsr wd, ws, #a ; lsl wd, wd, #a` (equal shifts) is a round-trip
     that clears the low `a` bits; equivalent to `and wd, ws, #~((1<<a)-1)`
     (the high mask is always a valid bitmask immediate). Example:
@@ -769,6 +778,10 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   independent load scheduled between; no gapped `AND`+`LSR` occurs there.
 * Fuse win (see the shift fold): two instructions become one, with the
   shift/mask off the critical path.
+* **Corpus, 2026-12-02**, the sign-extension arm: SpiderMonkey's
+  wasm code for JetStream 3 **511**, the code V8 ran for it 97,
+  Firefox's libxul 13, librustc_driver 2, clang 2; none in
+  SpiderMonkey's Ion and Baseline code. No other check's count moves.
 
 ## redundant zero-extension after a producer that already zeroed those bits
 

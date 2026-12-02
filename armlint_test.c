@@ -14760,6 +14760,64 @@ static void test_lsl_fold_compare(void)
     }
 }
 
+static void test_sext_lsl_sbfiz(void)
+{
+    static const char *const S =
+        "sign-extend + LSL foldable into SBFIZ";
+    char detail[ARMLINT_FINDING_DETAIL_LEN];
+    const struct {
+        const char *name;
+        uint32_t words[3];
+        size_t n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // sxtw x0, w0 ; lsl x0, x0, #8: SpiderMonkey's wasm code
+        { S, { 0x93407C00u, 0xD378DC00u }, 2, 1,
+          "-> sbfiz x0, x0, #8, #32" },
+        // sxtb w9, w1 ; lsl w9, w9, #3
+        { S, { 0x13001C29u, 0x531D7129u }, 2, 1,
+          "-> sbfiz w9, w1, #3, #8" },
+        // sxth x9, w1 ; lsl x9, x9, #60: only four bits of the field
+        // stay in the register
+        { S, { 0x93403C29u, 0xD3440D29u }, 2, 1,
+          "-> sbfiz x9, x1, #60, #4" },
+        // sxtw x9, w1 ; add x3, x3, #1 ; lsl x9, x9, #2: an unrelated
+        // instruction between
+        { S, { 0x93407C29u, 0x91000463u, 0xD37EF529u }, 3, 1,
+          "-> sbfiz x9, x1, #2, #32" },
+        // sxtb w9, w1 ; lsl x9, x9, #3: the W extension cleared the top
+        // half the X shift reads
+        { S, { 0x13001C29u, 0xD37DF129u }, 2, 0, NULL },
+        // sxtw x9, w1 ; lsl x3, x9, #3: the shift is not in place
+        { S, { 0x93407C29u, 0xD37DF123u }, 2, 0, NULL },
+        // sxtw x9, w1 ; add x3, x3, x9 ; lsl x9, x9, #2: the extension
+        // is read first
+        { S, { 0x93407C29u, 0x8B090063u, 0xD37EF529u }, 3, 0, NULL },
+        // sxtw x9, wzr ; lsl x9, x9, #2: a zero
+        { S, { 0x93407FE9u, 0xD37EF529u }, 2, 0, NULL },
+        // sxtw x9, w1 ; lsr x9, x9, #2: a right shift
+        { S, { 0x93407C29u, 0xD342FD29u }, 2, 0, NULL },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint8_t code[12];
+        for (size_t k = 0; k < cases[i].n; k++) {
+            write_le32(&code[4 * k], cases[i].words[k]);
+        }
+        detail[0] = '\0';
+        int got = run_named_buffer_check(code, cases[i].n * 4u,
+                                         cases[i].name, detail,
+                                         sizeof(detail));
+        if (got != cases[i].expect
+                || (cases[i].detail != NULL
+                    && strcmp(detail, cases[i].detail) != 0)) {
+            fprintf(stderr, "test_sext_lsl_sbfiz case %zu: %d findings, "
+                    "detail \"%s\"\n", i, got, detail);
+            assert(0);
+        }
+    }
+}
+
 static void test_index_offset_fold(void)
 {
     const char *name = "index shift + ADD + register-offset LDR/STR "
@@ -21919,6 +21977,7 @@ int main(void)
     test_load_narrow();
     test_extend_cmp_zext_fold();
     test_lsl_fold_compare();
+    test_sext_lsl_sbfiz();
     test_index_offset_fold();
     test_ldr_sext_fold();
     test_add_ldr_imm_offset();

@@ -1810,8 +1810,8 @@ static void push_chain(char w, unsigned r, uint64_t v)
     }
 }
 
-// arith's shapes: cases 0..30, its default (31), and 32..38.
-#define ARITH_SHAPES 39u
+// arith's shapes: cases 0..30, its default (31), and 32..39.
+#define ARITH_SHAPES 40u
 
 static void plant_arith_at(unsigned shape)
 {
@@ -2721,6 +2721,28 @@ static void plant_arith_at(unsigned shape)
         push_text("%s %c%u, %c%u", use[u], w, first ? a : c, w,
                   first ? c : a);
         push_text("cset w%u, %s", a, cc);
+        break;
+    }
+    case 39: {
+        // A sign extension and the LSL of its result in place: SBFIZ.
+        // The shift is now and then large enough to push the field's
+        // top out of the register, which narrows the field kept; one
+        // time in four an unrelated instruction sits between; and now
+        // and then the shift is the other width's, which is no fold.
+        static const struct { const char *text; bool x; } sx[] = {
+            { "sxtb w%u, w%u", false }, { "sxth w%u, w%u", false },
+            { "sxtb x%u, w%u", true }, { "sxth x%u, w%u", true },
+            { "sxtw x%u, w%u", true },
+        };
+        unsigned j = rr(5);
+        bool lx = rr(8) == 0 ? !sx[j].x : sx[j].x;
+        unsigned lw = lx ? 64u : 32u;
+        push_text(sx[j].text, a, rr(4) == 0 ? a : b);
+        if (rr(4) == 0) {
+            push_text("add %c%u, %c%u, #%u", w, c, w, c, 1u + rr(64));
+        }
+        push_text("lsl %c%u, %c%u, #%u", lx ? 'x' : 'w', a, lx ? 'x' : 'w',
+                  a, 1u + rr(lw - 1u));
         break;
     }
     default: {
@@ -4758,21 +4780,21 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 118, 130, 50, 50, 159, 50, 50, 50, 50, 50, 120, 53,
+    50, 120, 134, 50, 50, 164, 50, 50, 50, 50, 50, 118, 54,
     // mem 0..20
-    51, 200, 200, 53, 76, 72, 200, 50, 65, 148, 62, 128,
-    200, 72, 50, 50, 51, 71, 58, 200, 62,
-    // arith 0..38
-    200, 200, 115, 115, 200, 165, 141, 55, 82, 200, 200, 200,
-    115, 200, 50, 200, 200, 131, 200, 192, 172, 200, 137, 50,
-    129, 50, 114, 50, 50, 147, 50, 50, 116, 50, 63, 58,
-    64, 50, 50,
+    52, 200, 200, 58, 76, 73, 200, 50, 68, 146, 63, 129,
+    200, 75, 50, 50, 51, 70, 58, 200, 63,
+    // arith 0..39
+    200, 200, 115, 116, 200, 166, 141, 56, 84, 200, 200, 200,
+    118, 200, 50, 200, 200, 132, 200, 190, 182, 195, 137, 50,
+    128, 50, 115, 50, 51, 148, 50, 50, 119, 50, 64, 59,
+    65, 50, 50, 52,
     // fp 0..9
-    71, 86, 50, 113, 52, 50, 143, 71, 50, 50,
+    72, 86, 50, 114, 52, 50, 144, 72, 50, 50,
     // lse 0..2
     50, 50, 50,
     // frame 0..3
-    50, 50, 50, 53,
+    50, 50, 50, 54,
 };
 
 // The weights all draws its shapes by, as running totals: shape_weights,

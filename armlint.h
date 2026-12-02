@@ -1055,6 +1055,13 @@ bool check_and_lsr_to_ubfx(armlint_state *state, const cs_insn *insn,
 //      overflow), and
 //   lsr wd, ws, #a ; lsl wd, wd, #a -> and wd, ws, #~((1<<a)-1)
 //     (equal shifts clear the low a bits).
+// A sign extension (SXTB/SXTH, W or X; SXTW) in front of the LSL is
+// the signed twin, reported as "sign-extend + LSL foldable into
+// SBFIZ":
+//   sxtw xd, ws ; lsl xd, xd, #n -> sbfiz xd, xs, #n, #32
+// with the same width cap. Its width must match the LSL's: a W-form
+// extension clears the top half, where an X-form SBFIZ would carry
+// the sign into it.
 // LSR + LSL with unequal shifts has no single-instruction form -- the
 // surviving field is neither low- nor zero-aligned -- and is not
 // flagged. ANDS (flag-setting) is excluded by the low-mask decoder.

@@ -65,31 +65,56 @@ zero-extend + LSL foldable into UBFIZ at offset: 0x40 <_main+0x40>: -> ubfiz x0,
   mov w0, w0
   lsl x0, x0, #2
 
-register write overwritten unread at offset: 0x44 <_main+0x44>: -> delete; x0 is overwritten before any read (1 instructions)
-  lsl x0, x0, #2
+sign-extend + LSL foldable into SBFIZ at offset: 0x48 <_main+0x48>: -> sbfiz x0, x0, #8, #32 (2 instructions)
+  sxtw x0, w0
+  lsl x0, x0, #8
+
+register write overwritten unread at offset: 0x4c <_main+0x4c>: -> delete; x0 is overwritten before any read (1 instructions)
+  lsl x0, x0, #8
+  sxtb w0, w1
+
+sign-extend + LSL foldable into SBFIZ at offset: 0x50 <_main+0x50>: -> sbfiz w0, w1, #3, #8 (2 instructions)
+  sxtb w0, w1
+  lsl w0, w0, #3
+
+register write overwritten unread at offset: 0x54 <_main+0x54>: -> delete; w0 is overwritten before any read (1 instructions)
+  lsl w0, w0, #3
+  sxth x0, w1
+
+sign-extend + LSL foldable into SBFIZ at offset: 0x58 <_main+0x58>: -> sbfiz x0, x1, #60, #4 (2 instructions)
+  sxth x0, w1
+  lsl x0, x0, #0x3c
+
+register write overwritten unread at offset: 0x5c <_main+0x5c>: -> delete; x0 is overwritten before any read (1 instructions)
+  lsl x0, x0, #0x3c
+  sxtb w0, w1
+
+register write overwritten unread at offset: 0x64 <_main+0x64>: -> delete; x0 is overwritten before any read (1 instructions)
+  lsl x0, x0, #3
   lsr w0, w1, #4
 
-register write overwritten unread at offset: 0x4c <_main+0x4c>: -> delete; w0 is overwritten before any read (1 instructions)
+register write overwritten unread at offset: 0x6c <_main+0x6c>: -> delete; w0 is overwritten before any read (1 instructions)
   lsl w0, w0, #6
   and w0, w1, #0xff0
 
-register write overwritten unread at offset: 0x54 <_main+0x54>: -> delete; w0 is overwritten before any read (1 instructions)
+register write overwritten unread at offset: 0x74 <_main+0x74>: -> delete; w0 is overwritten before any read (1 instructions)
   lsl w0, w0, #4
   and w0, w1, #0xff
 
-AND+LSL foldable into UBFIZ at offset: 0x64 <_main+0x64>: -> ubfiz w7, w0, #3, #3 (3 instructions)
+AND+LSL foldable into UBFIZ at offset: 0x84 <_main+0x84>: -> ubfiz w7, w0, #3, #3 (3 instructions)
   and w7, w0, #7
   ... 1 instruction ...
   lsl w7, w7, #3
 
 Optimization opportunities by type:
-      10  register write overwritten unread
+      13  register write overwritten unread
        4  AND+LSL foldable into UBFIZ
        4  zero-extend + LSL foldable into UBFIZ
+       3  sign-extend + LSL foldable into SBFIZ
        2  LSR+LSL foldable into bit-clearing AND
        1  low-32 zero-extension foldable to MOV Wd, Wn
 
 Optimization opportunities by function:
-      21  _main
+      27  _main
 
-21 optimization opportunities in 29 instructions
+27 optimization opportunities in 37 instructions

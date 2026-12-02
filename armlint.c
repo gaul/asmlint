@@ -263,6 +263,9 @@ struct armlint_state {
     bool aul_is_64bit;
     bool aul_is_lsr;
     bool aul_zext;
+    // The producer is a sign extension (SXTB/SXTH/SXTW): the fold is
+    // SBFIZ, and aul_param the bits it extends from.
+    bool aul_sext;
     unsigned aul_rd;
     unsigned aul_rn;
     unsigned aul_param;
@@ -3505,6 +3508,8 @@ bool check_lsl_lsr_to_ubfx(armlint_state *state, const cs_insn *insn,
 
 static bool decode_and_imm_lowmask(uint32_t op, unsigned *out_c,
                                    unsigned *out_rd, unsigned *out_rn);
+static bool decode_sbfm_sext(uint32_t op, unsigned *out_s, unsigned *out_w,
+                             unsigned *out_rd, unsigned *out_rn);
 
 bool check_lsr_and_to_ubfx(armlint_state *state, const cs_insn *insn,
                            size_t offset, armlint_finding *out)
@@ -3929,14 +3934,20 @@ bool check_and_lsr_lsl_fold(armlint_state *state, const cs_insn *insn,
                 if (n + width > datasize) {
                     width = datasize - n;
                 }
-                out->name = state->aul_zext
+                // A sign extension folds the same way: the low w
+                // bits shifted up, the bits above them copies of the
+                // field's top bit, which is SBFIZ.
+                out->name = state->aul_sext
+                    ? "sign-extend + LSL foldable into SBFIZ"
+                    : state->aul_zext
                     ? "zero-extend + LSL foldable into UBFIZ"
                     : "AND+LSL foldable into UBFIZ";
                 out->start_offset = state->aul_offset;
                 out->insn_count = span;
                 clear_finding_strings(out);
                 snprintf(out->detail, sizeof(out->detail),
-                    "-> ubfiz %c%u, %c%u, #%u, #%u",
+                    "-> %s %c%u, %c%u, #%u, #%u",
+                    state->aul_sext ? "sbfiz" : "ubfiz",
                     w_or_x, c_rd, w_or_x, state->aul_rn, n, width);
                 finding_delete(out, state->aul_offset);
                 finding_replace_with_detail(out, offset, 0);
@@ -3982,13 +3993,14 @@ bool check_and_lsr_lsl_fold(armlint_state *state, const cs_insn *insn,
 
     // (2) Open: an AND with a low mask, a zero-extension (UXT*/MOV), or an
     //     LSR (Rd != XZR)?
-    unsigned w_width, a_rd, a_rn;
+    unsigned w_width, a_rd, a_rn, s_s, s_w;
     bool zext_is_64bit;
     if (decode_and_imm_lowmask(op, &w_width, &a_rd, &a_rn) && a_rd != 31) {
         state->aul_active = true;
         state->aul_is_64bit = (((op >> 31) & 1u) != 0u);
         state->aul_is_lsr = false;
         state->aul_zext = false;
+        state->aul_sext = false;
         state->aul_rd = a_rd;
         state->aul_rn = a_rn;
         state->aul_param = w_width;
@@ -4006,9 +4018,26 @@ bool check_and_lsr_lsl_fold(armlint_state *state, const cs_insn *insn,
         state->aul_is_64bit = zext_is_64bit;
         state->aul_is_lsr = false;
         state->aul_zext = true;
+        state->aul_sext = false;
         state->aul_rd = a_rd;
         state->aul_rn = a_rn;
         state->aul_param = w_width;
+        state->aul_offset = offset;
+        state->aul_window = LIVENESS_WINDOW;
+        snprintf(state->aul_disasm, sizeof(state->aul_disasm),
+            "%s %s", insn->mnemonic, insn->op_str);
+    } else if (decode_sbfm_sext(op, &s_s, &s_w, &a_rd, &a_rn)
+               && a_rd != 31 && a_rn != 31) {
+        // SXTB/SXTH (W or X) or SXTW: a sign-extended field, the
+        // SBFIZ twin of the zero-extensions above.
+        state->aul_active = true;
+        state->aul_is_64bit = (s_w == 64u);
+        state->aul_is_lsr = false;
+        state->aul_zext = false;
+        state->aul_sext = true;
+        state->aul_rd = a_rd;
+        state->aul_rn = a_rn;
+        state->aul_param = s_s;
         state->aul_offset = offset;
         state->aul_window = LIVENESS_WINDOW;
         snprintf(state->aul_disasm, sizeof(state->aul_disasm),
@@ -4021,6 +4050,7 @@ bool check_and_lsr_lsl_fold(armlint_state *state, const cs_insn *insn,
             state->aul_is_64bit = (l_sf != 0);
             state->aul_is_lsr = true;
             state->aul_zext = false;
+            state->aul_sext = false;
             state->aul_rd = l_rd;
             state->aul_rn = l_rn;
             state->aul_param = l_shift;
