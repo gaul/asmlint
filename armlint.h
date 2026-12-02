@@ -3000,6 +3000,36 @@ bool check_index_offset_fold(armlint_state *state, const cs_insn *insn,
 bool check_ldr_sext_fold(armlint_state *state, const cs_insn *insn,
                          size_t offset, armlint_finding *out);
 
+// Detect a zero-extending LDR or LDRH from the stack (SP plus an
+// unsigned-offset or unscaled immediate) immediately followed by an
+// instruction that keeps one byte-aligned byte, halfword or word of
+// the loaded value; the pair folds to the narrower load at the
+// field's byte offset:
+//   ldr w0, [sp, #136] ; and w0, w0, #0xff   -> ldrb w0, [sp, #136]
+//   ldr w19, [sp, #24] ; lsr w19, w19, #16   -> ldrh w19, [sp, #26]
+//   ldr x8, [sp] ; ubfx x9, x8, #32, #16     -> ldrh w9, [sp, #4]
+//   ldr w8, [sp] ; asr w8, w8, #24           -> ldrsb w8, [sp, #3]
+// Extracts taken: AND with a low mask, UBFX/SBFX and their aliases
+// (LSR, ASR, UXTB/UXTH, SXTB/SXTH/SXTW), and MOV Wd, Wt. The field
+// must be 8, 16 or 32 bits at a multiple of 8, narrower than the load;
+// an unsigned field that runs past the loaded bits ends at them (the
+// load zero-extended), a signed one that does is refused. The new
+// offset must fit the unsigned-offset form or LDUR's signed 9 bits.
+// The wide load is deleted, so its register must be dead afterwards:
+// an extract in place reports at once, one into another register
+// defers through the forward register-liveness scan. Little-endian
+// data is assumed, as everywhere in armlint.
+//
+// Only an SP base is taken. Shrinking an access is not architecturally
+// identical (check_ldr_sext_fold refuses it for that reason): the
+// narrow load touches a subset of the wide one's bytes, so it cannot
+// fault where that did not, but it can pass where the wide one would
+// fault, and through a general base that fault may be the point -- a
+// wasm heap access at the guard page, an access to a device register.
+// A function's own frame has neither.
+bool check_load_narrow(armlint_state *state, const cs_insn *insn,
+                       size_t offset, armlint_finding *out);
+
 // Detect an X-form ADD-immediate (non-S-variant) immediately followed
 // by an unsigned-offset LDR or STR whose base register equals Rd of
 // the ADD. The pair folds to a single immediate-offset access,

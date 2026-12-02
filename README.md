@@ -236,6 +236,7 @@ not yet implemented live in [TODO.md](TODO.md).
 | [`lsl`/`ubfiz`/`sbfiz` + `ldr`/`str [xn, xt]`](analyses.md#index-shift--register-offset-ldr-foldable-into-the-load) | `ldr`/`str [xn, xs, lsl #s]` (or `ws, uxtw`/`sxtw #s`) |
 | [`lsl`/`ubfiz`/`sbfiz` + `add #imm` + `ldr`/`str [xn, xt]`](analyses.md#index-shift--add--register-offset-ldrstr-foldable-to-scaled-register-offset) | `add xt, xn, #imm` + `ldr`/`str [xt, xs, lsl #s]` (or `ws, uxtw`/`sxtw #s`) |
 | [`ldrb`/`ldrh`/`ldr` (or `ldrsb`/`ldrsh Wt`) + `sxtb`/`sxth`/`sxtw`](analyses.md#load--sign-extend-foldable-to-ldrsbldrshldrsw) | `ldrsb`/`ldrsh`/`ldrsw` (`Xt` for the re-widened sign loads) |
+| [`ldr [sp, #a]` + `and`/`ubfx`/`lsr`/`asr`/extend keeping one aligned byte, halfword or word](analyses.md#load--field-extract-foldable-to-narrower-load) | `ldrb`/`ldrh`/`ldr w` (or `ldrsb`/`ldrsh`/`ldrsw`) at the field's offset |
 | [`ldr` + `mov` copy of the loaded register](analyses.md#ldr--mov-of-the-loaded-value-foldable-into-the-load) | `ldr` straight into the copy's destination |
 | [`add #a` + `ldr`/`str [xt]` (incl. `mov xt, sp`)](analyses.md#add--ldr-foldable-to-immediate-offset-ldr) | `ldr`/`str [xn, #a]` / `ldr [sp]` |
 | [`ldr`/`ldp [xn]` + `add`/`sub xn`](analyses.md#ldrstr-or-ldpstp--addsub-foldable-to-post-indexed-form) | `ldr [xn], #±imm` / `ldp [sp], #imm` (post-index) |

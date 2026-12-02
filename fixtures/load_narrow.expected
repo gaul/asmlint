@@ -1,0 +1,76 @@
+load + field extract foldable to narrower load at offset: 0x0 <_main>: -> ldrb w0, [sp, #136] (2 instructions)
+  ldr w0, [sp, #0x88]
+  and w0, w0, #0xff
+
+load + field extract foldable to narrower load at offset: 0x8 <_main+0x8>: -> ldrh w19, [sp, #26] (2 instructions)
+  ldr w19, [sp, #0x18]
+  lsr w19, w19, #0x10
+
+load + field extract foldable to narrower load at offset: 0x10 <_main+0x10>: -> ldrh w3, [sp, #4] (2 instructions)
+  ldr x8, [sp]
+  ubfx x3, x8, #0x20, #0x10
+
+load + field extract foldable to narrower load at offset: 0x18 <_main+0x18>: -> ldrsb w8, [sp, #3] (2 instructions)
+  ldr w8, [sp]
+  asr w8, w8, #0x18
+
+register write overwritten unread at offset: 0x1c <_main+0x1c>: -> delete; w8 is overwritten before any read (1 instructions)
+  asr w8, w8, #0x18
+  ldr x8, [sp, #8]
+
+load + field extract foldable to narrower load at offset: 0x20 <_main+0x20>: -> ldr w8, [sp, #12] (2 instructions)
+  ldr x8, [sp, #8]
+  lsr x8, x8, #0x20
+
+register write overwritten unread at offset: 0x24 <_main+0x24>: -> delete; x8 is overwritten before any read (1 instructions)
+  lsr x8, x8, #0x20
+  ldr x8, [sp, #8]
+
+load + field extract foldable to narrower load at offset: 0x28 <_main+0x28>: -> ldrsw x8, [sp, #12] (2 instructions)
+  ldr x8, [sp, #8]
+  asr x8, x8, #0x20
+
+register write overwritten unread at offset: 0x2c <_main+0x2c>: -> delete; x8 is overwritten before any read (1 instructions)
+  asr x8, x8, #0x20
+  ldr w8, [sp, #8]
+
+load + field extract foldable to narrower load at offset: 0x30 <_main+0x30>: -> ldurh w8, [sp, #9] (2 instructions)
+  ldr w8, [sp, #8]
+  ubfx w8, w8, #8, #0x10
+
+register write overwritten unread at offset: 0x34 <_main+0x34>: -> delete; w8 is overwritten before any read (1 instructions)
+  ubfx w8, w8, #8, #0x10
+  ldrh w8, [sp, #2]
+
+load + field extract foldable to narrower load at offset: 0x38 <_main+0x38>: -> ldrb w8, [sp, #3] (2 instructions)
+  ldrh w8, [sp, #2]
+  lsr w8, w8, #8
+
+register write overwritten unread at offset: 0x3c <_main+0x3c>: -> delete; w8 is overwritten before any read (1 instructions)
+  lsr w8, w8, #8
+  ldr w8, [x0]
+
+register write overwritten unread at offset: 0x44 <_main+0x44>: -> delete; w8 is overwritten before any read (1 instructions)
+  and w8, w8, #0xff
+  ldr w8, [sp]
+
+register write overwritten unread at offset: 0x4c <_main+0x4c>: -> delete; w8 is overwritten before any read (1 instructions)
+  ubfx w8, w8, #4, #8
+  ldr w8, [sp]
+
+register write overwritten unread at offset: 0x54 <_main+0x54>: -> delete; w8 is overwritten before any read (1 instructions)
+  lsr w8, w8, #8
+  ldr w8, [sp]
+
+register write overwritten unread at offset: 0x5c <_main+0x5c>: -> delete; x8 is overwritten before any read (1 instructions)
+  asr x8, x8, #0x18
+  ldr x8, [sp]
+
+Optimization opportunities by type:
+       9  register write overwritten unread
+       8  load + field extract foldable to narrower load
+
+Optimization opportunities by function:
+      17  _main
+
+17 optimization opportunities in 28 instructions

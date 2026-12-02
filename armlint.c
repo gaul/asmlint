@@ -1195,6 +1195,18 @@ struct armlint_state {
     // load's Rt, so the intermediate is dead. lsx_size is the load's
     // size field (0=B, 1=H, 2=W). Strict adjacency: any non-matching
     // instruction expires the state.
+    // A zero-extending LDR/LDRH (or LDUR/LDURH) awaiting the adjacent
+    // instruction that keeps one aligned byte, halfword or word of the
+    // value it loaded (check_load_narrow). nrl_bits is the loaded
+    // width, nrl_off the byte offset from the base nrl_rn (31 is SP).
+    bool nrl_active;
+    unsigned nrl_bits;
+    unsigned nrl_rt;
+    unsigned nrl_rn;
+    int32_t nrl_off;
+    size_t nrl_offset;
+    char nrl_disasm[ARMLINT_FINDING_LINE_LEN];
+
     bool lsx_active;
     bool lsx_signed;
     unsigned lsx_size;
@@ -2638,6 +2650,7 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     state->sxl_pending = false;
     state->ixo_stage = 0;
     state->lsx_active = false;
+    state->nrl_active = false;
     state->lcf_active = false;
     state->add_pending = false;
     state->addi_pending = false;
@@ -26289,6 +26302,169 @@ static void emit_finding(const finding_sink *sink,
 // armlint_advance_pending); the rest are per-instruction checks. The
 // test harness's run_check iterates the same list, so adding a check
 // or advancer is a single-line edit here.
+// === load + field extract -> narrower load ===
+//
+// A word or doubleword is loaded and the next instruction keeps one
+// byte-aligned byte, halfword or word of it:
+//   ldr w0, [sp, #136] ; and w0, w0, #0xff     -> ldrb w0, [sp, #136]
+//   ldr w19, [sp, #24] ; lsr w19, w19, #16     -> ldrh w19, [sp, #26]
+//   ldr x8, [sp]       ; ubfx x9, x8, #32, #16 -> ldrh w9, [sp, #4]
+//   ldr w8, [sp]       ; asr w8, w8, #24       -> ldrsb w8, [sp, #3]
+// The narrow load reads those bytes directly (little-endian: the
+// field at bit lsb starts lsb / 8 bytes in), and extends as the
+// extract did.
+bool check_load_narrow(armlint_state *state, const cs_insn *insn,
+                       size_t offset, armlint_finding *out)
+{
+    if (insn->size != 4) {
+        state->nrl_active = false;
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+    bool produced = false;
+
+    if (state->nrl_active) {
+        state->nrl_active = false;
+        unsigned t = state->nrl_rt;
+        unsigned sf = (op >> 31) & 1u;
+        unsigned rd = op & 0x1Fu;
+        unsigned rn = (op >> 5) & 0x1Fu;
+        unsigned lsb = 0, width = 0;
+        bool is_signed = false;
+        bool matched = false;
+        unsigned c;
+        if (decode_and_imm_lowmask(op, &c, &rd, &rn)) {
+            // AND Rd, Rt, #(2^c - 1).
+            width = c;
+            matched = true;
+        } else if ((op & 0x3F800000u) == 0x13000000u
+                   && ((op >> 22) & 1u) == sf
+                   && ((op >> 29) & 1u) == 0) {
+            // UBFM or SBFM with imms >= immr: UBFX/SBFX, whose aliases
+            // include LSR, ASR and the UXT*/SXT* extends.
+            unsigned immr = (op >> 16) & 0x3Fu;
+            unsigned imms = (op >> 10) & 0x3Fu;
+            if (imms >= immr && (sf != 0 || imms < 32u)) {
+                lsb = immr;
+                width = imms - immr + 1u;
+                is_signed = ((op >> 30) & 1u) == 0;
+                matched = true;
+            }
+        } else if ((op & 0xFFE0FFE0u) == 0x2A0003E0u) {
+            // MOV Wd, Wt: the low word.
+            rn = (op >> 16) & 0x1Fu;
+            width = 32;
+            matched = true;
+        }
+        // The bits the extract can see: a W-form one reads the low
+        // word of a doubleword; an X-form one reads zeros above a
+        // narrower load.
+        unsigned regbits = sf ? 64u : 32u;
+        unsigned avail = state->nrl_bits < regbits ? state->nrl_bits
+                                                   : regbits;
+        if (matched && rn == t && rd != 31 && lsb < avail) {
+            if (lsb + width > avail) {
+                // The field runs past the loaded bits. An unsigned one
+                // just ends there. A signed one copies bit regbits - 1,
+                // which is a zero the load supplied: no narrow load
+                // does that.
+                width = is_signed ? 0 : avail - lsb;
+            }
+            if (is_signed && width == regbits) {
+                is_signed = false;      // SBFM as a plain copy
+            }
+            int32_t off = state->nrl_off + (int32_t)(lsb / 8u);
+            unsigned size = width == 8u ? 0u : width == 16u ? 1u : 2u;
+            bool scaled = off >= 0 && (off & ((1 << size) - 1)) == 0
+                       && off <= (4095 << size);
+            if ((width == 8u || width == 16u || width == 32u)
+                    && width < state->nrl_bits && (lsb & 7u) == 0
+                    && (scaled || (off >= -256 && off <= 255))) {
+                static const char *const mn[2][3] = {
+                    { "ldrb", "ldrh", "ldr" },
+                    { "ldrsb", "ldrsh", "ldrsw" },
+                };
+                const char *mnem = mn[is_signed ? 1 : 0][size];
+                if (!scaled) {
+                    mnem = unscaled_mnem(mnem);
+                }
+                // A zero-extending load names a W register and clears
+                // the rest; a sign-extending one extends as far as the
+                // extract did.
+                char reg = is_signed && sf ? 'x' : 'w';
+                char base_buf[8];
+                if (state->nrl_rn == 31) {
+                    snprintf(base_buf, sizeof(base_buf), "sp");
+                } else {
+                    snprintf(base_buf, sizeof(base_buf), "x%u",
+                        state->nrl_rn);
+                }
+                out->name = "load + field extract foldable to narrower "
+                            "load";
+                out->start_offset = state->nrl_offset;
+                out->insn_count = 2;
+                clear_finding_strings(out);
+                if (off == 0) {
+                    snprintf(out->detail, sizeof(out->detail),
+                        "-> %s %c%u, [%s]", mnem, reg, rd, base_buf);
+                } else {
+                    snprintf(out->detail, sizeof(out->detail),
+                        "-> %s %c%u, [%s, #%d]", mnem, reg, rd, base_buf,
+                        (int)off);
+                }
+                finding_rewrite_tail(out);
+                snprintf(out->lines[0], sizeof(out->lines[0]),
+                    "%s", state->nrl_disasm);
+                snprintf(out->lines[1], sizeof(out->lines[1]),
+                    "%s %s", insn->mnemonic, insn->op_str);
+                // The rewrite deletes the wide load, so what it loaded
+                // must be dead: an extract in place proves that, and
+                // one into another register waits for the scan.
+                if (rd == t) {
+                    produced = true;
+                } else {
+                    defer_dead_mov(state, out, t);
+                }
+            }
+        }
+    }
+
+    // Open: LDR Wt/Xt or LDRH Wt from SP plus immediate, in either the
+    // unsigned-offset or the unscaled spelling. Only SP: a narrower
+    // access is not the same access -- it cannot fault where the wide
+    // one did not, but it can fail to fault where the wide one would,
+    // and through any other base that fault may be meant (a wasm heap
+    // access at the guard page). A function's own frame has no such
+    // edge.
+    unsigned size, imm12, l_rn, l_rt;
+    const char *l_mnem;
+    char rt_wx;
+    bool is_store;
+    int32_t l_off = 0;
+    bool load = false;
+    if (decode_int_load_uimm(op, &size, &l_mnem, &rt_wx, &imm12, &l_rn,
+                             &l_rt)) {
+        load = true;
+        l_off = (int32_t)(imm12 << size);
+    } else if (decode_int_ldst_simm9(op, &size, &l_mnem, &rt_wx, &is_store,
+                                     &l_off, &l_rn, &l_rt)) {
+        load = !is_store;
+    }
+    // opc = 01 is the zero-extending load.
+    if (load && ((op >> 22) & 0x3u) == 1u && size >= 1u && l_rt != 31
+            && l_rn == 31) {
+        state->nrl_active = true;
+        state->nrl_bits = 8u << size;
+        state->nrl_rt = l_rt;
+        state->nrl_rn = l_rn;
+        state->nrl_off = l_off;
+        state->nrl_offset = offset;
+        snprintf(state->nrl_disasm, sizeof(state->nrl_disasm), "%s %s",
+            insn->mnemonic, insn->op_str);
+    }
+    return produced;
+}
+
 const armlint_check_fn armlint_check_registry[] = {
     armlint_advance_pending,
     armlint_advance_pending_dc,
@@ -26410,6 +26586,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_index_ldr_fold,
     check_index_offset_fold,
     check_ldr_sext_fold,
+    check_load_narrow,
     check_add_ldr_imm_offset,
     check_add_ldr_str_multi_fold,
     check_add_stlr_fold,

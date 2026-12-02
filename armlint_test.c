@@ -14480,6 +14480,119 @@ static void test_index_ldr_fold_kinds(void)
     }
 }
 
+static void test_load_narrow(void)
+{
+    static const char *const N =
+        "load + field extract foldable to narrower load";
+    char detail[ARMLINT_FINDING_DETAIL_LEN];
+    const struct {
+        const char *name;
+        uint32_t words[3];
+        size_t n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // ldr w0, [sp, #136] ; and w0, w0, #0xff: SpiderMonkey's wasm
+        // baseline
+        { N, { 0xB9408BE0u, 0x12001C00u }, 2, 1,
+          "-> ldrb w0, [sp, #136]" },
+        // ldr w19, [sp, #24] ; lsr w19, w19, #16: the top half is two
+        // bytes in
+        { N, { 0xB9401BF3u, 0x53107E73u }, 2, 1,
+          "-> ldrh w19, [sp, #26]" },
+        // ldr x8, [sp] ; ubfx x3, x8, #32, #16 ; mov x8, #1: x8 dies at
+        // the MOV
+        { N, { 0xF94003E8u, 0xD360BD03u, 0xD2800028u }, 3, 1,
+          "-> ldrh w3, [sp, #4]" },
+        // ldr x8, [sp] ; ubfx x3, x8, #32, #16: nothing proves x8 dead
+        { N, { 0xF94003E8u, 0xD360BD03u }, 2, 0, NULL },
+        // ldr w8, [sp] ; asr w8, w8, #24
+        { N, { 0xB94003E8u, 0x13187D08u }, 2, 1,
+          "-> ldrsb w8, [sp, #3]" },
+        // ldr x8, [sp, #8] ; lsr x8, x8, #32
+        { N, { 0xF94007E8u, 0xD360FD08u }, 2, 1,
+          "-> ldr w8, [sp, #12]" },
+        // ldr x8, [sp, #8] ; asr x8, x8, #32
+        { N, { 0xF94007E8u, 0x9360FD08u }, 2, 1,
+          "-> ldrsw x8, [sp, #12]" },
+        // ldr x8, [sp] ; mov w8, w8
+        { N, { 0xF94003E8u, 0x2A0803E8u }, 2, 1,
+          "-> ldr w8, [sp]" },
+        // ldr w8, [sp, #4] ; ubfx w8, w8, #8, #8
+        { N, { 0xB94007E8u, 0x53083D08u }, 2, 1,
+          "-> ldrb w8, [sp, #5]" },
+        // ldur w8, [sp, #-3] ; uxth w8, w8: an unscaled load stays
+        // unscaled
+        { N, { 0xB85FD3E8u, 0x53003D08u }, 2, 1,
+          "-> ldurh w8, [sp, #-3]" },
+        // ldr w8, [sp] ; lsr w8, w8, #8 ; nop: 24 bits is no load's
+        // width
+        { N, { 0xB94003E8u, 0x53087D08u, 0xD503201Fu }, 3, 0, NULL },
+        // ldr w8, [sp, #8] ; ubfx w8, w8, #8, #16: an odd halfword
+        // offset needs LDURH
+        { N, { 0xB9400BE8u, 0x53085D08u }, 2, 1,
+          "-> ldurh w8, [sp, #9]" },
+        // ldr w8, [sp] ; sxtb x8, w8
+        { N, { 0xB94003E8u, 0x93401D08u }, 2, 1,
+          "-> ldrsb x8, [sp]" },
+        // ldrh w8, [sp, #2] ; lsr w8, w8, #8: the field ends where the
+        // load did
+        { N, { 0x794007E8u, 0x53087D08u }, 2, 1,
+          "-> ldrb w8, [sp, #3]" },
+        // ldr w8, [sp] ; lsr x8, x8, #16: an X extract of a W load reads
+        // zeros above it
+        { N, { 0xB94003E8u, 0xD350FD08u }, 2, 1,
+          "-> ldrh w8, [sp, #2]" },
+        // ldr w8, [sp] ; asr x8, x8, #24: the sign copied is a zero the
+        // load supplied
+        { N, { 0xB94003E8u, 0x9358FD08u }, 2, 0, NULL },
+        // ldr w8, [sp] ; ubfx w8, w8, #4, #8: not byte-aligned
+        { N, { 0xB94003E8u, 0x53042D08u }, 2, 0, NULL },
+        // ldr w8, [sp] ; and w8, w8, #0xfff: 12 bits
+        { N, { 0xB94003E8u, 0x12002D08u }, 2, 0, NULL },
+        // ldrsw x8, [sp] ; and x8, x8, #0xff: only zero-extending loads
+        // open
+        { N, { 0xB98003E8u, 0x92401D08u }, 2, 0, NULL },
+        // ldr w8, [sp, #16380] ; lsr w8, w8, #24: offset 16383 is past
+        // LDRB's reach
+        { N, { 0xB97FFFE8u, 0x53187D08u }, 2, 0, NULL },
+        // ldr w8, [sp], #4 ; and w8, w8, #0xff: a post-indexed load also
+        // moves the base
+        { N, { 0xB84047E8u, 0x12001D08u }, 2, 0, NULL },
+        // ldr w8, [sp, x1] ; and w8, w8, #0xff: a register offset has no
+        // room for the byte offset
+        { N, { 0xB8616BE8u, 0x12001D08u }, 2, 0, NULL },
+        // ldr w8, [x0] ; and w8, w8, #0xff: not the stack: the wide
+        // access may be meant to fault
+        { N, { 0xB9400008u, 0x12001D08u }, 2, 0, NULL },
+        // ldr w8, [x29, #16] ; lsr w8, w8, #16: x29 is not always a
+        // frame pointer
+        { N, { 0xB94013A8u, 0x53107D08u }, 2, 0, NULL },
+        // ldr w8, [sp] ; and w3, w4, #0xff: the extract reads another
+        // register
+        { N, { 0xB94003E8u, 0x12001C83u }, 2, 0, NULL },
+        // ldr w8, [sp] ; ubfx x8, x8, #0, #32: the whole load
+        { N, { 0xB94003E8u, 0xD3407D08u }, 2, 0, NULL },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint8_t code[12];
+        for (size_t k = 0; k < cases[i].n; k++) {
+            write_le32(&code[4 * k], cases[i].words[k]);
+        }
+        detail[0] = '\0';
+        int got = run_named_buffer_check(code, cases[i].n * 4u,
+                                         cases[i].name, detail,
+                                         sizeof(detail));
+        if (got != cases[i].expect
+                || (cases[i].detail != NULL
+                    && strcmp(detail, cases[i].detail) != 0)) {
+            fprintf(stderr, "test_load_narrow case %zu: %d findings, "
+                    "detail \"%s\"\n", i, got, detail);
+            assert(0);
+        }
+    }
+}
+
 static void test_index_offset_fold(void)
 {
     const char *name = "index shift + ADD + register-offset LDR/STR "
@@ -21636,6 +21749,7 @@ int main(void)
     test_add_ldr_register_offset();
     test_sxtw_ldr_fold();
     test_index_ldr_fold_kinds();
+    test_load_narrow();
     test_index_offset_fold();
     test_ldr_sext_fold();
     test_add_ldr_imm_offset();

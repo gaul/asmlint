@@ -5324,6 +5324,69 @@ there, so they would want the pool bit alone.
   register-offset forms have `LDRS` equivalents and could fold the
   same way.
 
+## load + field extract foldable to narrower load
+
+* A stack slot is loaded whole and the next instruction keeps one
+  byte, halfword or word of it. The narrower load reads those bytes
+  directly:
+  * `ldr w0, [sp, #136] ; and w0, w0, #0xff` -> `ldrb w0, [sp, #136]`
+  * `ldr w19, [sp, #24] ; lsr w19, w19, #16` -> `ldrh w19, [sp, #26]`
+  * `ldr x8, [sp] ; ubfx x3, x8, #32, #16` -> `ldrh w3, [sp, #4]`
+  * `ldr w8, [sp] ; asr w8, w8, #24` -> `ldrsb w8, [sp, #3]`
+  * `ldr x8, [sp, #8] ; asr x8, x8, #32` -> `ldrsw x8, [sp, #12]`
+  Data is little-endian, so the field at bit `lsb` starts `lsb / 8`
+  bytes into the slot.
+* Producers: `LDR Wt`, `LDR Xt` and `LDRH Wt` from SP plus an
+  immediate, in the unsigned-offset or the unscaled (`LDUR`)
+  spelling. Extracts: `AND` with a low mask, `UBFX`/`SBFX` and their
+  aliases (`LSR`, `ASR`, `UXTB`/`UXTH`, `SXTB`/`SXTH`/`SXTW`), and
+  `MOV Wd, Wt`.
+* The field must be 8, 16 or 32 bits wide, start on a byte boundary
+  and be narrower than the load. An unsigned field that runs past the
+  loaded bits ends at them, because the load zero-extended:
+  `lsr w19, w19, #16` keeps 16 bits, and so does `lsr x8, x8, #16`
+  of a `W` load. A signed field that runs past them is refused: `asr
+  x8, x8, #24` of a `W` load copies bit 63, a zero the load supplied,
+  which no narrow load reproduces. A zero-extending result names a
+  `W` register; a sign-extending one extends as far as the extract
+  did.
+* The new offset takes the unsigned-offset form when it is a multiple
+  of the new size and in range, and `LDURB`/`LDURH`/`LDUR` when it
+  fits a signed 9 bits (`ubfx w8, w8, #8, #16` of `[sp, #8]` is
+  `ldurh w8, [sp, #9]`); otherwise nothing is reported.
+* Soundness. The wide load is deleted, so its register must be dead
+  afterwards: an extract in place proves that and reports at once,
+  one into another register defers through the forward
+  register-liveness scan.
+* **Why only the stack.** A narrower access is not the same access.
+  It reads a subset of the wide one's bytes, so it cannot fault where
+  the wide one did not; but it can pass where the wide one would
+  fault, and that fault may be the point. A wasm load of four bytes
+  that straddles the end of the heap must trap, and a JIT relies on
+  the guard page to make it; the
+  [load + sign-extend](#load--sign-extend-foldable-to-ldrsbldrshldrsw)
+  check refuses to shrink an access for the same reason. A
+  function's own frame has no such edge, and it is where the
+  population is. Loads through `x29` are left out as well: it is a
+  frame pointer only by convention.
+* **Where it comes from.** SpiderMonkey's wasm baseline compiler
+  keeps its value stack in the frame, reloads a slot as the type it
+  was stored as, and narrows it afterwards. rustc and clang leave a
+  few hundred, mostly reloads of spilled values.
+* **Corpus, 2026-12-02.** SpiderMonkey's wasm code for JetStream 3
+  (32.5M instructions): **27,135**. librustc_driver 683, the code V8
+  ran for JetStream 3 387, clang 349, Firefox's libxul 260; none in
+  SpiderMonkey's Ion and Baseline JavaScript code. No other check's
+  count moves.
+  Without the stack restriction the same build reported 28,732 in
+  the wasm code (1,597 more, through general bases), 1,172 in V8's
+  (668 of them through `x29`) and 859 in Ion's (550 through `x29`).
+* **Verification.** `test_load_narrow`, `fixtures/load_narrow.s`, and
+  `tools/rwfuzz`'s mem shape 20, which stores two registers to a
+  frame of its own and extracts fields the check must take and ones
+  it must refuse (off a byte boundary, an odd width, a sign from
+  above the loaded bits).
+
 ## LDR + MOV of the loaded value foldable into the load
 
 * An integer load whose value a register copy moves elsewhere, the

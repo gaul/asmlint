@@ -1255,7 +1255,7 @@ static void plant_mem_shape(unsigned shape);
 // its slots past the first are no landing place for a branch -- unless
 // the plant says otherwise (mem_open), its accesses all through x28.
 // plant_mem_shape's shape 13 is its default.
-#define MEM_SHAPES 20u
+#define MEM_SHAPES 21u
 
 static bool mem_open;
 
@@ -1697,6 +1697,67 @@ static void plant_mem_shape(unsigned shape)
             push_text("%s %c%u, [x%u]", mnem, ak[j].reg, d, x);
         }
         mostly_kill(x);
+        break;
+    }
+    case 20: {
+        // A stack slot loaded wide and one field of it kept: the
+        // narrower load at the field's byte offset. The slots hold
+        // two body registers, so every byte differs from its
+        // neighbours; the extract is now and then one no load matches
+        // (a field off a byte boundary, an odd width, a sign copied
+        // from above the loaded bits).
+        unsigned bits = rr(4) == 0 ? 16u : rr(2) == 0 ? 32u : 64u;
+        unsigned bytes = bits / 8u;
+        unsigned off = 8u + rr(16u - bytes + 1u);
+        bool x = bits == 64 || (bits == 32 && rr(3) == 0);
+        char r = x ? 'x' : 'w';
+        unsigned regbits = x ? 64u : 32u;
+        unsigned d = rr(3) == 0 ? reg_besides(t, t) : t;
+        push_text("sub sp, sp, #32");
+        push_text("stp x%u, x%u, [sp, #8]", i, b);
+        push_text("%s %c%u, [sp, #%u]",
+                  off % bytes != 0 ? (bits == 16 ? "ldurh" : "ldur")
+                                   : (bits == 16 ? "ldrh" : "ldr"),
+                  bits == 64 ? 'x' : 'w', t, off);
+        switch (rr(4)) {
+        case 0: {
+            static const char *const m[] = { "0xff", "0xffff", "0xfff",
+                                             "0xffffffff" };
+            push_text("and %c%u, %c%u, #%s", r, d, r, t, m[rr(x ? 4 : 3)]);
+            break;
+        }
+        case 1: {
+            unsigned w = 8u << rr(3);
+            if (rr(8) == 0) {
+                w += 4;
+            }
+            if (w >= regbits) {
+                w = 8;
+            }
+            unsigned lsb = 8u * rr((regbits - w) / 8u + 1u);
+            if (rr(8) == 0 && lsb + w + 4u <= regbits) {
+                lsb += 4;
+            }
+            push_text("%s %c%u, %c%u, #%u, #%u", rr(3) == 0 ? "sbfx" : "ubfx",
+                      r, d, r, t, lsb, w);
+            break;
+        }
+        case 2:
+            push_text("%s %c%u, %c%u, #%u", rr(3) == 0 ? "asr" : "lsr",
+                      r, d, r, t, 8u * (1u + rr(regbits / 8u - 1u)));
+            break;
+        default: {
+            static const char *const e[] = { "uxtb w%u, w%u", "uxth w%u, w%u",
+                "sxtb w%u, w%u", "sxth w%u, w%u", "mov w%u, w%u",
+                "sxtb x%u, w%u", "sxth x%u, w%u", "sxtw x%u, w%u" };
+            push_text(e[rr(8)], d, t);
+            break;
+        }
+        }
+        push_text("add sp, sp, #32");
+        if (d != t) {
+            mostly_kill(t);
+        }
         break;
     }
     default: {
@@ -4639,17 +4700,17 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 115, 128, 50, 50, 162, 50, 50, 50, 50, 50, 116, 51,
-    // mem 0..19
-    50, 195, 200, 50, 73, 68, 200, 50, 64, 145, 60, 123,
-    200, 71, 50, 50, 50, 67, 54, 200,
+    50, 115, 127, 50, 50, 163, 50, 50, 50, 50, 50, 113, 52,
+    // mem 0..20
+    50, 197, 200, 51, 74, 69, 200, 50, 64, 140, 60, 124,
+    200, 72, 50, 50, 50, 68, 57, 200, 60,
     // arith 0..36
-    200, 200, 110, 111, 200, 159, 134, 52, 107, 200, 200, 200,
-    111, 200, 50, 200, 200, 124, 193, 184, 173, 188, 133, 50,
-    121, 50, 114, 50, 50, 141, 50, 50, 113, 50, 60, 56,
+    200, 200, 112, 112, 200, 162, 135, 53, 112, 200, 200, 200,
+    114, 200, 50, 200, 200, 124, 196, 188, 174, 185, 133, 50,
+    120, 50, 116, 50, 50, 144, 50, 50, 114, 50, 61, 56,
     61,
     // fp 0..9
-    68, 82, 50, 109, 50, 50, 136, 68, 50, 50,
+    69, 83, 50, 110, 51, 50, 136, 70, 50, 50,
     // lse 0..2
     50, 50, 50,
     // frame 0..3
