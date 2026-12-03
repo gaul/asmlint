@@ -1210,7 +1210,7 @@ struct armlint_state {
     unsigned sh_base;
     bool sh_sub;
     unsigned sh_hi;
-    int64_t sh_value;
+    uint64_t sh_value;
     size_t sh_start;
     unsigned sh_chain_n;
     size_t sh_last_offset;
@@ -22904,6 +22904,27 @@ static const char *unscaled_mnem(const char *mnem)
     return mnem;
 }
 
+// The index a register-offset access reads from a register holding
+// VALUE: all of it (LSL/UXTX and SXTX), or its low word zero- or
+// sign-extended (UXTW, SXTW). False for a reserved option.
+static bool chain_index_value(uint64_t value, unsigned option, int64_t *out)
+{
+    switch (option) {
+    case 3u:
+    case 7u:
+        *out = (int64_t)value;
+        return true;
+    case 2u:
+        *out = (int64_t)(value & 0xFFFFFFFFu);
+        return true;
+    case 6u:
+        *out = (int64_t)(int32_t)(uint32_t)value;
+        return true;
+    default:
+        return false;
+    }
+}
+
 bool check_mov_reg_offset_fold(armlint_state *state, const cs_insn *insn,
                                size_t offset, armlint_finding *out)
 {
@@ -22930,13 +22951,11 @@ bool check_mov_reg_offset_fold(armlint_state *state, const cs_insn *insn,
     const char *mnem = a.mnem;
     const char *rt_buf = a.rt_buf;
 
-    // Only the LSL/UXTX index option (011): the index is the full X
-    // register, whose 64-bit value the MOV chain pins exactly. A
-    // W-form chain qualifies too -- its W write zeroed X[63:32], so
-    // the index equals the (non-negative) 32-bit constant. The extend
-    // options (UXTW/SXTW/SXTX) re-interpret the index register and
-    // are not matched.
-    if (option != 3u) {
+    // The index as the access reads it: the chain pins the register's
+    // 64 bits (a W chain zeroed the top half), and the option says
+    // which of them count and how.
+    int64_t v;
+    if (!chain_index_value(state->mov_value, option, &v)) {
         return false;
     }
     if (rm != state->mov_rd) {
@@ -22964,7 +22983,6 @@ bool check_mov_reg_offset_fold(armlint_state *state, const cs_insn *insn,
     // overflowing. A W-form chain's value is stored zero-extended, so
     // v is non-negative there; only an X-form MOVN chain reaches the
     // negative (unscaled) encodings.
-    int64_t v = (int64_t)state->mov_value;
     if (v < -256 || v > 65520) {
         return false;
     }
@@ -23029,7 +23047,10 @@ bool check_mov_reg_offset_fold(armlint_state *state, const cs_insn *insn,
                 mov_mnem, w_or_x, state->mov_rd, e->imm16, mshift);
         }
     }
-    if (s == 0) {
+    if (option != 3u) {
+        snprintf(out->lines[chain_n], sizeof(out->lines[chain_n]),
+            "%s %s", insn->mnemonic, insn->op_str);
+    } else if (s == 0) {
         snprintf(out->lines[chain_n], sizeof(out->lines[chain_n]),
             "%s %s, [%s, x%u]", mnem, rt_buf, base_buf, rm);
     } else {
@@ -23112,7 +23133,9 @@ bool check_mov_reg_offset_split(armlint_state *state, const cs_insn *insn,
     const char *mnem = a.mnem;
     const char *rt_buf = a.rt_buf;
     // check_mov_reg_offset_fold's operand rules.
-    if (option != 3u || rm != state->mov_rd || rn == state->mov_rd) {
+    int64_t v;
+    if (!chain_index_value(state->mov_value, option, &v)
+            || rm != state->mov_rd || rn == state->mov_rd) {
         return false;
     }
     if (is_store && rt == state->mov_rd) {
@@ -23124,8 +23147,8 @@ bool check_mov_reg_offset_split(armlint_state *state, const cs_insn *insn,
     }
     // The byte offset, within what one shifted ADD or SUB reaches
     // beyond the access's own range. A W chain's value is
-    // zero-extended, so only an X chain is negative.
-    int64_t v = (int64_t)state->mov_value;
+    // zero-extended, so only an X chain is negative -- or a word
+    // index under SXTW.
     unsigned shift = s ? size : 0u;
     if (v <= -0x1000000 || v >= 0x1000000) {
         return false;
@@ -23243,7 +23266,7 @@ bool check_mov_reg_offset_split(armlint_state *state, const cs_insn *insn,
         state->sh_base = rn;
         state->sh_sub = sub;
         state->sh_hi = (unsigned)hi;
-        state->sh_value = v;
+        state->sh_value = state->mov_value;
         state->sh_start = state->mov_start_offset;
         state->sh_chain_n = state->mov_insn_count;
         state->sh_uses = 0;
@@ -23341,12 +23364,15 @@ bool check_mov_reg_offset_shared(armlint_state *state, const cs_insn *insn,
     uint32_t op = insn_word(insn);
     unsigned rc = state->sh_rc;
     reg_offset_access a;
-    if (decode_reg_offset_access(op, &a) && a.rm == rc && a.option == 3u
+    int64_t idx;
+    if (decode_reg_offset_access(op, &a) && a.rm == rc
+            && chain_index_value(state->sh_value, a.option, &idx)
+            && idx > -0x1000000 && idx < 0x1000000
             && a.rn == state->sh_base
             && !(a.is_store && !a.is_fp && a.rt == rc)
             && !state->sh_src_dead) {
         // This access's offset over the ADD/SUB the first one fixed.
-        int64_t byte_off = state->sh_value * ((int64_t)1 << (a.s ? a.scale : 0u));
+        int64_t byte_off = idx * ((int64_t)1 << (a.s ? a.scale : 0u));
         int64_t lo = byte_off - (state->sh_sub ? -1 : 1)
                                 * ((int64_t)state->sh_hi << 12);
         int64_t asize = (int64_t)1 << a.scale;

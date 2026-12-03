@@ -95,6 +95,16 @@ _main:
     ldr     q0, [x8, x9]
     mov     x9, #0
 
+    // 10c) An extending index: UXTW of the chain's word, and a W
+    //      chain negative under SXTW (the SUB arm).
+    movz    w9, #0xa3e8
+    movk    w9, #7, lsl #16
+    ldr     x8, [x0, w9, uxtw]  // -> add x9, x0, #0x7a, lsl #12 ; ldr x8, [x9, #0x3e8]
+    mov     w9, #0xfffffff8
+    movk    w9, #0xfffe, lsl #16
+    ldr     x8, [x0, w9, sxtw]  // -> sub x9, x0, #0x11, lsl #12 ; ldr x8, [x9, #0xff8]
+    mov     x9, #0
+
     // The SUB arm (VIXL's MacroAssembler, runtimes/vixl work item 9):
     // 11) A negative offset a multiple of 4096.
     mov     x16, #0xffffffffffff1000

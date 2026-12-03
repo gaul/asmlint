@@ -1841,18 +1841,31 @@ static void plant_mem_shape(unsigned shape)
             push_chain(rr(2) == 0 ? 'x' : 'w', i, u);
         }
         if (!pair) {
+            // The index: the register, or now and then its low word
+            // extended -- signed for a negative one, which UXTW would
+            // send 4 GB up.
+            char ix[24], ixs[32], ixx[8];
+            unsigned ext = rr(4);
+            snprintf(ixx, sizeof(ixx), "x%u", i);
+            if (ext == 0 || (ext == 1 && c >= 0)) {
+                snprintf(ix, sizeof(ix), "w%u, %s", i,
+                         ext == 0 ? "sxtw" : "uxtw");
+                snprintf(ixs, sizeof(ixs), "%s #%u", ix, ak[j].s);
+            } else {
+                snprintf(ix, sizeof(ix), "x%u", i);
+                snprintf(ixs, sizeof(ixs), "x%u, lsl #%u", i, ak[j].s);
+            }
             bool st = !load && ak[j].st != NULL;
             bool fp = ak[j].reg == 'd' || ak[j].reg == 's'
                 || ak[j].reg == 'q';
             unsigned d = fp ? rr(8) : !st && rr(3) == 0 ? i
                 : reg_besides(i, i);
             if (scale) {
-                push_text("%s %c%u, [x%u, x%u, lsl #%u]",
-                          st ? ak[j].st : ak[j].ld, ak[j].reg, d, b, i,
-                          ak[j].s);
+                push_text("%s %c%u, [x%u, %s]",
+                          st ? ak[j].st : ak[j].ld, ak[j].reg, d, b, ixs);
             } else {
-                push_text("%s %c%u, [x%u, x%u]", st ? ak[j].st : ak[j].ld,
-                          ak[j].reg, d, b, i);
+                push_text("%s %c%u, [x%u, %s]", st ? ak[j].st : ak[j].ld,
+                          ak[j].reg, d, b, ix);
             }
             // Now and then the chain serves another access or two
             // off the same base, something else between them: one
@@ -1875,13 +1888,13 @@ static void plant_mem_shape(unsigned shape)
                 unsigned d2 = fp2 ? rr(8) : rr(6) == 0 ? i
                     : reg_besides(b, i);
                 if (scale) {
-                    push_text("%s %c%u, [x%u, x%u, lsl #%u]",
+                    push_text("%s %c%u, [x%u, %s]",
                               st2 ? ak[j2].st : ak[j2].ld, ak[j2].reg, d2,
-                              b, i, ak[j2].s);
+                              b, ixs);
                 } else {
-                    push_text("%s %c%u, [x%u, x%u]",
+                    push_text("%s %c%u, [x%u, %s]",
                               st2 ? ak[j2].st : ak[j2].ld, ak[j2].reg, d2,
-                              b, i);
+                              b, rr(3) == 0 ? ix : ixx);
                 }
                 room--;
                 if (!fp2 && !st2 && d2 == i) {
@@ -5158,15 +5171,15 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 126, 143, 50, 50, 174, 50, 50, 50, 50, 50, 130, 57,
+    50, 126, 143, 50, 50, 175, 50, 50, 50, 50, 50, 129, 57,
     // mem 0..22
-    52, 200, 200, 50, 72, 50, 200, 50, 65, 155, 66, 136,
+    52, 200, 200, 50, 72, 50, 200, 50, 65, 155, 67, 136,
     200, 83, 50, 50, 53, 71, 61, 200, 67, 57, 200,
     // arith 0..41
     200, 200, 123, 123, 200, 175, 149, 58, 82, 200, 200, 200,
-    124, 200, 50, 200, 200, 135, 200, 199, 171, 200, 153, 50,
-    138, 50, 87, 50, 53, 160, 51, 50, 126, 50, 67, 62,
-    65, 50, 50, 55, 136, 50,
+    124, 200, 50, 200, 200, 135, 200, 199, 172, 200, 153, 50,
+    137, 50, 87, 50, 53, 160, 51, 50, 126, 50, 67, 62,
+    65, 50, 50, 55, 135, 50,
     // fp 0..11
     76, 91, 50, 59, 55, 55, 151, 76, 50, 50, 58, 110,
     // lse 0..2

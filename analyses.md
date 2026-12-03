@@ -4947,12 +4947,15 @@ there, so they would want the pool bit alone.
   B, H, S, D or Q register, whose scaled offset reaches 4095 x 16 for
   a Q. An FP register is never the constant register, so those
   findings always wait on the liveness scan. FP accesses added
-  2026-12-03: SpiderMonkey wasm 1,157 -> 1,729, Firefox 24 -> 42. Only
-  the `LSL`/`UXTX` index option (a full 64-bit index) qualifies: the
-  chain pins that index's value exactly -- a W-form chain also
-  qualifies, since its W write zeroed `X[63:32]` -- while the
-  `UXTW`/`SXTW`/`SXTX` extend options re-interpret the index register
-  and are left alone.
+  2026-12-03: SpiderMonkey wasm 1,157 -> 1,729, Firefox 24 -> 42. The
+  index is read as the access's option reads it: all 64 bits for
+  `LSL`/`UXTX` and `SXTX` (a W-form chain zeroed `X[63:32]`), the low
+  word zero-extended for `UXTW` and sign-extended for `SXTW`, so
+  `mov w8, #-8 ; ldr x0, [x1, w8, sxtw]` -> `ldur x0, [x1, #-8]`
+  while the same word under `UXTW` is 4 GB less 8 and stays. The
+  extending options were added 2026-12-03 (librustc_driver 370 ->
+  377; the other corpora none), here and in the split and shared
+  folds below.
 * Soundness and the dead-constant question: the fold's saving is the
   deleted MOV, so unlike the strength-reduction folds (whose consumer
   rewrite pays for itself), the finding is deferred through the same
@@ -5038,7 +5041,8 @@ there, so they would want the pool bit alone.
 * **Verification.** `test_mov_reg_offset_split` (13 word-level cases),
   `test_mov_offset_split_sub_pair` (13 for the SUB arm),
   `test_mov_reg_offset_fp` (FP/SIMD accesses, both folds),
-  `test_mov_reg_offset_split_up` (rounding up) and
+  `test_mov_reg_offset_split_up` (rounding up),
+  `test_mov_reg_offset_ext` (extending index options) and
   `fixtures/mov_reg_offset_split.s`; `tools/rwfuzz` mem shape 22 runs
   both arms against offsets of up to 16 MB either way.
 

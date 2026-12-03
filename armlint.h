@@ -2618,11 +2618,10 @@ bool check_mov_zero_to_xzr(armlint_state *state, const cs_insn *insn,
 // set; PRFM excluded) and the STRB/STRH/STR stores, and the SIMD&FP
 // LDR/STR of every register size (a Q scales by 16).
 //
-// Only the LSL/UXTX index option (011) is matched: the index is the
-// full X register, whose value the chain pins exactly -- a W-form
-// chain also qualifies because its W write zeroed X[63:32]. The
-// UXTW/SXTW/SXTX extend options re-interpret the index and are
-// excluded. The base Rn must not be the constant register (the
+// The index is read as the option reads it: the full X register for
+// LSL/UXTX and SXTX -- a W-form chain qualifies because its W write
+// zeroed X[63:32] -- and the low word zero- or sign-extended for UXTW
+// and SXTW; the chain pins all of them. The base Rn must not be the constant register (the
 // rewrite would still read it), nor may a store's data register be
 // (same reason); Rn = 31 means SP in both the register-offset and
 // immediate forms, so SP bases fold soundly.

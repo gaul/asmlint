@@ -11060,7 +11060,8 @@ static void test_mov_reg_offset_split(void)
         { { 0x52947D09u, 0x72A000E9u, 0x38696BE8u, 0xD29A3DA9u, 0xD65F03C0u },
           5, 1, "-> add x9, sp, #0x7a, lsl #12 ; ldrb w8, [x9, #0x3e8]" },
         // Negatives: beyond one shifted ADD; the base is the constant;
-        // misaligned and beyond the unscaled range; a UXTW index; the
+        // misaligned and beyond the unscaled range; (a UXTW index of
+        // the word the chain wrote is no negative: it splits;) the
         // constant register read afterwards.
         { { 0x52800009u, 0x72A02009u, 0xF8696808u, 0xD29A3DA9u, 0xD65F03C0u },
           5, 0, NULL },
@@ -11069,7 +11070,7 @@ static void test_mov_reg_offset_split(void)
         { { 0x52810029u, 0x72A00029u, 0xF8696808u, 0xD29A3DA9u, 0xD65F03C0u },
           5, 0, NULL },
         { { 0x52947D09u, 0x72A000E9u, 0xF8694808u, 0xD29A3DA9u, 0xD65F03C0u },
-          5, 0, NULL },
+          5, 1, "-> add x9, x0, #0x7a, lsl #12 ; ldr x8, [x9, #0x3e8]" },
         { { 0x52947D09u, 0x72A000E9u, 0xF8696808u, 0xF9000009u, 0xD65F03C0u },
           5, 0, NULL },
         // mov w9, #0x8008 is one instruction, past the one immediate's
@@ -11300,13 +11301,14 @@ static void test_mov_reg_offset_fp(void)
         // mov x9, #8; ldr d9, [x1, x9]; str x9, [x1]; ret
         { { 0xD2800109u, 0xFC696829u, 0xF9000029u, 0xD65F03C0u },
           4, 0, NULL },
-        // Negatives: beyond a doubleword's scaled reach; a UXTW index.
+        // Negative: beyond a doubleword's scaled reach. A UXTW index
+        // of the word the chain wrote folds.
         // mov x9, #0x8008; ldr d0, [x1, x9]; mov x9, #0xd1ed; ret
         { { 0xD2900109u, 0xFC696820u, 0xD29A3DA9u, 0xD65F03C0u },
           4, 0, NULL },
         // mov x9, #8; ldr d0, [x1, w9, uxtw]; mov x9, #0xd1ed; ret
         { { 0xD2800109u, 0xFC694820u, 0xD29A3DA9u, 0xD65F03C0u },
-          4, 0, NULL },
+          4, 1, "-> ldr d0, [x1, #0x8]" },
     }, t1_cases[] = {
         // movz w9, #0xa3e8; movk w9, #0x7, lsl #16; ldr d0, [x8, x9]; mov x9, #0xd1ed; ret
         { { 0x52947D09u, 0x72A000E9u, 0xFC696900u, 0xD29A3DA9u, 0xD65F03C0u },
@@ -11622,6 +11624,98 @@ static void test_mov_reg_offset_split_up(void)
                     || (c->detail != NULL
                         && strcmp(detail, c->detail) != 0)) {
                 fprintf(stderr, "test_mov_reg_offset_split_up table %zu case %zu: %d findings, "
+                        "detail \"%s\"\n", t, i, got, detail);
+                assert(0);
+            }
+        }
+    }
+}
+
+// The MOV-chain register-offset folds under the extending index
+// options: UXTW and SXTW read the constant's low word, SXTX all of it.
+static void test_mov_reg_offset_ext(void)
+{
+    static const struct test_mov_reg_offset_ext_case {
+        uint32_t words[8];
+        unsigned n;
+        int expect;
+        const char *detail;
+    } t0_cases[] = {
+        // mov x9, #0x100; ldr x0, [x1, w9, uxtw]; mov x9, #0xd1ed; ret
+        { { 0xD2802009u, 0xF8694820u, 0xD29A3DA9u, 0xD65F03C0u },
+          4, 1, "-> ldr x0, [x1, #0x100]" },
+        // mov w9, #8; ldr x0, [x1, w9, sxtw #3]; mov x9, #0xd1ed; ret
+        { { 0x52800109u, 0xF869D820u, 0xD29A3DA9u, 0xD65F03C0u },
+          4, 1, "-> ldr x0, [x1, #0x40]" },
+        // mov x9, #8; str w0, [x1, x9, sxtx]; mov x9, #0xd1ed; ret
+        { { 0xD2800109u, 0xB829E820u, 0xD29A3DA9u, 0xD65F03C0u },
+          4, 1, "-> str w0, [x1, #0x8]" },
+        // A word of -8: SXTW reads it negative, UXTW as 4 GB less 8.
+        // mov w9, #-8; ldr x0, [x1, w9, sxtw]; mov x9, #0xd1ed; ret
+        { { 0x128000E9u, 0xF869C820u, 0xD29A3DA9u, 0xD65F03C0u },
+          4, 1, "-> ldur x0, [x1, #-0x8]" },
+        // mov w9, #-8; ldr x0, [x1, w9, uxtw]; mov x9, #0xd1ed; ret
+        { { 0x128000E9u, 0xF8694820u, 0xD29A3DA9u, 0xD65F03C0u },
+          4, 0, NULL },
+        // Bits above the word do not count: UXTW of 0x100000010 is 16.
+        // movz x9, #0x10; movk x9, #1, lsl #32; ldr x0, [x1, w9, uxtw]; mov x9, #0xd1ed; ret
+        { { 0xD2800209u, 0xF2C00029u, 0xF8694820u, 0xD29A3DA9u, 0xD65F03C0u },
+          5, 1, "-> ldr x0, [x1, #0x10]" },
+        // movz x9, #0x10; movk x9, #1, lsl #32; ldr x0, [x1, x9]; mov x9, #0xd1ed; ret
+        { { 0xD2800209u, 0xF2C00029u, 0xF8696820u, 0xD29A3DA9u, 0xD65F03C0u },
+          5, 0, NULL },
+    }, t1_cases[] = {
+        // movz w9, #0xa3e8; movk w9, #0x7, lsl #16; ldr x8, [x0, w9, uxtw]; mov x9, #0xd1ed; ret
+        { { 0x52947D09u, 0x72A000E9u, 0xF8694808u, 0xD29A3DA9u, 0xD65F03C0u },
+          5, 1, "-> add x9, x0, #0x7a, lsl #12 ; ldr x8, [x9, #0x3e8]" },
+        // movz w9, #0xa3e8; movk w9, #0x7, lsl #16; ldr d0, [x0, w9, sxtw]; mov x9, #0xd1ed; ret
+        { { 0x52947D09u, 0x72A000E9u, 0xFC69C800u, 0xD29A3DA9u, 0xD65F03C0u },
+          5, 1, "-> add x9, x0, #0x7a, lsl #12 ; ldr d0, [x9, #0x3e8]" },
+        // movz w9, #0x100; movk w9, #0x1, lsl #16; ldr x8, [x0, w9, uxtw #3]; mov x9, #0xd1ed; ret
+        { { 0x52802009u, 0x72A00029u, 0xF8695808u, 0xD29A3DA9u, 0xD65F03C0u },
+          5, 1, "-> add x9, x0, #0x80, lsl #12 ; ldr x8, [x9, #0x800]" },
+    }, t2_cases[] = {
+        // A W chain is negative only under SXTW.
+        // movn w9, #0x7; movk w9, #0xfffe, lsl #16; ldr x8, [x0, w9, sxtw]; mov x9, #0xd1ed; ret
+        { { 0x128000E9u, 0x72BFFFC9u, 0xF869C808u, 0xD29A3DA9u, 0xD65F03C0u },
+          5, 1, "-> sub x9, x0, #0x11, lsl #12 ; ldr x8, [x9, #0xff8]" },
+        // movn w9, #0x7; movk w9, #0xfffe, lsl #16; ldr x8, [x0, w9, uxtw]; mov x9, #0xd1ed; ret
+        { { 0x128000E9u, 0x72BFFFC9u, 0xF8694808u, 0xD29A3DA9u, 0xD65F03C0u },
+          5, 0, NULL },
+    }, t3_cases[] = {
+        // movz w9, #0xa3e8; movk w9, #0x7, lsl #16; ldr x8, [x0, w9, uxtw]; str x8, [x0, x9]; mov x9, #0xd1ed; ret
+        { { 0x52947D09u, 0x72A000E9u, 0xF8694808u, 0xF8296808u, 0xD29A3DA9u, 0xD65F03C0u },
+          6, 1, "-> add x9, x0, #0x7a, lsl #12 ; 2 accesses through x9" },
+        // The second access reads the word another way: another address.
+        // movn w9, #0x7; movk w9, #0xfffe, lsl #16; ldr x8, [x0, w9, sxtw]; str x8, [x0, w9, uxtw]; mov x9, #0xd1ed; ret
+        { { 0x128000E9u, 0x72BFFFC9u, 0xF869C808u, 0xF8294808u, 0xD29A3DA9u, 0xD65F03C0u },
+          6, 0, NULL },
+    };
+    static const struct {
+        const char *name;
+        const struct test_mov_reg_offset_ext_case *cases;
+        size_t n;
+    } tables[] = {
+        { "MOV + register-offset LDR/STR foldable to immediate offset",
+          t0_cases, sizeof(t0_cases) / sizeof(t0_cases[0]) },
+        { "MOV chain + register-offset LDR/STR foldable to ADD + immediate offset",
+          t1_cases, sizeof(t1_cases) / sizeof(t1_cases[0]) },
+        { "MOV chain + register-offset LDR/STR foldable to SUB + immediate offset",
+          t2_cases, sizeof(t2_cases) / sizeof(t2_cases[0]) },
+        { "MOV chain + register-offset accesses foldable to one ADD/SUB + immediate offsets",
+          t3_cases, sizeof(t3_cases) / sizeof(t3_cases[0]) },
+    };
+    char detail[ARMLINT_FINDING_DETAIL_LEN];
+    for (size_t t = 0; t < sizeof(tables) / sizeof(tables[0]); t++) {
+        for (size_t i = 0; i < tables[t].n; i++) {
+            const struct test_mov_reg_offset_ext_case *c = &tables[t].cases[i];
+            detail[0] = '\0';
+            int got = run_lvn_words(c->words, c->n, tables[t].name, detail,
+                                    sizeof(detail));
+            if (got != c->expect
+                    || (c->detail != NULL
+                        && strcmp(detail, c->detail) != 0)) {
+                fprintf(stderr, "test_mov_reg_offset_ext table %zu case %zu: %d findings, "
                         "detail \"%s\"\n", t, i, got, detail);
                 assert(0);
             }
@@ -13832,17 +13926,19 @@ static void test_mov_reg_offset_fold(void)
     movz_x(&code[8], 8, 1, 0);
     assert(run_helper_check(code, 12) == 0);
 
-    // -- Negative: extend index options are not matched. --
+    // -- Positive: the extend options read the constant's low word,
+    //    which the chain pins as well (test_mov_reg_offset_ext has
+    //    the values). --
 
     // UXTW option (010).
     movz_x(&code[0], 8, 16, 0);
     ldst_regoff(&code[4], 3, 1, 8, 1, 8, 2, 0);
-    assert(run_helper_check(code, 8) == 0);
+    assert(run_helper_check(code, 8) == 1);
 
     // SXTW option (110).
     movz_x(&code[0], 8, 16, 0);
     ldst_regoff(&code[4], 3, 1, 8, 1, 8, 6, 0);
-    assert(run_helper_check(code, 8) == 0);
+    assert(run_helper_check(code, 8) == 1);
 
     // -- Negative: offset out of range for every encoding. --
 
@@ -23163,6 +23259,7 @@ int main(void)
     test_mov_add_single_split();
     test_mov_reg_offset_shared();
     test_mov_reg_offset_split_up();
+    test_mov_reg_offset_ext();
     test_and_mov_cmp_ubfx();
     test_mov_cage_orr_add();
     test_cheap_const_copy();
