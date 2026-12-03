@@ -35,6 +35,18 @@ _main:
     add     x16, x2, x16
     ldp     q0, q1, [x16]       // -> add x16, x2, #0x10, lsl #12 ; ldp q0, q1, [x16, #0x20]
     mov     x16, #0
+    // 5c) VIXL's spelling of an offset with low zero bits: shifted
+    //     out of the constant and back in at the ADD (UXTX for SP).
+    mov     x16, #0x2001
+    add     x16, x2, x16, lsl #3
+    ldp     x0, x1, [x16]       // -> add x16, x2, #0x10, lsl #12 ; ldp x0, x1, [x16, #0x8]
+    mov     x16, #0xffffffffffffdfff
+    add     x16, x2, x16, lsl #3
+    stp     x0, x1, [x16]       // -> sub x16, x2, #0x10, lsl #12 ; stp x0, x1, [x16, #-0x8]
+    mov     x16, #0x1002
+    add     x16, sp, x16, lsl #4
+    ldp     q0, q1, [x16]       // -> add x16, sp, #0x10, lsl #12 ; ldp q0, q1, [x16, #0x20]
+    mov     x16, #0
     ret
 
     // A single access through the sum:
@@ -89,5 +101,10 @@ _main:
     movk    x16, #0x1, lsl #16
     add     x16, x1, x16
     ldr     x0, [x16]
+    mov     x16, #0
+    // 11) A shift that takes the constant past 16 MB.
+    mov     x16, #0x2001
+    add     x16, x2, x16, lsl #12
+    ldp     x0, x1, [x16]
     mov     x16, #0
     ret

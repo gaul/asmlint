@@ -11190,6 +11190,35 @@ static void test_mov_offset_split_sub_pair(void)
         // movz x16, #0x8; movk x16, #0x1, lsl #16; sub x16, x16, x2; ldp x0, x1, [x16]; mov x16, #0xd1ed; ret
         { { 0xD2800110u, 0xF2A00030u, 0xCB020210u, 0xA9400600u, 0xD29A3DB0u, 0xD65F03C0u },
           6, 0, NULL },
+        // VIXL shifts an offset with low zero bits out of the constant
+        // and back in at the ADD.
+        // mov x16, #0x2001; add x16, x2, x16, lsl #3; ldp x0, x1, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2840030u, 0x8B100C50u, 0xA9400600u, 0xD29A3DB0u, 0xD65F03C0u },
+          5, 1, "-> add x16, x2, #0x10, lsl #12 ; ldp x0, x1, [x16, #0x8]" },
+        // movn x16, #0x2000; add x16, x2, x16, lsl #3; stp x0, x1, [x16]; mov x16, #0xd1ed; ret
+        { { 0x92840010u, 0x8B100C50u, 0xA9000600u, 0xD29A3DB0u, 0xD65F03C0u },
+          5, 1, "-> sub x16, x2, #0x10, lsl #12 ; stp x0, x1, [x16, #-0x8]" },
+        // An SP base takes the extended form, UXTX #4.
+        // mov x16, #0x1002; add x16, sp, x16, lsl #4; ldp q0, q1, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2820050u, 0x8B3073F0u, 0xAD400600u, 0xD29A3DB0u, 0xD65F03C0u },
+          5, 1, "-> add x16, sp, #0x10, lsl #12 ; ldp q0, q1, [x16, #0x20]" },
+        // movz x16, #0x2001; movk x16, #0x8, lsl #16; add x16, x2, x16, lsl #3; ldp x0, x1, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2840030u, 0xF2A00110u, 0x8B100C50u, 0xA9400600u, 0xD29A3DB0u, 0xD65F03C0u },
+          6, 1, "-> add x16, x2, #0x410, lsl #12 ; ldp x0, x1, [x16, #0x8]" },
+        // mov x16, #0x2001; sub x16, x2, x16, lsl #3; ldp x0, x1, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2840030u, 0xCB100C50u, 0xA9400600u, 0xD29A3DB0u, 0xD65F03C0u },
+          5, 1, "-> sub x16, x2, #0x10, lsl #12 ; ldp x0, x1, [x16, #-0x8]" },
+        // Negative: the base shifted, not the constant; a shift past
+        // 16 MB; an arithmetic shift.
+        // mov x16, #0x2001; add x16, x16, x2, lsl #3; ldp x0, x1, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2840030u, 0x8B020E10u, 0xA9400600u, 0xD29A3DB0u, 0xD65F03C0u },
+          5, 0, NULL },
+        // mov x16, #0x2001; add x16, x2, x16, lsl #12; ldp x0, x1, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2840030u, 0x8B103050u, 0xA9400600u, 0xD29A3DB0u, 0xD65F03C0u },
+          5, 0, NULL },
+        // mov x16, #0x2001; add x16, x2, x16, asr #3; ldp x0, x1, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2840030u, 0x8B900C50u, 0xA9400600u, 0xD29A3DB0u, 0xD65F03C0u },
+          5, 0, NULL },
     }, fb_cases[] = {
         // Proven: the pair fold alone. Unproven, or no pair plan: the two ADDs.
         // movz x16, #0x8; movk x16, #0x1, lsl #16; add x16, x2, x16; ldp x0, x1, [x16]; mov x16, #0xd1ed; ret
@@ -11396,6 +11425,10 @@ static void test_mov_add_single_split(void)
         // movz x16, #0x8; movk x16, #0x1, lsl #16; add x16, x1, x16; ldr x0, [x16, #8]!; mov x16, #0xd1ed; ret
         { { 0xD2800110u, 0xF2A00030u, 0x8B100030u, 0xF8408E00u, 0xD29A3DB0u, 0xD65F03C0u },
           6, 0, NULL },
+        // The constant shifted at the ADD.
+        // mov x16, #0x2001; add x16, x1, x16, lsl #3; ldr x0, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2840030u, 0x8B100C30u, 0xF9400200u, 0xD29A3DB0u, 0xD65F03C0u },
+          5, 1, "-> add x16, x1, #0x10, lsl #12 ; ldr x0, [x16, #0x8]" },
     }, t1_cases[] = {
         // Proven: this fold alone. Unproven, or no plan: the two ADDs.
         // movz x16, #0x8; movk x16, #0x1, lsl #16; add x16, x1, x16; ldr x0, [x16]; mov x16, #0xd1ed; ret

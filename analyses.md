@@ -5119,9 +5119,27 @@ there, so they would want the pool bit alone.
   included) is rounded to a multiple of 4096 either way, kept in a
   shifted ADD or SUB immediate, and the remainder becomes the pair's
   offset: a multiple of its scale within -64..63 scales.
+* VIXL shifts an offset's low zero bits out of the constant, where
+  that leaves one a single MOV builds, and back in at the ADD (the
+  extended form, UXTX, for an SP base). The offset is the constant
+  times the shift, and folds the same way:
+
+  ```
+  mov  x16, #0x2001         ; Ldp(x0, x1, MemOperand(x2, 0x10008))
+  add  x16, x2, x16, lsl #3
+  ldp  x0, x1, [x16]
+                            ->  add x16, x2, #0x10, lsl #12
+                                ldp x0, x1, [x16, #0x8]
+  ```
+
+  This is what VIXL emits for that call; the unshifted ADD is what it
+  emits where the shifted constant still needs two instructions, or
+  the offset is odd.
 * Matched: a chain of at most three links; a 64-bit ADD in either
   operand order, a SUB of the constant, or the extended-register ADD
-  an SP base takes; the ADD writing the constant's register; an
+  an SP base takes; the constant shifted left at the ADD or SUB (LSL,
+  or UXTX #0..4), the offset within 16 MB after the shift; the ADD
+  writing the constant's register; an
   LDP/STP/LDPSW of general or FP/vector registers through it, signed
   offset, no writeback.
 * Soundness: the register holds a different address after the
@@ -5158,10 +5176,17 @@ there, so they would want the pool bit alone.
   librustc_driver or clang; none of them assembles through VIXL's
   pair macro. The shape is VIXL's (ART, and the generated
   MacroAssembler calls the work item was found with).
-* **Verification.** `test_mov_offset_split_sub_pair` (20 pair cases and
-  3 for the two-ADD downgrade), `test_mov_add_single_split` (16 and
+* **VIXL, 2026-12-03:** 764 in 15,328 generated MacroAssembler loads
+  and stores (runtimes/vixl 980736c5; 4,342 of them pairs VIXL
+  expands), 279 through a shifted ADD. Not read: a constant
+  VIXL builds with an ORR of a bitmask immediate, which starts no MOV
+  chain (32 pairs, all at -0xfff000 less a scale or two). None in
+  ART's boot.oat.
+* **Verification.** `test_mov_offset_split_sub_pair` (28 pair cases and
+  3 for the two-ADD downgrade), `test_mov_add_single_split` (17 and
   3), `fixtures/mov_add_pair_split.s`, and
-  `tools/rwfuzz` mem shape 22.
+  `tools/rwfuzz` mem shape 22, which does not generate the shifted
+  ADD.
 
 ## MUL + ADD/SUB foldable to MADD/MSUB
 

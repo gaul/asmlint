@@ -23122,8 +23122,9 @@ bool check_mov_add_pair_split(armlint_state *state, const cs_insn *insn,
     }
 
     // The ADD/SUB of the chain into the chain's own register: the
-    // 64-bit plain shifted-register form, or the extended form (UXTX,
-    // no shift) that an SP base takes.
+    // 64-bit shifted-register form, or the extended form (UXTX) that
+    // an SP base takes. Either may shift the constant left, which is
+    // how VIXL spells an offset with low zero bits.
     if (!state->mov_active || state->mov_insn_count < 1
             || state->mov_insn_count > ARMLINT_FINDING_LINES - 2u
             || (state->mov_insn_count > 1 && mov_chain_reported(state))) {
@@ -23135,10 +23136,12 @@ bool check_mov_add_pair_split(armlint_state *state, const cs_insn *insn,
     unsigned rm = (op >> 16) & 0x1Fu;
     bool is_sub = ((op >> 30) & 1u) != 0;
     unsigned base;
-    if ((op & 0xBFE0FC00u) == 0x8B000000u) {
+    unsigned shift;
+    if ((op & 0xBFE00000u) == 0x8B000000u) {
+        shift = (op >> 10) & 0x3Fu;
         if (rm == rc) {
             base = rn;
-        } else if (rn == rc && !is_sub) {
+        } else if (rn == rc && !is_sub && shift == 0) {
             base = rm;
         } else {
             return false;
@@ -23146,7 +23149,11 @@ bool check_mov_add_pair_split(armlint_state *state, const cs_insn *insn,
         if (base == 31) {
             return false;       // ZR: a copy of the constant
         }
-    } else if ((op & 0xBFE0FC00u) == 0x8B206000u && rn == 31 && rm == rc) {
+    } else if ((op & 0xBFE0E000u) == 0x8B206000u && rn == 31 && rm == rc) {
+        shift = (op >> 10) & 0x7u;
+        if (shift > 4) {
+            return false;       // reserved
+        }
         base = 31;
     } else {
         return false;
@@ -23155,6 +23162,10 @@ bool check_mov_add_pair_split(armlint_state *state, const cs_insn *insn,
         return false;
     }
     int64_t v = (int64_t)state->mov_value;
+    if (v <= -0x1000000 || v >= 0x1000000 || shift >= 24) {
+        return false;
+    }
+    v *= (int64_t)1 << shift;
     if (v <= -0x1000000 || v >= 0x1000000) {
         return false;
     }
