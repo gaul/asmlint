@@ -1734,7 +1734,11 @@ static void plant_mem_shape(unsigned shape)
         char r = x ? 'x' : 'w';
         unsigned regbits = x ? 64u : 32u;
         unsigned d = rr(3) == 0 ? reg_besides(t, t) : t;
+        // SP's moves are structural: the control arm, deleting the
+        // SUB, would have the STP write into rwfuzz's own frame and
+        // the ADD leave SP 32 bytes high for the epilogue.
         push_text("sub sp, sp, #32");
+        body[nbody - 1].structural = true;
         push_text("stp x%u, x%u, [sp, #8]", i, b);
         push_text("%s %c%u, [sp, #%u]",
                   off % bytes != 0 ? (bits == 16 ? "ldurh" : "ldur")
@@ -1776,6 +1780,7 @@ static void plant_mem_shape(unsigned shape)
         }
         }
         push_text("add sp, sp, #32");
+        body[nbody - 1].structural = true;
         if (d != t) {
             mostly_kill(t);
         }
