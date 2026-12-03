@@ -12905,10 +12905,14 @@ bool check_mov_add_sub_imm_fold(armlint_state *state, const cs_insn *insn,
 // offset rounds to a multiple of 4096 either way, and the remainder
 // must be one the access encodes: for a pair a multiple of its scale
 // within the signed seven bits, for a single access a scaled unsigned
-// offset or an unscaled one. A GPR store of RD itself stores the
-// address, which the rewrite changes.
+// offset or an unscaled one. Failing that, an unshifted ADD/SUB
+// immediate takes what the access cannot -- an offset its size does
+// not divide, just past 4096 -- and the access the nearest multiple of
+// its size. A GPR store of RD itself stores the address, which the
+// rewrite changes.
 struct pair_split {
     bool sub;           // SUB #hi, LSL #12 rather than ADD
+    bool plain;         // #hi is unshifted: the offset's odd part
     unsigned hi;
     int lo;             // the pair's new byte offset
     bool pair;
@@ -23115,7 +23119,25 @@ static bool mov_add_access_plan(int64_t off, unsigned rd, uint32_t op,
         form = mem_access_offset_form(&a, lo);
         if (form != 0) {
             ps->sub = h < 0;
+            ps->plain = false;
             ps->hi = (unsigned)(h < 0 ? -h : h);
+            ps->lo = (int)lo;
+        }
+    }
+    // The unshifted immediate: the access's offset the multiple of its
+    // size nearest zero that leaves one, above zero first.
+    int64_t unit = (int64_t)1 << a.scale;
+    for (int64_t k = 1; k <= 2 * 4095 && form == 0; k++) {
+        int64_t lo = (k + 1) / 2 * unit * ((k & 1) != 0 ? 1 : -1);
+        int64_t imm = total - lo;
+        if (imm == 0 || imm < -0xFFF || imm > 0xFFF) {
+            continue;
+        }
+        form = mem_access_offset_form(&a, lo);
+        if (form != 0) {
+            ps->sub = imm < 0;
+            ps->plain = true;
+            ps->hi = (unsigned)(imm < 0 ? -imm : imm);
             ps->lo = (int)lo;
         }
     }
@@ -23182,8 +23204,9 @@ bool check_mov_add_pair_split(armlint_state *state, const cs_insn *insn,
         format_base_reg(rd_buf, sizeof(rd_buf), rd);
         format_addr(addr_buf, sizeof(addr_buf), rd_buf, ps.lo);
         snprintf(out->detail, sizeof(out->detail),
-            "-> %s x%u, %s, #0x%x, lsl #12 ; %s, %s",
-            ps.sub ? "sub" : "add", rd, base_buf, ps.hi, ps.head, addr_buf);
+            "-> %s x%u, %s, #0x%x%s ; %s, %s",
+            ps.sub ? "sub" : "add", rd, base_buf, ps.hi,
+            ps.plain ? "" : ", lsl #12", ps.head, addr_buf);
         finding_rewrite_tail(out);
         snprintf(out->lines[out->insn_count - 1u],
             sizeof(out->lines[0]), "%s %s", insn->mnemonic, insn->op_str);

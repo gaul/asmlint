@@ -46,6 +46,11 @@ _main:
     mov     x16, #0x1002
     add     x16, sp, x16, lsl #4
     ldp     q0, q1, [x16]       // -> add x16, sp, #0x10, lsl #12 ; ldp q0, q1, [x16, #0x20]
+    // 5e) An offset the pair's size does not divide, just past 4096:
+    //     an unshifted ADD takes the odd part.
+    mov     x16, #0x1001
+    add     x16, x2, x16
+    ldp     w0, w1, [x16]       // -> add x16, x2, #0xffd ; ldp w0, w1, [x16, #0x4]
     // 5d) The constant a bitmask immediate, which an ORR builds.
     mov     x16, #0xffffffffffe001ff
     add     x16, x2, x16, lsl #3

@@ -11237,6 +11237,22 @@ static void test_mov_offset_split_sub_pair(void)
         // mov x16, #0x2001; add x16, x2, x16, asr #3; ldp x0, x1, [x16]; mov x16, #0xd1ed; ret
         { { 0xD2840030u, 0x8B900C50u, 0xA9400600u, 0xD29A3DB0u, 0xD65F03C0u },
           5, 0, NULL },
+        // An offset the pair's size does not divide, just past 4096:
+        // the odd part in an unshifted ADD or SUB, and the pair the
+        // nearest multiple of its size.
+        // mov x16, #0x1001; add x16, x2, x16; ldp w0, w1, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2820030u, 0x8B100050u, 0x29400600u, 0xD29A3DB0u, 0xD65F03C0u },
+          5, 1, "-> add x16, x2, #0xffd ; ldp w0, w1, [x16, #0x4]" },
+        // movn x16, #0x1008; add x16, x2, x16; ldp w0, w1, [x16]; mov x16, #0xd1ed; ret
+        { { 0x92820110u, 0x8B100050u, 0x29400600u, 0xD29A3DB0u, 0xD65F03C0u },
+          5, 1, "-> sub x16, x2, #0xffd ; ldp w0, w1, [x16, #-0xc]" },
+        // mov x16, #0x1007; add x16, x2, x16; ldp x0, x1, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD28200F0u, 0x8B100050u, 0xA9400600u, 0xD29A3DB0u, 0xD65F03C0u },
+          5, 1, "-> add x16, x2, #0xfff ; ldp x0, x1, [x16, #0x8]" },
+        // Negative: 0x11f9 is past 0xfff and the pair's 0x1f8.
+        // mov x16, #0x11f9; add x16, x2, x16; ldp x0, x1, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2823F30u, 0x8B100050u, 0xA9400600u, 0xD29A3DB0u, 0xD65F03C0u },
+          5, 0, NULL },
     }, fb_cases[] = {
         // Proven: the pair fold alone. Unproven, or no pair plan: the two ADDs.
         // movz x16, #0x8; movk x16, #0x1, lsl #16; add x16, x2, x16; ldp x0, x1, [x16]; mov x16, #0xd1ed; ret
@@ -11447,6 +11463,11 @@ static void test_mov_add_single_split(void)
         // mov x16, #0x2001; add x16, x1, x16, lsl #3; ldr x0, [x16]; mov x16, #0xd1ed; ret
         { { 0xD2840030u, 0x8B100C30u, 0xF9400200u, 0xD29A3DB0u, 0xD65F03C0u },
           5, 1, "-> add x16, x1, #0x10, lsl #12 ; ldr x0, [x16, #0x8]" },
+        // No multiple of 4096 leaves an offset the load encodes; an
+        // unshifted ADD of the odd part does.
+        // mov x16, #0x1801; add x16, x1, x16; ldr x0, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2830030u, 0x8B100030u, 0xF9400200u, 0xD29A3DB0u, 0xD65F03C0u },
+          5, 1, "-> add x16, x1, #0xff9 ; ldr x0, [x16, #0x808]" },
     }, t1_cases[] = {
         // Proven: this fold alone. Unproven, or no plan: the two ADDs.
         // movz x16, #0x8; movk x16, #0x1, lsl #16; add x16, x1, x16; ldr x0, [x16]; mov x16, #0xd1ed; ret

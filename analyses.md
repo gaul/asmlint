@@ -5143,6 +5143,21 @@ there, so they would want the pool bit alone.
   This is what VIXL emits for that call; the unshifted ADD is what it
   emits where the shifted constant still needs two instructions, or
   the offset is odd.
+* Where no multiple of 4096 leaves an offset the access encodes, an
+  unshifted immediate may: the ADD or SUB takes the part the access
+  cannot, and the access the multiple of its size nearest zero.
+  That is a pair's offset its size does not divide, just past 4096:
+
+  ```
+  mov  x16, #0x1001         ; Ldp(w0, w1, MemOperand(x2, 0x1001))
+  add  x16, x2, x16
+  ldp  w0, w1, [x16]
+                            ->  add x16, x2, #0xffd
+                                ldp w0, w1, [x16, #0x4]
+  ```
+
+  It reaches 0xfff plus the pair's 63 scales, or a single access's
+  scaled offset.
 * Matched: a chain of at most three links; a 64-bit ADD in either
   operand order, a SUB of the constant, or the extended-register ADD
   an SP base takes; the constant shifted left at the ADD or SUB (LSL,
@@ -5184,13 +5199,14 @@ there, so they would want the pool bit alone.
   librustc_driver or clang; none of them assembles through VIXL's
   pair macro. The shape is VIXL's (ART, and the generated
   MacroAssembler calls the work item was found with).
-* **VIXL, 2026-12-03:** 800 in 15,328 generated MacroAssembler loads
+* **VIXL, 2026-12-03:** 924 in 15,328 generated MacroAssembler loads
   and stores (runtimes/vixl 980736c5; 4,342 of them pairs VIXL
   expands), 311 through a shifted ADD -- every such pair a shorter
-  sequence exists for. 36 of the 800 have a constant VIXL builds with
-  an ORR of a bitmask immediate. None in ART's boot.oat.
-* **Verification.** `test_mov_offset_split_sub_pair` (28 pair cases and
-  3 for the two-ADD downgrade), `test_mov_add_single_split` (17 and
+  sequence exists for -- and 124 with an unshifted immediate. 36 of
+  the 924 have a constant VIXL builds with an ORR of a bitmask
+  immediate. None in ART's boot.oat.
+* **Verification.** `test_mov_offset_split_sub_pair` (32 pair cases and
+  3 for the two-ADD downgrade), `test_mov_add_single_split` (18 and
   3), `test_mov_chain_orr_start` (5, across the chain's consumers),
   `fixtures/mov_add_pair_split.s`, and
   `tools/rwfuzz` mem shape 22, which generates neither the shifted
