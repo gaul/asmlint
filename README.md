@@ -143,6 +143,14 @@ not yet implemented live in [TODO.md](TODO.md).
 | [`add #a` + `ldr`/`str [xt]` (incl. `mov xt, sp`)](analyses.md#add--ldr-foldable-to-immediate-offset-ldr) | `ldr`/`str [xn, #a]` / `ldr [sp]` |
 | [`ldr`/`ldp [xn]` + `add`/`sub xn`](analyses.md#ldrstr-or-ldpstp--addsub-foldable-to-post-indexed-form) | `ldr [xn], #±imm` / `ldp [sp], #imm` (post-index) |
 | [`add`/`sub xn` + `ldr`/`stp [xn]`](analyses.md#addsub--ldrstr-or-ldpstp-foldable-to-pre-indexed-form) | `ldr [xn, #±imm]!` / `stp [sp, #-imm]!` (pre-index) |
+| [`and`/`orr`/`eor`/`sub`/`bic vd, vn, vn`](analyses.md#vector-self-op-identity-andorreorsubbic-vd-vn-vn) | `mov vd, vn` / `movi vd, #0` |
+| [`and`/`orr`/`eor`/`add`/`sub`/`mul rd, rn, zr`](analyses.md#zr-operand-alu-spelling-andorreorbicorneonaddsubmul-rd-rn-zr) | `mov rd, rn` / `mov rd, zr` |
+| [`and #mask` + `mov #C` + `cmp`](analyses.md#and--mov--cmp-of-a-masked-field-foldable-to-ubfx--cmp-imm) | `ubfx` + `cmp #(C >> tz)` |
+| [`mov xd, xs` + `add`/`sub xd, xd, #imm`](analyses.md#mov--addsub-foldable-to-the-original-source) | `add`/`sub xd, xs, #imm` |
+| [`mov sp, xn` + a write of `sp` that does not read it](analyses.md#mov-to-sp-overwritten-unread) | delete the `mov` |
+| [`mov #C` + `and`/`tst` of an operand whose known bits make C a bitmask](analyses.md#mov--andtst-that-known-bits-make-a-bitmask-immediate) | `and`/`tst #mask` |
+| [`add #a` + `ldp`/`stp [xt, #b]`](analyses.md#add--ldpstp-foldable-to-immediate-offset-ldpstp) | `ldp`/`stp [xn, #(a+b)]` |
+| [`add #a` + several accesses `[xt, #b]`](analyses.md#add-foldable-into-every-access-it-feeds) | every access rebased on `xn`, the `add` deleted |
 
 Besides the lint scan the driver has census and audit modes, each
 described in [modes.md](modes.md):

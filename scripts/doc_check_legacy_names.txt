@@ -1,0 +1,86 @@
+# Finding names that analyses.md documents under other wording, as of
+# 2026-12-03 when scripts/doc_check.py began checking them. This list
+# may only shrink: a new finding name must appear in analyses.md.
+ADD + LDP foldable to immediate-offset LDP
+ADD + LDP foldable to pre-indexed LDP
+ADD + LDR foldable to pre-indexed LDR
+ADD + STLR foldable to STLUR (LRCPC2)
+ADD + STP foldable to pre-indexed STP
+ADD + STR foldable to pre-indexed STR
+ADD/SUB of a live extend foldable to extended-register form
+ADDS + CMN of identical operands: redundant compare
+ADR + BR foldable to direct branch
+ADR + load of its target foldable to LDR (literal)
+AND+LSL foldable into UBFIZ
+AND+LSR foldable into UBFX
+BFI synthesis via AND-UBFIZ-ORR
+BFXIL synthesis via AND-AND-ORR
+CBZ/CBNZ of a live CSET foldable to B.cond
+CMP #0 + sign CSET/CSETM foldable to LSR/ASR
+CMP #0 of a live CSET is redundant
+CSET + EOR #1 foldable to inverted CSET
+CSET + NEG foldable to CSETM
+CSET + TBZ/TBNZ #0 foldable into B.cond
+EOR #1 of a live CSET foldable to inverted CSET
+LDP + ADD foldable to post-indexed LDP
+LDP + SUB foldable to post-indexed LDP
+LDR + ADD foldable to post-indexed LDR
+LDR + SUB foldable to post-indexed LDR
+LSL+LSR/ASR foldable into bitfield op
+LSR+AND foldable into UBFX
+LSR+LSL foldable into bit-clearing AND
+MNEG by constant foldable to neg/sub
+MOV + ADD/SUB/CMP: constant has an add/sub immediate form (const audit)
+MOV + ADD/SUB/CMP: constant has no add/sub immediate form (imm audit)
+MOV + AND/ORR/EOR foldable to bitmask immediate
+MOV + AND/ORR/EOR foldable to two logical immediates
+MOV + AND/ORR/EOR/TST: constant is a bitmask immediate (const audit)
+MOV + AND/ORR/EOR/TST: constant is not a bitmask immediate (imm audit)
+MOV + BIC/ORN/EON foldable to two logical immediates
+MOV + CCMP/CCMN: constant is outside imm5 (imm audit)
+MOV + CCMP/CCMN: constant is within imm5 (const audit)
+MOV + ORR with the V8 cage base foldable to ADD immediate
+MOV + register-offset LDR/STR: constant has an immediate-offset form (const audit)
+MOV + register-offset LDR/STR: constant has no immediate-offset form (imm audit)
+MOV of one-instruction constant foldable to MOV #imm
+MOVI #0 + vector compare foldable to compare-with-zero
+MVN + CSEL foldable to CSINV
+NEG of a live CSET foldable to CSETM
+STP + ADD foldable to post-indexed STP
+STP + SUB foldable to post-indexed STP
+STR + ADD foldable to post-indexed STR
+STR + SUB foldable to post-indexed STR
+SUB + LDP foldable to pre-indexed LDP
+SUB + LDR foldable to pre-indexed LDR
+SUB + STP foldable to pre-indexed STP
+SUB + STR foldable to pre-indexed STR
+SUBS + CMP of identical operands: redundant compare
+TBZ/TBNZ #0 of a live CSET foldable to B.cond
+TST single-bit + CSET foldable into UBFX
+TST single-bit + CSETM foldable into SBFX
+TST+B.EQ/NE foldable into TBZ/TBNZ
+adjacent LDRSWs foldable into LDPSW
+adjacent LDRSWs foldable into LDPSW (reverse order)
+adjacent LDRs foldable into LDP
+adjacent LDRs foldable into LDP (reverse order)
+adjacent STRs foldable into STP
+adjacent STRs foldable into STP (reverse order)
+adjacent zero STRs foldable into STR xzr
+chained register copy foldable to the original source
+conditional branch that is always taken
+conditional branch that is never taken
+conditional select decided by known flags
+copy-back register MOV is redundant
+dead sign-extension masked by zero-extension
+extend + ADD/SUB foldable to extended-register form
+extension discarded by logical-op shift is redundant
+operation on known values foldable to MOV #imm
+operation on known values leaves its register unchanged
+redundant MOV to self
+redundant sign-extension after sign-extending op
+redundant zero-CMP/TST after flag-setting ALU
+redundant zero-extension after zeroing op
+register already holds the recomputed value
+register write overwritten unread
+shift + shifted OR/EOR/ADD foldable into EXTR
+shift + shifted OR/EOR/ADD foldable into ROR

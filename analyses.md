@@ -1886,7 +1886,7 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
 * The compare must not read the producer's destination (`Rd` among
   the compared registers reads the result, not the original
   operand). Distinct from the
-  [redundant `CMP` after S-variant](#redundant-cmp-after-s-variant)
+  [redundant `CMP` after S-variant](#redundant-zero-cmptst-after-a-flag-setting-alu)
   check, which flags the compare of the RESULT against zero; this
   one flags the compare of the operands, and it needs no NZCV scan:
   the flags after the drop are bit-identical, unconditionally.
@@ -1971,7 +1971,7 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
 * `add wt, ws, #1 ; csel wd, wn, wt, cc` instead of
   `csinc wd, wn, ws, cc`: CSINC's else-branch is an increment
   (`Rd = cond ? Rn : Rm + 1`), the exact mirror of the
-  [`NEG` -> `CSNEG`](#neg--addsubcsel-foldable-to-negated-operand-form)
+  [`NEG` -> `CSNEG`](#neg--addsub-foldable-to-subadd)
   and `MVN` -> `CSINV` consumers. The else slot carries the
   condition over; the then slot swaps operands and inverts it
   (`csel wd, wt, wm, cc` -> `csinc wd, wm, ws, !cc`).
@@ -5333,7 +5333,7 @@ there, so they would want the pool bit alone.
   excluded.
 * A `CSEL` consumer folds to `CSINV`, whose else-branch is a
   complement (`Rd = cond ? Rn : ~Rm`) -- the exact mirror of the
-  [`NEG` + `CSEL` -> `CSNEG`](#neg--addsubcsel-foldable-to-negated-operand-form)
+  [`NEG` + `CSEL` -> `CSNEG`](#neg--addsub-foldable-to-subadd)
   fold: the else slot carries the condition over
   (`mvn wt, ws ; csel wd, wn, wt, cc` -> `csinv wd, wn, ws, cc`),
   the then slot swaps operands and inverts it. AL/NV, `Rd = 31`,

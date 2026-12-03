@@ -37,6 +37,7 @@ armlint: armlint.o main.o
 test: armlint.o armlint_test.o
 	$(CC) $(CFLAGS) armlint.o armlint_test.o $(CAPSTONE_LIBS) -pthread -o armlint_test
 	./armlint_test
+	./scripts/doc_check.py
 
 # Snapshot-based integration suite under fixtures/. Each .s is
 # assembled with clang -arch arm64 and diffed against the matching

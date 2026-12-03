@@ -289,6 +289,15 @@ regenerate the
 snapshots with `make integration-test-regen` and review the diff
 before committing.
 
+`make test` also runs `scripts/doc_check.py`, which ties these
+documents to the code: every link between the Markdown files must
+resolve, every analysis in [analyses.md](analyses.md) must have a row
+in the README's table, every finding name armlint reports must appear
+in analyses.md, and the forward scan's length stated above must be
+the code's. The names that older sections document under other
+wording are listed in `scripts/doc_check_legacy_names.txt`, which may
+only shrink.
+
 On an AArch64 host, `make rwfuzz-test` runs armlint's advice:
 `tools/rwfuzz` (see [Mining tools](tools.md#mining-tools)) applies every
 finding's rewrite to random programs and runs original and rewrite
