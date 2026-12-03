@@ -9679,6 +9679,24 @@ static void test_mov_add_sub_split(void)
         { { MOVZ_W, MOVK_W, 0xCA040063u, 0x8B090015u, KILL }, 5, 0, NULL },
         { { MOVZ_W, MOVK_W, 0x8B09001Fu, KILL }, 4, 0, NULL },
         { { MOVZ_W, MOVK_W, 0x8B0903F5u, KILL }, 4, 0, NULL },
+        // An SP base takes the extended-register form: VIXL's sum of
+        // a pair's offset and SP, in place, and a SUB into another
+        // register.
+        // add x9, sp, x9
+        { { MOVZ_W, MOVK_W, 0x8B2963E9u }, 3, 1,
+          "-> add x9, sp, #0x1d, lsl #12 ; add x9, x9, #0xeb8 "
+          "(a cycle more: sp passes two dependent adds)" },
+        // sub x21, sp, x9
+        { { MOVZ_W, MOVK_W, 0xCB2963F5u, KILL }, 4, 1,
+          "-> sub x21, sp, #0x1d, lsl #12 ; sub x21, x21, #0xeb8 "
+          "(a cycle more: sp passes two dependent subs)" },
+        // Not into SP, which would hold a partial sum; nor a shifted
+        // or sign-extended constant; nor the flag-setting form.
+        // add sp, sp, x9; add x21, sp, x9, lsl #2; add x21, sp, w9, sxtw; adds x21, sp, x9
+        { { MOVZ_W, MOVK_W, 0x8B2963FFu, KILL }, 4, 0, NULL },
+        { { MOVZ_W, MOVK_W, 0x8B296BF5u, KILL }, 4, 0, NULL },
+        { { MOVZ_W, MOVK_W, 0x8B29C3F5u, KILL }, 4, 0, NULL },
+        { { MOVZ_W, MOVK_W, 0xAB2963F5u, KILL }, 4, 0, NULL },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         check_word_case("mov_add_sub_split", i, name, cases[i].words, cases[i].n,

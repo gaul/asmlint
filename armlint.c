@@ -12930,13 +12930,31 @@ bool check_mov_add_sub_split(armlint_state *state, const cs_insn *insn,
     uint32_t op = insn_word(insn);
     unsigned sf, rd, rn, rm;
     bool is_sub, is_s;
-    if (!decode_add_sub_shifted_lsl0(op, &sf, &is_sub, &is_s,
-                                     &rd, &rn, &rm)) {
+    // The extended-register form, which an SP base takes: Rn = 31 is
+    // SP there, and the constant is Rm, read whole (UXTX, or UXTW for
+    // a W sum) and unshifted.
+    bool extended = false;
+    if ((op & 0x1FE00000u) == 0x0B200000u) {
+        sf = op >> 31;
+        unsigned option = (op >> 13) & 0x7u;
+        if (((op >> 10) & 0x7u) != 0
+                || (option != 3u && (sf || option != 2u))) {
+            return false;
+        }
+        extended = true;
+        is_sub = ((op >> 30) & 1u) != 0;
+        is_s = ((op >> 29) & 1u) != 0;
+        rd = op & 0x1Fu;
+        rn = (op >> 5) & 0x1Fu;
+        rm = (op >> 16) & 0x1Fu;
+    } else if (!decode_add_sub_shifted_lsl0(op, &sf, &is_sub, &is_s,
+                                            &rd, &rn, &rm)) {
         return false;
     }
     // Two instructions set the flags of their own partial sums, not of
     // the whole one, so only the plain forms split. A write to ZR is
-    // dead code.
+    // dead code, and one to SP would leave the stack pointer at a
+    // partial sum between the two.
     if (is_s || rd == 31) {
         return false;
     }
@@ -12946,7 +12964,12 @@ bool check_mov_add_sub_split(armlint_state *state, const cs_insn *insn,
     // (a MOV of the constant) nor the constant register itself (whose
     // chain could then never be deleted).
     unsigned other;
-    if (is_sub) {
+    if (extended) {
+        if (rm != state->mov_rd) {
+            return false;
+        }
+        other = rn;
+    } else if (is_sub) {
         if (rm != state->mov_rd) {
             return false;
         }
@@ -12958,7 +12981,7 @@ bool check_mov_add_sub_split(armlint_state *state, const cs_insn *insn,
     } else {
         return false;
     }
-    if (other == 31 || other == state->mov_rd) {
+    if ((other == 31 && !extended) || other == state->mov_rd) {
         return false;
     }
 
@@ -12995,13 +13018,19 @@ bool check_mov_add_sub_split(armlint_state *state, const cs_insn *insn,
 
     char w_or_x = sf ? 'x' : 'w';
     const char *mnem = is_sub != crossed ? "sub" : "add";
+    char other_buf[8];
+    if (other == 31) {
+        snprintf(other_buf, sizeof(other_buf), "%s", sf ? "sp" : "wsp");
+    } else {
+        snprintf(other_buf, sizeof(other_buf), "%c%u", w_or_x, other);
+    }
     out->name = "MOV + ADD/SUB foldable to two immediate ADD/SUBs";
     out->start_offset = state->mov_start_offset;
     out->insn_count = state->mov_insn_count + 1;
     clear_finding_strings(out);
     snprintf(out->detail, sizeof(out->detail),
-        "-> %s %c%u, %c%u, #0x%x, lsl #12 ; %s %c%u, %c%u, #0x%x",
-        mnem, w_or_x, rd, w_or_x, other, hi,
+        "-> %s %c%u, %s, #0x%x, lsl #12 ; %s %c%u, %c%u, #0x%x",
+        mnem, w_or_x, rd, other_buf, hi,
         mnem, w_or_x, rd, w_or_x, rd, lo);
     // The chain built the constant beside the other operand, which then
     // waited on one ADD/SUB; the rewrite's two are in series. Say so:
@@ -13009,8 +13038,8 @@ bool check_mov_add_sub_split(armlint_state *state, const cs_insn *insn,
     // that operand is the late one.
     size_t n = strlen(out->detail);
     snprintf(out->detail + n, sizeof(out->detail) - n,
-        " (a cycle more: %c%u passes two dependent %ss)",
-        w_or_x, other, mnem);
+        " (a cycle more: %s passes two dependent %ss)",
+        other_buf, mnem);
     finding_rewrite_tail(out);
 
     char chain_w_or_x = state->mov_is_64bit ? 'x' : 'w';

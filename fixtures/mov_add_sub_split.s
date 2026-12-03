@@ -90,6 +90,20 @@ _far:
     mov     x9, #0
     ret
 
+    // An SP base, which takes the extended-register ADD: reported.
+    // Into SP itself: not.
+    .globl  _sp_base
+    .p2align 2
+_sp_base:
+    mov     x16, #0x2345
+    movk    x16, #0x1, lsl #16
+    add     x16, sp, x16        // -> add x16, sp, #0x12, lsl #12 ; add x16, x16, #0x345
+    mov     x9, #0x2345
+    movk    x9, #0x1, lsl #16
+    add     sp, sp, x9
+    mov     x9, #0
+    ret
+
     .globl  _call
     .p2align 2
 _call:

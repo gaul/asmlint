@@ -2222,6 +2222,10 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   one. The operand rules are the one-immediate fold's: SUB takes the
   constant in Rm only, the other operand is neither ZR nor the
   constant register, and the consumer follows the chain directly.
+  An SP base takes the extended-register form (`add x16, sp, x16`,
+  which is UXTX with no shift) and splits the same way, the first
+  ADD/SUB reading SP; a sum written to SP is left alone, since the
+  stack pointer would hold a partial sum between the two.
   With either 12-bit half zero, one immediate does, and that is the
   one-immediate fold's. A chain the
   [suboptimal MOVZ/MOVK sequence](#suboptimal-movzmovk-sequence) check
@@ -2250,6 +2254,9 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   cycles: 871 samples at 18 of them, 755 at one site in
   8bitbench-wasm. Whether the two-ADD form is faster there was not
   measured.
+* **VIXL, 2026-12-03:** 652 in 15,328 generated MacroAssembler loads
+  and stores (runtimes/vixl 980736c5), each the sum a pair is then
+  read through, 385 of them on an SP base.
 * **Corpus, 2026-09-29:** librustc_driver 696, Firefox libxul.so 109,
   go 70, uutils 28, clang 4, HotSpot's javac run 2, SpiderMonkey's
   Octane run 1; V8's Octane run, bash, dyld, ssh and libcrypto none.

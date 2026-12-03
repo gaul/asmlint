@@ -18,13 +18,19 @@ MOV + ADD/SUB foldable to two immediate ADD/SUBs at offset: 0x40 <_md5>: -> sub 
   movk w9, #0xfffa, lsl #16
   add w0, w0, w9
 
+MOV + ADD/SUB foldable to two immediate ADD/SUBs at offset: 0xa4 <_sp_base>: -> add x16, sp, #0x12, lsl #12 ; add x16, x16, #0x345 (a cycle more: sp passes two dependent adds) (3 instructions)
+  movz x16, #0x2345
+  movk x16, #0x1, lsl #16
+  add x16, sp, x16
+
 Optimization opportunities by type:
-       4  MOV + ADD/SUB foldable to two immediate ADD/SUBs
+       5  MOV + ADD/SUB foldable to two immediate ADD/SUBs
 
 Optimization opportunities by function:
        1  _field
        1  _in_place
        1  _md5
        1  _negative
+       1  _sp_base
 
-4 optimization opportunities in 47 instructions
+5 optimization opportunities in 55 instructions
