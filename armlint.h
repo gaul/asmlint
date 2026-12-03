@@ -2604,7 +2604,7 @@ bool check_mov_zero_to_xzr(armlint_state *state, const cs_insn *insn,
                            size_t offset, armlint_finding *out);
 
 // Detect a MOV chain materialising a constant C, immediately followed
-// by an integer register-offset load or store whose index register Rm
+// by a register-offset load or store whose index register Rm
 // is the constant. The access folds to the immediate-offset form,
 // making the MOV dead:
 //   mov x8, #256 ; ldr x0, [x1, x8]         -> ldr x0, [x1, #256]
@@ -2615,8 +2615,8 @@ bool check_mov_zero_to_xzr(armlint_state *state, const cs_insn *insn,
 // offset is non-negative, size-aligned, and within 12 bits, else the
 // unscaled LDUR/STUR form when within [-256, 255]. All integer sizes
 // fold, both the zero- and sign-extending loads (classify_int_load's
-// set; PRFM excluded) and the STRB/STRH/STR stores. SIMD&FP accesses
-// are not matched.
+// set; PRFM excluded) and the STRB/STRH/STR stores, and the SIMD&FP
+// LDR/STR of every register size (a Q scales by 16).
 //
 // Only the LSL/UXTX index option (011) is matched: the index is the
 // full X register, whose value the chain pins exactly -- a W-form

@@ -72,6 +72,20 @@ _main:
     mov     x9, #0
     ret
 
+    // FP/SIMD accesses:
+    // 10a) A doubleword and a 128-bit store.
+    movz    w9, #0xa3e8
+    movk    w9, #7, lsl #16
+    ldr     d0, [x8, x9]        // -> add x9, x8, #0x7a, lsl #12 ; ldr d0, [x9, #0x3e8]
+    movz    w9, #0xa3f0
+    movk    w9, #7, lsl #16
+    str     q1, [x8, x9]        // -> add x9, x8, #0x7a, lsl #12 ; str q1, [x9, #0x3f0]
+    // 10b) Negative: 16 does not divide the low part.
+    movz    w9, #0xa3e8
+    movk    w9, #7, lsl #16
+    ldr     q0, [x8, x9]
+    mov     x9, #0
+
     // The SUB arm (VIXL's MacroAssembler, runtimes/vixl work item 9):
     // 11) A negative offset a multiple of 4096.
     mov     x16, #0xffffffffffff1000

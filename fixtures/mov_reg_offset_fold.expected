@@ -22,15 +22,32 @@ MOV + register-offset LDR/STR foldable to immediate offset at offset: 0x2c <_mai
   movz x17, #0x4
   str wzr, [x1, x17]
 
-operation on known values foldable to MOV #imm at offset: 0x58 <_main+0x58>: -> mov x2, #0x11 (x16 is 0x10) (1 instructions)
+register write overwritten unread at offset: 0x34 <_main+0x34>: -> delete; x17 is overwritten before any read (1 instructions)
+  mov x17, #0
+  mov x17, #0x100
+
+MOV + register-offset LDR/STR foldable to immediate offset at offset: 0x38 <_main+0x38>: -> ldr d0, [x1, #0x100] (2 instructions)
+  movz x17, #0x100
+  ldr d0, [x1, x17]
+
+MOV + register-offset LDR/STR foldable to immediate offset at offset: 0x40 <_main+0x40>: -> stur s1, [x1, #0x3] (2 instructions)
+  movz x17, #0x3
+  str s1, [x1, x17]
+
+MOV + register-offset LDR/STR foldable to immediate offset at offset: 0x48 <_main+0x48>: -> ldr q2, [x1, #0x100] (2 instructions)
+  movz x17, #0x10
+  ldr q2, [x1, x17, lsl #4]
+
+operation on known values foldable to MOV #imm at offset: 0x74 <_main+0x74>: -> mov x2, #0x11 (x16 is 0x10) (1 instructions)
   mov x16, #0x10
   add x2, x16, #1
 
 Optimization opportunities by type:
-       6  MOV + register-offset LDR/STR foldable to immediate offset
+       9  MOV + register-offset LDR/STR foldable to immediate offset
        1  operation on known values foldable to MOV #imm
+       1  register write overwritten unread
 
 Optimization opportunities by function:
-       7  _main
+      11  _main
 
-7 optimization opportunities in 24 instructions
+11 optimization opportunities in 31 instructions

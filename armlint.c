@@ -22872,11 +22872,18 @@ bool check_mov_reg_offset_fold(armlint_state *state, const cs_insn *insn,
 
     uint32_t op = insn_word(insn);
 
-    unsigned size, opc, rm, option, s, rn, rt;
-    if (!decode_ldr_reg_offset(op, &size, &opc, &rm, &option, &s,
-                               &rn, &rt)) {
-        return false;
+    // Integer or FP/SIMD. An FP/SIMD Rt is in the other register file
+    // and never the constant register: 32 matches none.
+    reg_offset_access a;
+    if (!decode_reg_offset_access(op, &a)) {
+        return false;       // PRFM or unallocated (size, opc)
     }
+    unsigned size = a.scale, rm = a.rm, option = a.option, s = a.s;
+    unsigned rn = a.rn;
+    unsigned rt = a.is_fp ? 32u : a.rt;
+    bool is_store = a.is_store;
+    const char *mnem = a.mnem;
+    const char *rt_buf = a.rt_buf;
 
     // Only the LSL/UXTX index option (011): the index is the full X
     // register, whose 64-bit value the MOV chain pins exactly. A
@@ -22891,16 +22898,6 @@ bool check_mov_reg_offset_fold(armlint_state *state, const cs_insn *insn,
         return false;
     }
 
-    bool is_store;
-    const char *mnem;
-    char rt_wx;
-    if (classify_int_store(size, opc, &mnem, &rt_wx)) {
-        is_store = true;
-    } else if (classify_int_load(size, opc, &mnem, &rt_wx)) {
-        is_store = false;
-    } else {
-        return false;       // PRFM or unallocated (size, opc)
-    }
 
     // The base must not be the constant register: the immediate
     // rewrite would still read it, so the MOV could never be deleted.
@@ -22916,14 +22913,14 @@ bool check_mov_reg_offset_fold(armlint_state *state, const cs_insn *insn,
 
     // Effective byte offset: the constant, scaled by log2(access
     // size) when the S bit is set. Bound the raw constant first: the
-    // largest encodable byte offset is 4095*8 = 32760 (scaled X form)
+    // largest encodable byte offset is 4095*16 = 65520 (scaled Q form)
     // and the smallest is -256 (unscaled), so anything outside cannot
     // fold at any shift, and the pre-bound keeps the multiply from
     // overflowing. A W-form chain's value is stored zero-extended, so
     // v is non-negative there; only an X-form MOVN chain reaches the
     // negative (unscaled) encodings.
     int64_t v = (int64_t)state->mov_value;
-    if (v < -256 || v > 32760) {
+    if (v < -256 || v > 65520) {
         return false;
     }
     unsigned shift = s ? size : 0u;
@@ -22945,10 +22942,6 @@ bool check_mov_reg_offset_fold(armlint_state *state, const cs_insn *insn,
     } else {
         snprintf(base_buf, sizeof(base_buf), "x%u", rn);
     }
-    // Rt = 31 is the zero register here (a store of zero, or a load
-    // to the discard register), never SP.
-    char rt_buf[8];
-    format_reg(rt_buf, sizeof(rt_buf), rt_wx, rt);
 
     out->name =
         "MOV + register-offset LDR/STR foldable to immediate offset";
@@ -23033,23 +23026,20 @@ bool check_mov_reg_offset_split(armlint_state *state, const cs_insn *insn,
         return false;
     }
     uint32_t op = insn_word(insn);
-    unsigned size, opc, rm, option, s, rn, rt;
-    if (!decode_ldr_reg_offset(op, &size, &opc, &rm, &option, &s,
-                               &rn, &rt)) {
-        return false;
+    // Integer or FP/SIMD. An FP/SIMD Rt is in the other register file
+    // and never the constant register: 32 matches none.
+    reg_offset_access a;
+    if (!decode_reg_offset_access(op, &a)) {
+        return false;       // PRFM or unallocated (size, opc)
     }
+    unsigned size = a.scale, rm = a.rm, option = a.option, s = a.s;
+    unsigned rn = a.rn;
+    unsigned rt = a.is_fp ? 32u : a.rt;
+    bool is_store = a.is_store;
+    const char *mnem = a.mnem;
+    const char *rt_buf = a.rt_buf;
     // check_mov_reg_offset_fold's operand rules.
     if (option != 3u || rm != state->mov_rd || rn == state->mov_rd) {
-        return false;
-    }
-    bool is_store;
-    const char *mnem;
-    char rt_wx;
-    if (classify_int_store(size, opc, &mnem, &rt_wx)) {
-        is_store = true;
-    } else if (classify_int_load(size, opc, &mnem, &rt_wx)) {
-        is_store = false;
-    } else {
         return false;
     }
     if (is_store && rt == state->mov_rd) {
@@ -23074,7 +23064,7 @@ bool check_mov_reg_offset_split(armlint_state *state, const cs_insn *insn,
     int64_t asize = (int64_t)1 << size;
     if (byte_off >= -256
             && (byte_off <= 255
-                || (byte_off <= 32760 && (byte_off % asize) == 0))) {
+                || (byte_off <= 4095 * asize && (byte_off % asize) == 0))) {
         return false;   // the sibling fold's one immediate
     }
     bool sub = byte_off < 0;
@@ -23113,8 +23103,6 @@ bool check_mov_reg_offset_split(armlint_state *state, const cs_insn *insn,
     } else {
         snprintf(base_buf, sizeof(base_buf), "x%u", rn);
     }
-    char rt_buf[8];
-    format_reg(rt_buf, sizeof(rt_buf), rt_wx, rt);
     unsigned rc = state->mov_rd;
 
     out->name = sub

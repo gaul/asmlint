@@ -11262,6 +11262,110 @@ static void test_mov_offset_split_sub_pair(void)
     }
 }
 
+// The register-offset folds of a MOV chain under an FP/SIMD access:
+// check_mov_reg_offset_fold's one immediate and check_mov_reg_offset_
+// split's ADD and SUB arms.
+static void test_mov_reg_offset_fp(void)
+{
+    static const struct test_mov_reg_offset_fp_case {
+        uint32_t words[8];
+        unsigned n;
+        int expect;
+        const char *detail;
+    } t0_cases[] = {
+        // mov x9, #0x100; ldr d0, [x1, x9]; mov x9, #0xd1ed; ret
+        { { 0xD2802009u, 0xFC696820u, 0xD29A3DA9u, 0xD65F03C0u },
+          4, 1, "-> ldr d0, [x1, #0x100]" },
+        // mov x9, #3; str s1, [x1, x9]; mov x9, #0xd1ed; ret
+        { { 0xD2800069u, 0xBC296821u, 0xD29A3DA9u, 0xD65F03C0u },
+          4, 1, "-> stur s1, [x1, #0x3]" },
+        // mov x9, #0x123; ldr b0, [x1, x9]; mov x9, #0xd1ed; ret
+        { { 0xD2802469u, 0x3C696820u, 0xD29A3DA9u, 0xD65F03C0u },
+          4, 1, "-> ldr b0, [x1, #0x123]" },
+        // mov x9, #3; ldr h0, [sp, x9]; mov x9, #0xd1ed; ret
+        { { 0xD2800069u, 0x7C696BE0u, 0xD29A3DA9u, 0xD65F03C0u },
+          4, 1, "-> ldur h0, [sp, #0x3]" },
+        // A 128-bit register scales by 16, and reaches 4095 * 16.
+        // mov x9, #0x10; ldr q2, [x1, x9, lsl #4]; mov x9, #0xd1ed; ret
+        { { 0xD2800209u, 0x3CE97822u, 0xD29A3DA9u, 0xD65F03C0u },
+          4, 1, "-> ldr q2, [x1, #0x100]" },
+        // mov x9, #0xfff0; str q0, [x1, x9]; mov x9, #0xd1ed; ret
+        { { 0xD29FFE09u, 0x3CA96820u, 0xD29A3DA9u, 0xD65F03C0u },
+          4, 1, "-> str q0, [x1, #0xfff0]" },
+        // d9 is not x9: a store of it folds, and a load into it does not
+        // end the constant.
+        // mov x9, #8; str d9, [x1, x9]; mov x9, #0xd1ed; ret
+        { { 0xD2800109u, 0xFC296829u, 0xD29A3DA9u, 0xD65F03C0u },
+          4, 1, "-> str d9, [x1, #0x8]" },
+        // mov x9, #8; ldr d9, [x1, x9]; str x9, [x1]; ret
+        { { 0xD2800109u, 0xFC696829u, 0xF9000029u, 0xD65F03C0u },
+          4, 0, NULL },
+        // Negatives: beyond a doubleword's scaled reach; a UXTW index.
+        // mov x9, #0x8008; ldr d0, [x1, x9]; mov x9, #0xd1ed; ret
+        { { 0xD2900109u, 0xFC696820u, 0xD29A3DA9u, 0xD65F03C0u },
+          4, 0, NULL },
+        // mov x9, #8; ldr d0, [x1, w9, uxtw]; mov x9, #0xd1ed; ret
+        { { 0xD2800109u, 0xFC694820u, 0xD29A3DA9u, 0xD65F03C0u },
+          4, 0, NULL },
+    }, t1_cases[] = {
+        // movz w9, #0xa3e8; movk w9, #0x7, lsl #16; ldr d0, [x8, x9]; mov x9, #0xd1ed; ret
+        { { 0x52947D09u, 0x72A000E9u, 0xFC696900u, 0xD29A3DA9u, 0xD65F03C0u },
+          5, 1, "-> add x9, x8, #0x7a, lsl #12 ; ldr d0, [x9, #0x3e8]" },
+        // movz w9, #0xa3f0; movk w9, #0x7, lsl #16; str q1, [x8, x9]; mov x9, #0xd1ed; ret
+        { { 0x52947E09u, 0x72A000E9u, 0x3CA96901u, 0xD29A3DA9u, 0xD65F03C0u },
+          5, 1, "-> add x9, x8, #0x7a, lsl #12 ; str q1, [x9, #0x3f0]" },
+        // movz w9, #0x10; movk w9, #0x1, lsl #16; ldr q0, [x8, x9, lsl #4]; mov x9, #0xd1ed; ret
+        { { 0x52800209u, 0x72A00029u, 0x3CE97900u, 0xD29A3DA9u, 0xD65F03C0u },
+          5, 1, "-> add x9, x8, #0x100, lsl #12 ; ldr q0, [x9, #0x100]" },
+        // movz w9, #0x3; movk w9, #0x1, lsl #16; ldr s3, [x8, x9]; mov x9, #0xd1ed; ret
+        { { 0x52800069u, 0x72A00029u, 0xBC696903u, 0xD29A3DA9u, 0xD65F03C0u },
+          5, 1, "-> add x9, x8, #0x10, lsl #12 ; ldur s3, [x9, #0x3]" },
+        // Negatives: 16 does not divide the low part; d9 loaded but x9
+        // read on.
+        // movz w9, #0xa3e8; movk w9, #0x7, lsl #16; ldr q0, [x8, x9]; mov x9, #0xd1ed; ret
+        { { 0x52947D09u, 0x72A000E9u, 0x3CE96900u, 0xD29A3DA9u, 0xD65F03C0u },
+          5, 0, NULL },
+        // movz w9, #0xa3e8; movk w9, #0x7, lsl #16; ldr d9, [x8, x9]; str x9, [x8]; ret
+        { { 0x52947D09u, 0x72A000E9u, 0xFC696909u, 0xF9000109u, 0xD65F03C0u },
+          5, 0, NULL },
+    }, t2_cases[] = {
+        // movn x9, #0x7; movk x9, #0xfffe, lsl #16; ldr d0, [x1, x9]; mov x9, #0xd1ed; ret
+        { { 0x928000E9u, 0xF2BFFFC9u, 0xFC696820u, 0xD29A3DA9u, 0xD65F03C0u },
+          5, 1, "-> sub x9, x1, #0x11, lsl #12 ; ldr d0, [x9, #0xff8]" },
+        // movn x9, #0x7; movk x9, #0xfffe, lsl #16; str q0, [x1, x9]; mov x9, #0xd1ed; ret
+        { { 0x928000E9u, 0xF2BFFFC9u, 0x3CA96820u, 0xD29A3DA9u, 0xD65F03C0u },
+          5, 1, "-> sub x9, x1, #0x10, lsl #12 ; stur q0, [x9, #-0x8]" },
+    };
+    static const struct {
+        const char *name;
+        const struct test_mov_reg_offset_fp_case *cases;
+        size_t n;
+    } tables[] = {
+        { "MOV + register-offset LDR/STR foldable to immediate offset",
+          t0_cases, sizeof(t0_cases) / sizeof(t0_cases[0]) },
+        { "MOV chain + register-offset LDR/STR foldable to ADD + immediate offset",
+          t1_cases, sizeof(t1_cases) / sizeof(t1_cases[0]) },
+        { "MOV chain + register-offset LDR/STR foldable to SUB + immediate offset",
+          t2_cases, sizeof(t2_cases) / sizeof(t2_cases[0]) },
+    };
+    char detail[ARMLINT_FINDING_DETAIL_LEN];
+    for (size_t t = 0; t < sizeof(tables) / sizeof(tables[0]); t++) {
+        for (size_t i = 0; i < tables[t].n; i++) {
+            const struct test_mov_reg_offset_fp_case *c = &tables[t].cases[i];
+            detail[0] = '\0';
+            int got = run_lvn_words(c->words, c->n, tables[t].name, detail,
+                                    sizeof(detail));
+            if (got != c->expect
+                    || (c->detail != NULL
+                        && strcmp(detail, c->detail) != 0)) {
+                fprintf(stderr, "test_mov_reg_offset_fp table %zu case %zu: %d findings, "
+                        "detail \"%s\"\n", t, i, got, detail);
+                assert(0);
+            }
+        }
+    }
+}
+
 // The dead-MOV deferral across direct branches: the register must be
 // dead at the target (reg_dead_at_target) and, for a conditional
 // branch, on the fall-through too. The two-ADD fold stands in for
@@ -22792,6 +22896,7 @@ int main(void)
     test_dead_mov_across_branch();
     test_mov_reg_offset_split();
     test_mov_offset_split_sub_pair();
+    test_mov_reg_offset_fp();
     test_and_mov_cmp_ubfx();
     test_mov_cage_orr_add();
     test_cheap_const_copy();

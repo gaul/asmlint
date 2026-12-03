@@ -1791,7 +1791,9 @@ static void plant_mem_shape(unsigned shape)
         unsigned lo = rr(4) == 0 ? rr(4096)
             : rr(3) == 0 ? 4096u - 8u * (1u + rr(40))
             : rr(8) == 0 ? 0u : 8u * rr(64);
-        int64_t off = (int64_t)((1u + rr(0xFE0u)) << 12 | lo);
+        // Now and then an offset one immediate holds.
+        int64_t off = (int64_t)((rr(8) == 0 ? rr(16) : 1u + rr(0xFE0u)) << 12
+                                | lo);
         if (rr(2) == 0) {
             off = -off;
         }
@@ -1817,8 +1819,9 @@ static void plant_mem_shape(unsigned shape)
             { "ldr", "str", 'x', 3 }, { "ldr", "str", 'w', 2 },
             { "ldrh", "strh", 'w', 1 }, { "ldrsw", NULL, 'x', 2 },
             { "ldrb", "strb", 'w', 0 }, { "ldr", "str", 'd', 3 },
+            { "ldr", "str", 's', 2 }, { "ldr", "str", 'q', 4 },
         };
-        unsigned j = rr(6);
+        unsigned j = rr(8);
         bool subc = pair && rr(4) == 0;
         bool scale = !pair && rr(3) == 0 && off % (1 << ak[j].s) == 0;
         int64_t c = subc ? -off : scale ? off / (1 << ak[j].s) : off;
@@ -1834,7 +1837,8 @@ static void plant_mem_shape(unsigned shape)
         }
         if (!pair) {
             bool st = !load && ak[j].st != NULL;
-            bool fp = ak[j].reg == 'd';
+            bool fp = ak[j].reg == 'd' || ak[j].reg == 's'
+                || ak[j].reg == 'q';
             unsigned d = fp ? rr(8) : !st && rr(3) == 0 ? i
                 : reg_besides(i, i);
             if (scale) {
@@ -5093,17 +5097,17 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 126, 142, 50, 50, 174, 50, 50, 50, 50, 50, 130, 57,
+    50, 126, 143, 50, 50, 174, 50, 50, 50, 50, 50, 129, 57,
     // mem 0..22
-    52, 200, 200, 57, 79, 50, 200, 50, 64, 155, 66, 136,
-    200, 83, 50, 50, 53, 73, 61, 200, 66, 57, 184,
+    53, 200, 200, 57, 71, 50, 200, 50, 65, 155, 66, 136,
+    200, 83, 50, 50, 53, 71, 61, 200, 66, 57, 192,
     // arith 0..41
     200, 200, 122, 123, 200, 175, 149, 58, 82, 200, 200, 200,
-    124, 200, 50, 200, 200, 134, 200, 199, 171, 200, 153, 50,
-    137, 50, 101, 50, 53, 160, 51, 50, 126, 50, 66, 62,
-    65, 50, 50, 55, 135, 50,
+    124, 200, 50, 200, 200, 134, 200, 199, 172, 200, 152, 50,
+    137, 50, 96, 50, 53, 160, 51, 50, 126, 50, 66, 62,
+    65, 50, 50, 55, 136, 50,
     // fp 0..11
-    76, 90, 50, 59, 55, 55, 151, 76, 50, 50, 57, 109,
+    76, 91, 50, 59, 55, 55, 151, 76, 50, 50, 58, 109,
     // lse 0..2
     50, 50, 50,
     // frame 0..5

@@ -34,6 +34,16 @@ _main:
     str     wzr, [x1, x17]
     mov     x17, #0
 
+    // Positive: FP/SIMD accesses -- a doubleword, an unscaled word,
+    // and a 128-bit register scaled by 16.
+    mov     x17, #0x100
+    ldr     d0, [x1, x17]
+    mov     x17, #3
+    str     s1, [x1, x17]
+    mov     x17, #0x10
+    ldr     q2, [x1, x17, lsl #4]
+    mov     x17, #0
+
     // Negative: the base is the constant register -- the immediate
     // rewrite would still read it, so the MOV cannot be deleted.
     mov     x13, #8
