@@ -27,8 +27,13 @@
 typedef struct {
     uint16_t imm16;
     uint8_t  shift_div_16;     // 0..3 (shift = 0/16/32/48)
-    uint8_t  opc;              // 0=MOVN, 2=MOVZ, 3=MOVK
+    uint8_t  opc;              // 0=MOVN, 2=MOVZ, 3=MOVK; MOV_OPC_ORR
 } mov_entry;
+
+// A chain's first link as an ORR of a bitmask immediate into the zero
+// register, which the move-wide opc field has no value for. Its
+// constant is the state's mov_orr_value.
+#define MOV_OPC_ORR 1u
 
 // Longest run of flag-neutral instructions tolerated between a non-S
 // ALU and the zero test of its result (check_zero_cmp_to_s_variant);
@@ -172,7 +177,9 @@ typedef struct {
 #define PENDING_MZ_SLOTS 2
 
 struct armlint_state {
-    // MOV chain (MOVZ/MOVN followed by zero or more MOVKs).
+    // MOV chain (MOVZ/MOVN, or an ORR of a bitmask immediate into ZR,
+    // followed by zero or more MOVKs). mov_orr_value is the ORR's
+    // constant.
     bool mov_active;
     bool mov_is_64bit;
     unsigned mov_rd;
@@ -180,6 +187,7 @@ struct armlint_state {
     size_t mov_start_offset;
     unsigned mov_insn_count;
     mov_entry mov_entries[MOV_CHAIN_MAX];
+    uint64_t mov_orr_value;
 
     // Shift-immediate (LSL/LSR/ASR, or ROR via same-register EXTR)
     // pending a shifted-register consumer. shf_type holds the
@@ -2014,7 +2022,10 @@ static unsigned render_mov_chain(const armlint_state *state,
         const char *mnem = e->opc == 2 ? "movz"
                        : (e->opc == 0 ? "movn" : "movk");
         unsigned shift = (unsigned)e->shift_div_16 * 16u;
-        if (shift == 0) {
+        if (e->opc == MOV_OPC_ORR) {
+            snprintf(lines[i], sizeof(lines[i]), "mov %c%u, #0x%" PRIx64,
+                w_or_x, state->mov_rd, state->mov_orr_value);
+        } else if (shift == 0) {
             snprintf(lines[i], sizeof(lines[i]), "%s %c%u, #0x%x",
                 mnem, w_or_x, state->mov_rd, e->imm16);
         } else {
@@ -2932,11 +2943,47 @@ static uint64_t mov_wide_value(const mov_wide_insn *mw, uint64_t prev)
     return v & width_mask(mw->is_64bit ? 64 : 32);
 }
 
+static bool decode_bitmask_imm_value(unsigned N, unsigned immr,
+                                     unsigned imms, unsigned width,
+                                     uint64_t *out);
+
+// MOV (bitmask immediate): ORR of a logical immediate into the zero
+// register. Rd = 31 is SP for this encoding and is refused. Of OUT
+// only rd and is_64bit are set.
+static bool decode_mov_bitmask(uint32_t op, mov_wide_insn *out,
+                               uint64_t *value)
+{
+    if ((op & 0x7F8003E0u) != 0x320003E0u || (op & 0x1Fu) == 31u) {
+        return false;
+    }
+    out->is_64bit = (op >> 31) != 0;
+    out->rd = op & 0x1Fu;
+    return decode_bitmask_imm_value((op >> 22) & 1u, (op >> 16) & 0x3Fu,
+                                    (op >> 10) & 0x3Fu,
+                                    out->is_64bit ? 64u : 32u, value);
+}
+
 bool check_movz_movk_bitmask(armlint_state *state, const cs_insn *insn,
                              size_t offset, armlint_finding *out)
 {
     mov_wide_insn mw;
     if (insn->size != 4 || !decode_mov_wide(insn_word(insn), &mw)) {
+        uint64_t orr_value;
+        if (insn->size == 4
+                && decode_mov_bitmask(insn_word(insn), &mw, &orr_value)) {
+            // The other one-instruction constant: it starts a chain as
+            // a MOVZ or MOVN does.
+            bool closed = mov_close(state, out);
+            state->mov_active = true;
+            state->mov_rd = mw.rd;
+            state->mov_is_64bit = mw.is_64bit;
+            state->mov_start_offset = offset;
+            state->mov_insn_count = 1;
+            state->mov_value = orr_value;
+            state->mov_orr_value = orr_value;
+            mov_record_entry(state, MOV_OPC_ORR, 0, 0);
+            return closed;
+        }
         return mov_close(state, out);
     }
 
@@ -13407,7 +13454,11 @@ bool check_cheap_const_copy(armlint_state *state, const cs_insn *insn,
     const mov_entry *e = &state->mov_entries[0];
     const char *mov_mnem = (e->opc == 2) ? "movz" : "movn";
     unsigned shift = (unsigned)e->shift_div_16 * 16u;
-    if (shift == 0) {
+    if (e->opc == MOV_OPC_ORR) {
+        snprintf(out->lines[0], sizeof(out->lines[0]),
+            "mov %c%u, #0x%" PRIx64, prod_w, state->mov_rd,
+            state->mov_orr_value);
+    } else if (shift == 0) {
         snprintf(out->lines[0], sizeof(out->lines[0]),
             "%s %c%u, #0x%x", mov_mnem, prod_w, state->mov_rd, e->imm16);
     } else {

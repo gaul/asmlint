@@ -52,7 +52,8 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   chunks each repeat, LLVM's replicated-chunk form takes whichever
   its hash map yields first, and armlint the lower chunk; the length
   is the same.
-* The chain is accumulated per register -- a MOVZ or MOVN opens it,
+* The chain is accumulated per register -- a MOVZ, a MOVN or an ORR
+  of a bitmask immediate into the zero register opens it,
   same-register same-width MOVKs extend it -- and the final value is
   judged when the chain closes (any other instruction, or end of
   region). Judging the net value catches chains whose individual
@@ -5176,17 +5177,17 @@ there, so they would want the pool bit alone.
   librustc_driver or clang; none of them assembles through VIXL's
   pair macro. The shape is VIXL's (ART, and the generated
   MacroAssembler calls the work item was found with).
-* **VIXL, 2026-12-03:** 764 in 15,328 generated MacroAssembler loads
+* **VIXL, 2026-12-03:** 800 in 15,328 generated MacroAssembler loads
   and stores (runtimes/vixl 980736c5; 4,342 of them pairs VIXL
-  expands), 279 through a shifted ADD. Not read: a constant
-  VIXL builds with an ORR of a bitmask immediate, which starts no MOV
-  chain (32 pairs, all at -0xfff000 less a scale or two). None in
-  ART's boot.oat.
+  expands), 311 through a shifted ADD -- every such pair a shorter
+  sequence exists for. 36 of the 800 have a constant VIXL builds with
+  an ORR of a bitmask immediate. None in ART's boot.oat.
 * **Verification.** `test_mov_offset_split_sub_pair` (28 pair cases and
   3 for the two-ADD downgrade), `test_mov_add_single_split` (17 and
-  3), `fixtures/mov_add_pair_split.s`, and
-  `tools/rwfuzz` mem shape 22, which does not generate the shifted
-  ADD.
+  3), `test_mov_chain_orr_start` (5, across the chain's consumers),
+  `fixtures/mov_add_pair_split.s`, and
+  `tools/rwfuzz` mem shape 22, which generates neither the shifted
+  ADD nor the ORR.
 
 ## MUL + ADD/SUB foldable to MADD/MSUB
 

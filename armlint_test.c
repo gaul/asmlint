@@ -11460,6 +11460,50 @@ static void test_mov_add_single_split(void)
     }
 }
 
+// A MOV chain opened by an ORR of a bitmask immediate into the zero
+// register (check_movz_movk_bitmask): the chain's consumers read it as
+// they do one a MOVZ or MOVN opens.
+static void test_mov_chain_orr_start(void)
+{
+    static const struct {
+        const char *name;
+        uint32_t words[8];
+        unsigned n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // VIXL's Ldp(w0, w1, MemOperand(x2, -0xfff008)).
+        // mov x16, #0xffffffffffe001ff; add x16, x2, x16, lsl #3; ldp w0, w1, [x16]; mov x16, #0xd1ed; ret
+        { "MOV + ADD + LDP/STP foldable to ADD/SUB + immediate-offset LDP/STP",
+          { 0xB26BCFF0u, 0x8B100C50u, 0x29400600u, 0xD29A3DB0u, 0xD65F03C0u },
+          5, 1, "-> sub x16, x2, #0xfff, lsl #12 ; ldp w0, w1, [x16, #-0x8]" },
+        // mov x25, #0x7fc000007fc00000; mov x0, x25; mov x25, #0xd1ed; ret
+        { "MOV of one-instruction constant foldable to MOV #imm",
+          { 0xB20A23F9u, 0xAA1903E0u, 0xD29A3DB9u, 0xD65F03C0u },
+          4, 1, "-> mov x0, #0x7fc000007fc00000" },
+        // A MOVK extends it, and the net value is judged at the close.
+        // orr x0, xzr, #0xff00; movk x0, #0x1, lsl #16; ret
+        { "suboptimal MOVZ/MOVK sequence",
+          { 0xB2781FE0u, 0xF2A00020u, 0xD65F03C0u },
+          3, 1, "x0 = 0x1ff00" },
+        // Negative: ORR + MOVK is the shortest form of this value.
+        // orr x0, xzr, #0xfff8000000000001; movk x0, #0x8000, lsl #32; ret
+        { "suboptimal MOVZ/MOVK sequence",
+          { 0xB24D37E0u, 0xF2D00000u, 0xD65F03C0u },
+          3, 0, NULL },
+        // Negative: Rd = 31 is SP, which the copy of XZR does not read.
+        // orr sp, xzr, #0x7fc000007fc00000; mov x0, xzr; ret
+        { "MOV of one-instruction constant foldable to MOV #imm",
+          { 0xB20A23FFu, 0xAA1F03E0u, 0xD65F03C0u },
+          3, 0, NULL },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        check_word_case("test_mov_chain_orr_start", i, cases[i].name,
+                        cases[i].words, cases[i].n, cases[i].expect,
+                        cases[i].detail);
+    }
+}
+
 // check_mov_reg_offset_shared: a chain kept for several register-
 // offset accesses off one base.
 static void test_mov_reg_offset_shared(void)
@@ -23177,6 +23221,7 @@ int main(void)
     test_mov_offset_split_sub_pair();
     test_mov_reg_offset_fp();
     test_mov_add_single_split();
+    test_mov_chain_orr_start();
     test_mov_reg_offset_shared();
     test_mov_reg_offset_split_up();
     test_mov_reg_offset_ext();
