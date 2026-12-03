@@ -11795,6 +11795,89 @@ static void test_ldr_cvtf_fold_modes(void)
     }
 }
 
+// check_ldr_sext_fold beyond the unsigned-offset load: the unscaled
+// spelling and the register offsets.
+static void test_ldr_sext_fold_modes(void)
+{
+    static const struct test_ldr_sext_fold_modes_case {
+        uint32_t words[8];
+        unsigned n;
+        int expect;
+        const char *detail;
+    } t0_cases[] = {
+        // The unscaled spelling keeps its offset and takes the unscaled
+        // mnemonic.
+        // ldur w9, [x1, #-4]; sxtw x9, w9; ret
+        { { 0xB85FC029u, 0x93407D29u, 0xD65F03C0u },
+          3, 1, "-> ldursw x9, [x1, #-0x4]" },
+        // ldurh w9, [sp, #3]; sxth w9, w9; ret
+        { { 0x784033E9u, 0x13003D29u, 0xD65F03C0u },
+          3, 1, "-> ldursh w9, [sp, #0x3]" },
+        // ldurb w9, [x1, #-1]; sxtb x9, w9; ret
+        { { 0x385FF029u, 0x93401D29u, 0xD65F03C0u },
+          3, 1, "-> ldursb x9, [x1, #-0x1]" },
+        // A register offset, plain, scaled and extended; the load into
+        // its own index.
+        // ldr w9, [x1, x2]; sxtw x9, w9; ret
+        { { 0xB8626829u, 0x93407D29u, 0xD65F03C0u },
+          3, 1, "-> ldrsw x9, [x1, x2]" },
+        // ldrh w9, [x1, x2, lsl #1]; sxth x9, w9; ret
+        { { 0x78627829u, 0x93403D29u, 0xD65F03C0u },
+          3, 1, "-> ldrsh x9, [x1, x2, lsl #1]" },
+        // ldrb w9, [sp, w2, sxtw]; sxtb w9, w9; ret
+        { { 0x3862CBE9u, 0x13001D29u, 0xD65F03C0u },
+          3, 1, "-> ldrsb w9, [sp, w2, sxtw]" },
+        // ldr w9, [x1, x9, lsl #2]; sxtw x9, w9; ret
+        { { 0xB8697829u, 0x93407D29u, 0xD65F03C0u },
+          3, 1, "-> ldrsw x9, [x1, x9, lsl #2]" },
+        // A W-form sign-extending load re-extended to X.
+        // ldursh w9, [x1, #-2]; sxth x9, w9; ret
+        { { 0x78DFE029u, 0x93403D29u, 0xD65F03C0u },
+          3, 1, "-> ldursh x9, [x1, #-0x2]" },
+        // ldrsb w9, [x1, x2]; sxtw x9, w9; ret
+        { { 0x38E26829u, 0x93407D29u, 0xD65F03C0u },
+          3, 1, "-> ldrsb x9, [x1, x2]" },
+        // Negatives: the extend is narrower than the load; another
+        // destination; a writeback load; a doubleword load.
+        // ldr w9, [x1, x2]; sxth x9, w9; ret
+        { { 0xB8626829u, 0x93403D29u, 0xD65F03C0u },
+          3, 0, NULL },
+        // ldr w9, [x1, x2]; sxtw x10, w9; ret
+        { { 0xB8626829u, 0x93407D2Au, 0xD65F03C0u },
+          3, 0, NULL },
+        // ldr w9, [x1], #4; sxtw x9, w9; ret
+        { { 0xB8404429u, 0x93407D29u, 0xD65F03C0u },
+          3, 0, NULL },
+        // ldr x9, [x1, x2]; sxtw x9, w9; ret
+        { { 0xF8626829u, 0x93407D29u, 0xD65F03C0u },
+          3, 0, NULL },
+    };
+    static const struct {
+        const char *name;
+        const struct test_ldr_sext_fold_modes_case *cases;
+        size_t n;
+    } tables[] = {
+        { "load + sign-extend foldable to LDRSB/LDRSH/LDRSW",
+          t0_cases, sizeof(t0_cases) / sizeof(t0_cases[0]) },
+    };
+    char detail[ARMLINT_FINDING_DETAIL_LEN];
+    for (size_t t = 0; t < sizeof(tables) / sizeof(tables[0]); t++) {
+        for (size_t i = 0; i < tables[t].n; i++) {
+            const struct test_ldr_sext_fold_modes_case *c = &tables[t].cases[i];
+            detail[0] = '\0';
+            int got = run_lvn_words(c->words, c->n, tables[t].name, detail,
+                                    sizeof(detail));
+            if (got != c->expect
+                    || (c->detail != NULL
+                        && strcmp(detail, c->detail) != 0)) {
+                fprintf(stderr, "test_ldr_sext_fold_modes table %zu case %zu: %d findings, "
+                        "detail \"%s\"\n", t, i, got, detail);
+                assert(0);
+            }
+        }
+    }
+}
+
 // The dead-MOV deferral across direct branches: the register must be
 // dead at the target (reg_dead_at_target) and, for a conditional
 // branch, on the fall-through too. The two-ADD fold stands in for
@@ -23333,6 +23416,7 @@ int main(void)
     test_mov_reg_offset_split_up();
     test_mov_reg_offset_ext();
     test_ldr_cvtf_fold_modes();
+    test_ldr_sext_fold_modes();
     test_and_mov_cmp_ubfx();
     test_mov_cage_orr_add();
     test_cheap_const_copy();

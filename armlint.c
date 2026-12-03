@@ -1242,8 +1242,8 @@ struct armlint_state {
     bool map_took;
     size_t map_took_offset;
 
-    // Pending unsigned-offset load awaiting an adjacent in-place
-    // sign-extend (SXTB/SXTH/SXTW) of the loaded register -- the pair
+    // Pending load (immediate or register offset) awaiting an adjacent
+    // in-place sign-extend (SXTB/SXTH/SXTW) of the loaded register -- the pair
     // folds to the matching sign-extending load LDRSB/LDRSH/LDRSW.
     // Two producer families: zero-extending loads (LDRB/LDRH/LDR Wt,
     // lsx_signed = false), where the consumer's sign threshold must
@@ -1303,8 +1303,8 @@ struct armlint_state {
     bool lsx_signed;
     unsigned lsx_size;
     unsigned lsx_rt;
-    unsigned lsx_rn;
-    unsigned lsx_imm12;
+    bool lsx_unscaled;          // the load was spelled LDUR*
+    char lsx_addr[40];          // its address operand, "[...]"
     size_t lsx_offset;
     char lsx_disasm[ARMLINT_FINDING_LINE_LEN];
 
@@ -21983,32 +21983,6 @@ static bool decode_ldr_uimm_any_size(uint32_t op,
     return true;
 }
 
-// Decode the W-form sign-extending unsigned-offset loads
-// (LDRSB/LDRSH Wt: V=0, opc=11, size 00/01; the size 10/11 slots of
-// opc=11 are unallocated). The X-form family (opc=10) is deliberately
-// not matched where this is used: those already sign-extend through
-// bit 63, so a following SXT* is the redundant-sext check's no-op,
-// not a fold.
-static bool decode_ldrs_w_uimm(uint32_t op,
-                               unsigned *out_size,
-                               unsigned *out_imm12,
-                               unsigned *out_rn,
-                               unsigned *out_rt)
-{
-    if ((op & 0x3FC00000u) != 0x39C00000u) {
-        return false;
-    }
-    unsigned size = (op >> 30) & 0x3u;
-    if (size > 1u) {
-        return false;
-    }
-    *out_size = size;
-    *out_imm12 = (op >> 10) & 0xFFFu;
-    *out_rn = (op >> 5) & 0x1Fu;
-    *out_rt = op & 0x1Fu;
-    return true;
-}
-
 // Map an integer-load (size, opc) pair to its mnemonic and
 // destination-register width, accepting both the zero-extending family
 // (opc=01: LDRB/LDRH/LDR W/LDR X) and the sign-extending one (opc=10
@@ -24526,10 +24500,10 @@ bool check_ldr_sext_fold(armlint_state *state, const cs_insn *insn,
                 "ldrsb", "ldrsh", "ldrsw"
             };
             const char *mnem = ldrs_mnem[state->lsx_size];
+            if (state->lsx_unscaled) {
+                mnem = unscaled_mnem(mnem);
+            }
             char rt_wx = (c_w == 64u) ? 'x' : 'w';
-            unsigned bytes = state->lsx_imm12 << state->lsx_size;
-            char base_buf[8];
-            format_base_reg(base_buf, sizeof(base_buf), state->lsx_rn);
 
             out->name =
                 "load + sign-extend foldable to LDRSB/LDRSH/LDRSW";
@@ -24537,15 +24511,8 @@ bool check_ldr_sext_fold(armlint_state *state, const cs_insn *insn,
             out->insn_count = 2;
             clear_finding_strings(out);
 
-            if (bytes == 0) {
-                snprintf(out->detail, sizeof(out->detail),
-                    "-> %s %c%u, [%s]",
-                    mnem, rt_wx, state->lsx_rt, base_buf);
-            } else {
-                snprintf(out->detail, sizeof(out->detail),
-                    "-> %s %c%u, [%s, #0x%x]",
-                    mnem, rt_wx, state->lsx_rt, base_buf, bytes);
-            }
+            snprintf(out->detail, sizeof(out->detail), "-> %s %c%u, %s",
+                mnem, rt_wx, state->lsx_rt, state->lsx_addr);
             finding_rewrite_tail(out);
             snprintf(out->lines[0], sizeof(out->lines[0]),
                 "%s", state->lsx_disasm);
@@ -24557,29 +24524,41 @@ bool check_ldr_sext_fold(armlint_state *state, const cs_insn *insn,
         state->lsx_active = false;
     }
 
-    // (2) Try to open: a zero-extending unsigned-offset load (B/H/W),
-    //     or a W-form sign-extending one (LDRSB/LDRSH Wt)? Size 3
-    //     (LDR Xt) is full-width -- no sign-extend consumer can fold
-    //     it -- and the X-form sign-extending loads already fill all
-    //     64 bits, so their re-extensions are the redundant-sext
-    //     check's no-ops. Rt = 31 discards the load; skip.
-    unsigned size, imm12, rn, rt;
-    bool open_signed = false;
-    bool open = false;
-    if (decode_ldr_uimm_any_size(op, &size, &imm12, &rn, &rt)
-            && size <= 2u) {
-        open = true;
-    } else if (decode_ldrs_w_uimm(op, &size, &imm12, &rn, &rt)) {
-        open = true;
-        open_signed = true;
-    }
-    if (open && rt != 31) {
+    // (2) Try to open: a zero-extending load (B/H/W), or a W-form
+    //     sign-extending one (LDRSB/LDRSH Wt), with an immediate
+    //     offset in either spelling or a register offset? The
+    //     sign-extending loads have the same address forms, so the
+    //     address carries over as written. Size 3 (LDR Xt) is
+    //     full-width -- no sign-extend consumer can fold it -- and the
+    //     X-form sign-extending loads already fill all 64 bits, so
+    //     their re-extensions are the redundant-sext check's no-ops.
+    //     Rt = 31 discards the load; skip. The writeback forms are
+    //     left alone.
+    mem_access ld = { 0 };
+    unsigned opc = (op >> 22) & 0x3u;
+    if (decode_mem_access(op, &ld) && !ld.is_pair && !ld.is_fp
+            && !ld.is_store && ld.rt != 31
+            && ((opc == 1u && ld.scale <= 2u) || opc == 3u)
+            && (ld.mode == MEM_OFFSET || ld.mode == MEM_REG)) {
+        const char *bracket = strchr(insn->op_str, '[');
+        if (ld.mode == MEM_OFFSET) {
+            char base_buf[8];
+            format_base_reg(base_buf, sizeof(base_buf), ld.rn);
+            format_addr(state->lsx_addr, sizeof(state->lsx_addr), base_buf,
+                        ld.byte_off);
+        } else if (bracket != NULL
+                && strlen(bracket) < sizeof(state->lsx_addr)) {
+            // The index operand as the disassembler spells it.
+            snprintf(state->lsx_addr, sizeof(state->lsx_addr), "%s",
+                     bracket);
+        } else {
+            return produced;
+        }
         state->lsx_active = true;
-        state->lsx_signed = open_signed;
-        state->lsx_size = size;
-        state->lsx_rt = rt;
-        state->lsx_rn = rn;
-        state->lsx_imm12 = imm12;
+        state->lsx_signed = opc == 3u;
+        state->lsx_size = ld.scale;
+        state->lsx_rt = ld.rt;
+        state->lsx_unscaled = ld.unscaled;
         state->lsx_offset = offset;
         snprintf(state->lsx_disasm, sizeof(state->lsx_disasm),
             "%s %s", insn->mnemonic, insn->op_str);

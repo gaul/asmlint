@@ -5592,10 +5592,16 @@ there, so they would want the pool bit alone.
   full-width, and the X-form sign-extending loads are already
   extended through bit 63 (their re-extensions are the
   redundant-sext check's no-ops).
-* v1 matches the unsigned-offset addressing form only, like the other
-  load-rewriting folds. The unscaled, pre-/post-indexed and
-  register-offset forms have `LDRS` equivalents and could fold the
-  same way.
+* The load may have an immediate offset in either spelling or a
+  register offset; the sign-extending loads have the same address
+  forms, so the address carries over as written and an unscaled load
+  takes the unscaled mnemonic (`ldur w8, [x9, #-4] ; sxtw x8, w8` ->
+  `ldursw x8, [x9, #-0x4]`; `ldrh w8, [x9, x10, lsl #1] ; sxth x8,
+  w8` -> `ldrsh x8, [x9, x10, lsl #1]`). The pre-/post-indexed forms
+  have `LDRS` equivalents too and are left alone: no corpus has one
+  feeding a sign-extend. The unscaled and register-offset loads were
+  added 2026-12-03: V8 +119, SpiderMonkey wasm 2,551 -> 2,644, clang
+  33 -> 37, Ion 93 -> 95.
 
 ## load + field extract foldable to narrower load
 

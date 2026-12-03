@@ -49,6 +49,19 @@ _main:
     ldrsh   w8, [x9, #2]
     sxth    x8, w8                  // -> ldrsh x8, [x9, #2]
 
+    // Positive: the unscaled spelling and register offsets -- the
+    // address carries over as written.
+    ldur    w8, [x9, #-4]
+    sxtw    x8, w8                  // -> ldursw x8, [x9, #-0x4]
+    ldrh    w8, [x9, x10, lsl #1]
+    sxth    x8, w8                  // -> ldrsh x8, [x9, x10, lsl #1]
+    ldrb    w8, [x9, w10, uxtw]
+    sxtb    w8, w8                  // -> ldrsb w8, [x9, w10, uxtw]
+
+    // Negative: a writeback load is left alone.
+    ldr     w8, [x9], #4
+    sxtw    x8, w8
+
     // Negative: threshold below the access width -- bit 7 of a loaded
     // halfword is data, not its sign.
     ldrsh   w8, [x9]

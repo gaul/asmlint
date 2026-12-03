@@ -1414,21 +1414,42 @@ static void plant_mem_shape(unsigned shape)
         break;
     }
     case 8: {
-        // A load and its sign extension.
-        static const char *const lx[][2] = {
-            { "ldrb w%u, [x%u, #%u]", "sxtb w%u, w%u" },
-            { "ldrb w%u, [x%u, #%u]", "sxtb x%u, w%u" },
-            { "ldrh w%u, [x%u, #%u]", "sxth w%u, w%u" },
-            { "ldrh w%u, [x%u, #%u]", "sxth x%u, w%u" },
-            { "ldr w%u, [x%u, #%u]", "sxtw x%u, w%u" },
-            { "ldrsb w%u, [x%u, #%u]", "sxtb x%u, w%u" },
+        // A load and its sign extension: the load with an unsigned
+        // offset, in the unscaled spelling, or with a register offset,
+        // plain or scaled.
+        static const struct { const char *ld, *uld, *sx; unsigned s; }
+            lx[] = {
+            { "ldrb", "ldurb", "sxtb w%u, w%u", 0 },
+            { "ldrb", "ldurb", "sxtb x%u, w%u", 0 },
+            { "ldrh", "ldurh", "sxth w%u, w%u", 1 },
+            { "ldrh", "ldurh", "sxth x%u, w%u", 1 },
+            { "ldr", "ldur", "sxtw x%u, w%u", 2 },
+            { "ldrsb", "ldursb", "sxtb x%u, w%u", 0 },
         };
         unsigned j = rr(6);
         unsigned off = 4u * rr(32);
         unsigned d = rr(5) == 0 ? i : t;
-        push_base(b);
-        push_text(lx[j][0], t, b, off);
-        push_text(lx[j][1], d, t);
+        unsigned how = rr(4);
+        if (how == 0) {
+            push_base(b);
+            push_text("%s w%u, [x%u, #%d]", lx[j].uld, t, b,
+                      (int)rr(96) - 48);
+        } else if (how == 1) {
+            bool sc = lx[j].s != 0 && rr(2) == 0;
+            push_text("mov x%u, #%u", i, sc ? rr(64) : 4u * rr(128));
+            if (sc) {
+                push_text("%s w%u, [x28, x%u, lsl #%u]", lx[j].ld, t, i,
+                          lx[j].s);
+            } else {
+                bool wi = rr(2) == 0;
+                push_text("%s w%u, [x28, %c%u%s]", lx[j].ld, t,
+                          wi ? 'w' : 'x', i, wi ? ", sxtw" : "");
+            }
+        } else {
+            push_base(b);
+            push_text("%s w%u, [x%u, #%u]", lx[j].ld, t, b, off);
+        }
+        push_text(lx[j].sx, d, t);
         break;
     }
     case 9: {
@@ -5191,17 +5212,17 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 126, 144, 50, 50, 175, 50, 50, 50, 50, 50, 129, 57,
+    50, 126, 144, 50, 50, 176, 50, 50, 50, 50, 50, 130, 57,
     // mem 0..22
-    52, 200, 200, 50, 60, 50, 200, 50, 67, 156, 67, 136,
-    200, 88, 50, 50, 53, 71, 61, 200, 67, 57, 200,
+    54, 200, 200, 50, 50, 50, 200, 50, 71, 155, 67, 136,
+    200, 88, 50, 50, 53, 72, 61, 200, 67, 57, 200,
     // arith 0..41
-    200, 200, 123, 124, 200, 175, 149, 58, 82, 200, 200, 200,
-    124, 200, 50, 200, 200, 135, 200, 200, 173, 200, 153, 50,
-    138, 50, 87, 50, 53, 159, 51, 50, 126, 50, 66, 62,
-    65, 50, 50, 55, 136, 50,
+    200, 200, 123, 124, 200, 175, 150, 58, 83, 200, 200, 200,
+    124, 200, 50, 200, 200, 135, 200, 199, 173, 200, 153, 50,
+    138, 50, 88, 50, 53, 159, 51, 50, 126, 50, 67, 62,
+    65, 50, 50, 55, 135, 50,
     // fp 0..11
-    77, 91, 50, 59, 55, 55, 151, 76, 50, 50, 58, 110,
+    77, 90, 50, 60, 55, 55, 151, 76, 50, 50, 58, 109,
     // lse 0..2
     50, 50, 50,
     // frame 0..5

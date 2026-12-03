@@ -3078,10 +3078,11 @@ bool check_index_offset_fold(armlint_state *state, const cs_insn *insn,
 // consumer after a SIGN-extending load is likewise a no-op -- both
 // belong to the redundant-extension checks, as do all re-extensions
 // of the X-form sign-extending loads (already extended through bit
-// 63). Rt = 31 (load discarded) is excluded. v1 matches the
-// unsigned-offset addressing form only, like the other load-rewriting
-// folds; the unscaled, pre-/post-indexed and register-offset forms
-// have LDRS equivalents and could fold the same way.
+// 63). Rt = 31 (load discarded) is excluded. The load may have an
+// immediate offset in either spelling (an LDUR becomes LDURSB/LDURSH/
+// LDURSW) or a register offset, the address carried over as written;
+// the pre-/post-indexed forms have LDRS equivalents too and are left
+// alone.
 bool check_ldr_sext_fold(armlint_state *state, const cs_insn *insn,
                          size_t offset, armlint_finding *out);
 
