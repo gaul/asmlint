@@ -110,15 +110,24 @@ MOV chain + register-offset LDR/STR foldable to ADD + immediate offset at offset
 
 register write overwritten unread at offset: 0x150 <_main+0x150>: -> delete; x16 is overwritten before any read (1 instructions)
   mov x16, #0
+  mov x16, #0x3f1
+
+MOV chain + register-offset LDR/STR foldable to ADD + immediate offset at offset: 0x154 <_main+0x154>: -> add x16, x2, #0xff1 ; ldr q0, [x16, #0xf400] (3 instructions)
+  movz x16, #0x3f1
+  movk x16, #0x1, lsl #16
+  ldr q0, [x2, x16]
+
+register write overwritten unread at offset: 0x160 <_main+0x160>: -> delete; x16 is overwritten before any read (1 instructions)
+  mov x16, #0
   mov x16, #-0x801
 
 Optimization opportunities by type:
-      10  MOV chain + register-offset LDR/STR foldable to ADD + immediate offset
-      10  register write overwritten unread
+      11  MOV chain + register-offset LDR/STR foldable to ADD + immediate offset
+      11  register write overwritten unread
        4  MOV chain + register-offset LDR/STR foldable to SUB + immediate offset
        1  MOV + register-offset LDR/STR foldable to immediate offset
 
 Optimization opportunities by function:
-      25  _main
+      27  _main
 
-25 optimization opportunities in 90 instructions
+27 optimization opportunities in 94 instructions

@@ -11604,6 +11604,38 @@ static void test_offsets_past_16mb(void)
     }
 }
 
+// check_mov_reg_offset_split's unshifted ADD: an offset the access
+// size does not divide and no multiple of 4096 leaves encodable. A
+// chain of two links puts it past 0x10000, where only a 128-bit
+// register's scaled offset still reaches.
+static void test_mov_reg_offset_plain_split(void)
+{
+    const char *name = "MOV chain + register-offset LDR/STR foldable to "
+                       "ADD + immediate offset";
+    enum { KILL = 0xD29A3DB0u, RET = 0xD65F03C0u };
+    const struct {
+        uint32_t words[5];
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // mov x16, #0x3f1; movk x16, #0x1, lsl #16; ldr q0, [x2, x16]
+        { { 0xD2807E30u, 0xF2A00030u, 0x3CF06840u, KILL, RET },
+          1, "-> add x16, x2, #0xff1 ; ldr q0, [x16, #0xf400]" },
+        // mov x16, #0x401; movk x16, #0x1, lsl #16; str q0, [sp, x16]
+        { { 0xD2808030u, 0xF2A00030u, 0x3CB06BE0u, KILL, RET },
+          1, "-> add x16, sp, #0xff1 ; str q0, [x16, #0xf410]" },
+        // Negative: 0x11801 is past 0xfff and the 0xfff0 it reaches.
+        // mov x16, #0x1801; movk x16, #0x1, lsl #16; ldr q0, [x2, x16]
+        { { 0xD2830030u, 0xF2A00030u, 0x3CF06840u, KILL, RET },
+          0, NULL },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        check_word_case("test_mov_reg_offset_plain_split", i, name,
+                        cases[i].words, 5, cases[i].expect,
+                        cases[i].detail);
+    }
+}
+
 // check_mov_reg_offset_shared: a chain kept for several register-
 // offset accesses off one base.
 static void test_mov_reg_offset_shared(void)
@@ -23323,6 +23355,7 @@ int main(void)
     test_mov_add_single_split();
     test_mov_chain_orr_start();
     test_offsets_past_16mb();
+    test_mov_reg_offset_plain_split();
     test_mov_reg_offset_shared();
     test_mov_reg_offset_split_up();
     test_mov_reg_offset_ext();

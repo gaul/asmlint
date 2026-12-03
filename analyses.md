@@ -5010,6 +5010,11 @@ there, so they would want the pool bit alone.
   part at most 0xfff. Past 16 MB the high part stays 0xfff and the
   scaled offset holds the rest, up to 4095 times the access size
   (`0x1000ffe` under an LDRH is `add #0xfff, lsl #12` and `#0x1ffe`).
+  Where no shifted immediate leaves an offset the access encodes, an
+  unshifted one of at most 0xfff takes the part its size does not
+  divide and the scaled offset the rest: `0x103f1` under a 128-bit
+  LDR is `add #0xff1` and `#0xf400`. A chain of two links is past
+  0x10000, which only that size's scaled offset still reaches.
   One immediate's reach is the sibling's, a
   bitmask or over-long chain the MOVZ/MOVK chain check's.
 * LLVM 23 emits the two-instruction form for a load but still the
@@ -5061,12 +5066,13 @@ there, so they would want the pool bit alone.
   `test_mov_reg_offset_fp` (FP/SIMD accesses, both folds),
   `test_mov_reg_offset_split_up` (rounding up),
   `test_mov_reg_offset_ext` (extending index options),
-  `test_offsets_past_16mb` (5 past 16 MB) and
+  `test_offsets_past_16mb` (5 past 16 MB),
+  `test_mov_reg_offset_plain_split` (3, the unshifted ADD) and
   `fixtures/mov_reg_offset_split.s`; `tools/rwfuzz` mem shape 22 runs
   both arms against offsets of up to 16 MB either way, and none past
-  it. **VIXL, 2026-12-03:** 1,660 and 1,346 in 15,328 generated
+  it. **VIXL, 2026-12-03:** 1,668 and 1,346 in 15,328 generated
   MacroAssembler loads and stores (runtimes/vixl 980736c5), 164 of
-  the ADDs past 16 MB.
+  the ADDs past 16 MB and 8 unshifted.
 
 ## MOV chain + register-offset accesses foldable to one ADD/SUB + immediate offsets
 

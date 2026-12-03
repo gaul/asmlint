@@ -22829,6 +22829,76 @@ static void sh_record_use(armlint_state *state, const cs_insn *insn,
     state->sh_uses++;
 }
 
+// check_mov_reg_offset_split's arithmetic: BYTE_OFF as a shifted
+// ADD/SUB immediate HI (SUB for a negative offset) and an offset LO
+// that an access of ASIZE bytes encodes, scaled or unscaled.
+static bool reg_offset_shifted_split(int64_t byte_off, int64_t asize,
+                                     uint64_t *out_hi, int64_t *out_lo)
+{
+    bool sub = byte_off < 0;
+    uint64_t hi;
+    int64_t lo;
+    if (!sub) {
+        hi = (uint64_t)byte_off >> 12;
+        lo = byte_off & 0xFFF;
+        if (hi == 0) {
+            return false;
+        }
+        if (hi > 0xFFFu) {
+            hi = 0xFFFu;
+            lo = byte_off - 0xFFF000;
+            if ((lo % asize) != 0) {
+                return false;
+            }
+        } else if ((lo % asize) != 0 && lo > 255) {
+            // Add past the address and reach back down, unscaled.
+            hi++;
+            lo -= 4096;
+            if (hi > 0xFFFu || lo < -256) {
+                return false;
+            }
+        }
+    } else {
+        // Subtract past the address and reach back up with a scaled
+        // offset, or subtract short of it and reach down with an
+        // unscaled one.
+        uint64_t mag = (uint64_t)-byte_off;
+        hi = (mag + 0xFFFu) >> 12;
+        lo = (int64_t)(hi << 12) - (int64_t)mag;
+        if (hi > 0xFFFu || (lo % asize) != 0) {
+            uint64_t hi2 = mag >> 12;
+            int64_t lo2 = -(int64_t)(mag & 0xFFFu);
+            if (hi2 != 0 && lo2 >= -256) {
+                hi = hi2;
+                lo = lo2;
+            } else if (hi > 0xFFFu || lo > 255) {
+                return false;
+            }
+        }
+    }
+    *out_hi = hi;
+    *out_lo = lo;
+    return true;
+}
+
+// Failing that, an unshifted ADD immediate of 1..0xfff and the least
+// scaled offset that leaves one: an offset the access size does not
+// divide, within 0xfff of the scaled offset's reach.
+static bool reg_offset_plain_split(int64_t byte_off, int64_t asize,
+                                   uint64_t *out_hi, int64_t *out_lo)
+{
+    if (byte_off <= 0xFFF) {
+        return false;
+    }
+    int64_t lo = (byte_off - 0xFFF + asize - 1) / asize * asize;
+    if (lo > 4095 * asize || lo >= byte_off) {
+        return false;
+    }
+    *out_hi = (uint64_t)(byte_off - lo);
+    *out_lo = lo;
+    return true;
+}
+
 bool check_mov_reg_offset_split(armlint_state *state, const cs_insn *insn,
                                 size_t offset, armlint_finding *out)
 {
@@ -22885,43 +22955,12 @@ bool check_mov_reg_offset_split(armlint_state *state, const cs_insn *insn,
     bool sub = byte_off < 0;
     uint64_t hi;
     int64_t lo;
-    if (!sub) {
-        hi = (uint64_t)byte_off >> 12;
-        lo = byte_off & 0xFFF;
-        if (hi == 0) {
+    bool plain = false;
+    if (!reg_offset_shifted_split(byte_off, asize, &hi, &lo)) {
+        if (!reg_offset_plain_split(byte_off, asize, &hi, &lo)) {
             return false;
         }
-        if (hi > 0xFFFu) {
-            hi = 0xFFFu;
-            lo = byte_off - 0xFFF000;
-            if ((lo % asize) != 0) {
-                return false;
-            }
-        } else if ((lo % asize) != 0 && lo > 255) {
-            // Add past the address and reach back down, unscaled.
-            hi++;
-            lo -= 4096;
-            if (hi > 0xFFFu || lo < -256) {
-                return false;
-            }
-        }
-    } else {
-        // Subtract past the address and reach back up with a scaled
-        // offset, or subtract short of it and reach down with an
-        // unscaled one.
-        uint64_t mag = (uint64_t)-byte_off;
-        hi = (mag + 0xFFFu) >> 12;
-        lo = (int64_t)(hi << 12) - (int64_t)mag;
-        if (hi > 0xFFFu || (lo % asize) != 0) {
-            uint64_t hi2 = mag >> 12;
-            int64_t lo2 = -(int64_t)(mag & 0xFFFu);
-            if (hi2 != 0 && lo2 >= -256) {
-                hi = hi2;
-                lo = lo2;
-            } else if (hi > 0xFFFu || lo > 255) {
-                return false;
-            }
-        }
+        plain = true;
     }
     bool scaled = lo >= 0 && (lo % asize) == 0;
     const char *new_mnem = scaled ? mnem : unscaled_mnem(mnem);
@@ -22942,8 +22981,9 @@ bool check_mov_reg_offset_split(armlint_state *state, const cs_insn *insn,
     format_base_reg(rc_buf, sizeof(rc_buf), rc);
     format_addr(addr_buf, sizeof(addr_buf), rc_buf, lo);
     snprintf(out->detail, sizeof(out->detail),
-        "-> %s x%u, %s, #0x%" PRIx64 ", lsl #12 ; %s %s, %s",
-        sub ? "sub" : "add", rc, base_buf, hi, new_mnem, rt_buf, addr_buf);
+        "-> %s x%u, %s, #0x%" PRIx64 "%s ; %s %s, %s",
+        sub ? "sub" : "add", rc, base_buf, hi, plain ? "" : ", lsl #12",
+        new_mnem, rt_buf, addr_buf);
     finding_rewrite_tail(out);
 
     char w_or_x = state->mov_is_64bit ? 'x' : 'w';
@@ -22959,8 +22999,9 @@ bool check_mov_reg_offset_split(armlint_state *state, const cs_insn *insn,
         return true;
     }
     // More accesses through the same base and index may follow:
-    // check_mov_reg_offset_shared takes the chain from here.
-    if (state->mov_insn_count <= 4) {
+    // check_mov_reg_offset_shared takes the chain from here, where the
+    // ADD/SUB is the shifted one it reckons with.
+    if (state->mov_insn_count <= 4 && !plain) {
         state->sh_active = true;
         state->sh_rc = rc;
         state->sh_base = rn;

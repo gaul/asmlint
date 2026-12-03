@@ -127,6 +127,12 @@ _main:
     movk    x16, #0x100, lsl #16
     ldrh    w0, [x2, x16]       // -> add x16, x2, #0xfff, lsl #12 ; ldrh w0, [x16, #0x1ffe]
     mov     x16, #0
+    // 13b) An odd offset under a 128-bit register: an unshifted ADD
+    //      takes the odd part.
+    mov     x16, #0x3f1
+    movk    x16, #0x1, lsl #16
+    ldr     q0, [x2, x16]       // -> add x16, x2, #0xff1 ; ldr q0, [x16, #0xf400]
+    mov     x16, #0
     // 14) Negative: no remainder fits either way.
     mov     x16, #0xfffffffffffff7ff
     movk    x16, #0xfffe, lsl #16
