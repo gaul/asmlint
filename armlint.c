@@ -12910,10 +12910,15 @@ bool check_mov_add_sub_imm_fold(armlint_state *state, const cs_insn *insn,
 // not divide, just past 4096 -- and the access the nearest multiple of
 // its size. A GPR store of RD itself stores the address, which the
 // rewrite changes.
+// The offsets mov_add_access_plan reads: two ADD/SUB immediates and
+// the largest scaled offset reach no further.
+#define MOV_ADD_ACCESS_REACH 0x1100000
+
 struct pair_split {
     bool sub;           // SUB #hi, LSL #12 rather than ADD
     bool plain;         // #hi is unshifted: the offset's odd part
     unsigned hi;
+    unsigned mid;       // nonzero: a second, unshifted ADD/SUB of it
     int lo;             // the pair's new byte offset
     bool pair;
     bool loads_rd;      // a GPR load into RD: it dies at the access
@@ -12921,7 +12926,7 @@ struct pair_split {
 };
 
 static bool mov_add_access_plan(int64_t off, unsigned rd, uint32_t op,
-                                struct pair_split *ps);
+                                bool three, struct pair_split *ps);
 
 bool check_mov_add_sub_split(armlint_state *state, const cs_insn *insn,
                              size_t offset, armlint_finding *out)
@@ -13066,7 +13071,7 @@ bool check_mov_add_sub_split(armlint_state *state, const cs_insn *insn,
                 && state->mov_insn_count <= ARMLINT_FINDING_LINES - 2u
                 && mov_add_access_plan(off, rd,
                                        buf_word_at(state->buf, offset + 4u),
-                                       &ps)) {
+                                       false, &ps)) {
             state->map_fb = *out;
             state->map_fb_valid = true;
             state->map_fb_offset = offset;
@@ -22861,15 +22866,17 @@ bool check_mov_reg_offset_split(armlint_state *state, const cs_insn *insn,
     // beyond the access's own range. A W chain's value is
     // zero-extended, so only an X chain is negative -- or a word
     // index under SXTW.
+    // Past 16 MB the largest shifted ADD still reaches where the
+    // access's scaled offset holds the rest.
     unsigned shift = s ? size : 0u;
-    if (v <= -0x1000000 || v >= 0x1000000) {
+    if (v <= -0x1000000 || v >= 0x2000000) {
         return false;
     }
     int64_t byte_off = v * (int64_t)(1u << shift);
-    if (byte_off <= -0x1000000 || byte_off >= 0x1000000) {
+    int64_t asize = (int64_t)1 << size;
+    if (byte_off <= -0x1000000 || byte_off > 0xFFF000 + 4095 * asize) {
         return false;
     }
-    int64_t asize = (int64_t)1 << size;
     if (byte_off >= -256
             && (byte_off <= 255
                 || (byte_off <= 4095 * asize && (byte_off % asize) == 0))) {
@@ -22884,7 +22891,13 @@ bool check_mov_reg_offset_split(armlint_state *state, const cs_insn *insn,
         if (hi == 0) {
             return false;
         }
-        if ((lo % asize) != 0 && lo > 255) {
+        if (hi > 0xFFFu) {
+            hi = 0xFFFu;
+            lo = byte_off - 0xFFF000;
+            if ((lo % asize) != 0) {
+                return false;
+            }
+        } else if ((lo % asize) != 0 && lo > 255) {
             // Add past the address and reach back down, unscaled.
             hi++;
             lo -= 4096;
@@ -23091,7 +23104,7 @@ bool check_mov_reg_offset_shared(armlint_state *state, const cs_insn *insn,
 }
 
 static bool mov_add_access_plan(int64_t off, unsigned rd, uint32_t op,
-                                struct pair_split *ps)
+                                bool three, struct pair_split *ps)
 {
     mem_access a;
     if (!decode_mem_access(op, &a) || a.mode != MEM_OFFSET || a.rn != rd) {
@@ -23103,15 +23116,21 @@ static bool mov_add_access_plan(int64_t off, unsigned rd, uint32_t op,
     if (a.is_pair && !a.is_fp && !a.is_store && a.rt == a.rt2) {
         return false;       // unpredictable
     }
-    if (off <= -0x1000000 || off >= 0x1000000) {
+    if (off <= -MOV_ADD_ACCESS_REACH || off >= MOV_ADD_ACCESS_REACH) {
         return false;
     }
     // Rounding down first: a single access prefers the scaled offset
     // that leaves, and a pair has room for one of the two at most.
+    // Past 16 MB the largest shifted immediate, where a single
+    // access's scaled offset holds the rest.
     int64_t total = off + a.byte_off;
     int64_t fl = total >= 0 ? total >> 12 : -((-total + 4095) >> 12);
+    int64_t hs[3] = { fl, fl + 1,
+                      fl > 0xFFF ? 0xFFF : fl + 1 < -0xFFF ? -0xFFF : 0 };
     int form = 0;
-    for (int64_t h = fl; h <= fl + 1 && form == 0; h++) {
+    ps->mid = 0;
+    for (unsigned i = 0; i < 3 && form == 0; i++) {
+        int64_t h = hs[i];
         int64_t lo = total - h * 4096;
         if (h == 0 || h < -0xFFF || h > 0xFFF) {
             continue;
@@ -23138,6 +23157,27 @@ static bool mov_add_access_plan(int64_t off, unsigned rd, uint32_t op,
             ps->sub = imm < 0;
             ps->plain = true;
             ps->hi = (unsigned)(imm < 0 ? -imm : imm);
+            ps->lo = (int)lo;
+        }
+    }
+    // Past 16 MB, with a chain of two or more to pay for it: the
+    // largest shifted immediate, an unshifted one, and the access's
+    // offset as above.
+    int64_t sign = total < 0 ? -1 : 1;
+    int64_t rest = total - sign * 0xFFF000;
+    for (int64_t k = 1; k <= 2 * 4095 && form == 0 && three
+            && sign * total >= 0x1000000; k++) {
+        int64_t lo = (k + 1) / 2 * unit * ((k & 1) != 0 ? 1 : -1);
+        int64_t imm = sign * (rest - lo);
+        if (imm < 1 || imm > 0xFFF) {
+            continue;
+        }
+        form = mem_access_offset_form(&a, lo);
+        if (form != 0) {
+            ps->sub = sign < 0;
+            ps->plain = false;
+            ps->hi = 0xFFF;
+            ps->mid = (unsigned)imm;
             ps->lo = (int)lo;
         }
     }
@@ -23183,7 +23223,9 @@ bool check_mov_add_pair_split(armlint_state *state, const cs_insn *insn,
         state->map_fb_valid = false;
         struct pair_split ps;
         unsigned rd = state->map_rd;
-        if (!mov_add_access_plan(state->map_off, rd, op, &ps)) {
+        if (!mov_add_access_plan(state->map_off, rd, op,
+                                 state->map_finding.insn_count >= 3,
+                                 &ps)) {
             // The two-ADD split stood aside on the same plan.
             if (have_fb) {
                 *out = state->map_fb;
@@ -23203,10 +23245,21 @@ bool check_mov_add_pair_split(armlint_state *state, const cs_insn *insn,
         char rd_buf[8], addr_buf[32];
         format_base_reg(rd_buf, sizeof(rd_buf), rd);
         format_addr(addr_buf, sizeof(addr_buf), rd_buf, ps.lo);
-        snprintf(out->detail, sizeof(out->detail),
-            "-> %s x%u, %s, #0x%x%s ; %s, %s",
-            ps.sub ? "sub" : "add", rd, base_buf, ps.hi,
-            ps.plain ? "" : ", lsl #12", ps.head, addr_buf);
+        const char *mnem = ps.sub ? "sub" : "add";
+        if (ps.mid != 0) {
+            // Two in series where the chain's one ADD stood: the note
+            // "MOV + ADD/SUB foldable to two immediate ADD/SUBs" has.
+            snprintf(out->detail, sizeof(out->detail),
+                "-> %s x%u, %s, #0x%x, lsl #12 ; %s x%u, x%u, #0x%x ; "
+                "%s, %s (a cycle more)",
+                mnem, rd, base_buf, ps.hi, mnem, rd, rd, ps.mid,
+                ps.head, addr_buf);
+        } else {
+            snprintf(out->detail, sizeof(out->detail),
+                "-> %s x%u, %s, #0x%x%s ; %s, %s",
+                mnem, rd, base_buf, ps.hi,
+                ps.plain ? "" : ", lsl #12", ps.head, addr_buf);
+        }
         finding_rewrite_tail(out);
         snprintf(out->lines[out->insn_count - 1u],
             sizeof(out->lines[0]), "%s %s", insn->mnemonic, insn->op_str);
@@ -23265,11 +23318,12 @@ bool check_mov_add_pair_split(armlint_state *state, const cs_insn *insn,
         return false;
     }
     int64_t v = (int64_t)state->mov_value;
-    if (v <= -0x1000000 || v >= 0x1000000 || shift >= 24) {
+    if (v <= -MOV_ADD_ACCESS_REACH || v >= MOV_ADD_ACCESS_REACH
+            || shift >= 24) {
         return false;
     }
     v *= (int64_t)1 << shift;
-    if (v <= -0x1000000 || v >= 0x1000000) {
+    if (v <= -MOV_ADD_ACCESS_REACH || v >= MOV_ADD_ACCESS_REACH) {
         return false;
     }
     int64_t off = is_sub ? -v : v;

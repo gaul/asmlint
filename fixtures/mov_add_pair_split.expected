@@ -63,75 +63,81 @@ MOV + ADD + LDP/STP foldable to ADD/SUB + immediate-offset LDP/STP at offset: 0x
   add x16, x2, x16
   ldp w0, w1, [x16]
 
-MOV + ADD + LDP/STP foldable to ADD/SUB + immediate-offset LDP/STP at offset: 0x8c <_main+0x8c>: -> sub x16, x2, #0xfff, lsl #12 ; ldp w0, w1, [x16, #-0x8] (3 instructions)
+MOV + ADD + LDP/STP foldable to ADD/SUB + immediate-offset LDP/STP at offset: 0x8c <_main+0x8c>: -> add x16, sp, #0xfff, lsl #12 ; add x16, x16, #0xff8 ; ldp x0, x1, [x16, #0x10] (a cycle more) (4 instructions)
+  movz x16, #0x8
+  movk x16, #0x100, lsl #16
+  add x16, sp, x16
+  ldp x0, x1, [x16]
+
+MOV + ADD + LDP/STP foldable to ADD/SUB + immediate-offset LDP/STP at offset: 0x9c <_main+0x9c>: -> sub x16, x2, #0xfff, lsl #12 ; ldp w0, w1, [x16, #-0x8] (3 instructions)
   mov x16, #0xffffffffffe001ff
   add x16, x2, x16, lsl #3
   ldp w0, w1, [x16]
 
-MOV + ADD + LDR/STR foldable to ADD/SUB + immediate-offset LDR/STR at offset: 0xa0 <_main+0xa0>: -> add x16, x1, #0x10, lsl #12 ; ldr x0, [x16, #0x8] (4 instructions)
+MOV + ADD + LDR/STR foldable to ADD/SUB + immediate-offset LDR/STR at offset: 0xb0 <_main+0xb0>: -> add x16, x1, #0x10, lsl #12 ; ldr x0, [x16, #0x8] (4 instructions)
   movz x16, #0x8
   movk x16, #0x1, lsl #16
   add x16, x1, x16
   ldr x0, [x16]
 
-MOV + ADD + LDR/STR foldable to ADD/SUB + immediate-offset LDR/STR at offset: 0xb0 <_main+0xb0>: -> add x16, x1, #0x8, lsl #12 ; str w0, [x16, #0xc] (3 instructions)
+MOV + ADD + LDR/STR foldable to ADD/SUB + immediate-offset LDR/STR at offset: 0xc0 <_main+0xc0>: -> add x16, x1, #0x8, lsl #12 ; str w0, [x16, #0xc] (3 instructions)
   movz x16, #0x8008
   add x16, x1, x16
   str w0, [x16, #4]
 
-MOV + ADD + LDR/STR foldable to ADD/SUB + immediate-offset LDR/STR at offset: 0xbc <_main+0xbc>: -> add x16, x1, #0x20, lsl #12 ; ldur x0, [x16, #-0x3] (4 instructions)
+MOV + ADD + LDR/STR foldable to ADD/SUB + immediate-offset LDR/STR at offset: 0xcc <_main+0xcc>: -> add x16, x1, #0x20, lsl #12 ; ldur x0, [x16, #-0x3] (4 instructions)
   movz x16, #0xfffd
   movk x16, #0x1, lsl #16
   add x16, x1, x16
   ldr x0, [x16]
 
-MOV + ADD + LDR/STR foldable to ADD/SUB + immediate-offset LDR/STR at offset: 0xcc <_main+0xcc>: -> add x16, x1, #0x10, lsl #12 ; ldr q16, [x16, #0x20] (4 instructions)
+MOV + ADD + LDR/STR foldable to ADD/SUB + immediate-offset LDR/STR at offset: 0xdc <_main+0xdc>: -> add x16, x1, #0x10, lsl #12 ; ldr q16, [x16, #0x20] (4 instructions)
   movz x16, #0x20
   movk x16, #0x1, lsl #16
   add x16, x1, x16
   ldr q16, [x16]
 
-MOV + ADD/SUB foldable to two immediate ADD/SUBs at offset: 0xe4 <_main+0xe4>: -> add x16, x2, #0x10, lsl #12 ; add x16, x16, #0x8 (a cycle more: x2 passes two dependent adds) (3 instructions)
+MOV + ADD/SUB foldable to two immediate ADD/SUBs at offset: 0xf4 <_main+0xf4>: -> add x16, x2, #0x10, lsl #12 ; add x16, x16, #0x8 (a cycle more: x2 passes two dependent adds) (3 instructions)
   movz x16, #0x8
   movk x16, #0x1, lsl #16
   add x16, x2, x16
 
-MOV + ADD/SUB foldable to two immediate ADD/SUBs at offset: 0xf8 <_main+0xf8>: -> add x16, x2, #0x10, lsl #12 ; add x16, x16, #0x400 (a cycle more: x2 passes two dependent adds) (3 instructions)
+MOV + ADD/SUB foldable to two immediate ADD/SUBs at offset: 0x108 <_main+0x108>: -> add x16, x2, #0x10, lsl #12 ; add x16, x16, #0x400 (a cycle more: x2 passes two dependent adds) (3 instructions)
   movz x16, #0x400
   movk x16, #0x1, lsl #16
   add x16, x2, x16
 
-register write overwritten unread at offset: 0x108 <_main+0x108>: -> delete; x16 is overwritten before any read (1 instructions)
+register write overwritten unread at offset: 0x118 <_main+0x118>: -> delete; x16 is overwritten before any read (1 instructions)
   mov x16, #0
   mov x16, #0x8008
 
-register write overwritten unread at offset: 0x118 <_main+0x118>: -> delete; x16 is overwritten before any read (1 instructions)
+register write overwritten unread at offset: 0x128 <_main+0x128>: -> delete; x16 is overwritten before any read (1 instructions)
   mov x16, #0
   mov x16, #0x10000
 
-MOV + ADD/SUB foldable to immediate form at offset: 0x11c <_main+0x11c>: -> add x16, x2, #0x10000 (2 instructions)
+MOV + ADD/SUB foldable to immediate form at offset: 0x12c <_main+0x12c>: -> add x16, x2, #0x10000 (2 instructions)
   movz x16, #0x1, lsl #16
   add x16, x2, x16
 
-register write overwritten unread at offset: 0x128 <_main+0x128>: -> delete; x16 is overwritten before any read (1 instructions)
+register write overwritten unread at offset: 0x138 <_main+0x138>: -> delete; x16 is overwritten before any read (1 instructions)
   mov x16, #0
   mov x16, #0x801
 
-MOV + ADD/SUB foldable to two immediate ADD/SUBs at offset: 0x12c <_main+0x12c>: -> add x16, x1, #0x10, lsl #12 ; add x16, x16, #0x801 (a cycle more: x1 passes two dependent adds) (3 instructions)
+MOV + ADD/SUB foldable to two immediate ADD/SUBs at offset: 0x13c <_main+0x13c>: -> add x16, x1, #0x10, lsl #12 ; add x16, x16, #0x801 (a cycle more: x1 passes two dependent adds) (3 instructions)
   movz x16, #0x801
   movk x16, #0x1, lsl #16
   add x16, x1, x16
 
-ADD + LDR foldable to register-offset LDR at offset: 0x134 <_main+0x134>: -> ldr x0, [x1, x16] (2 instructions)
+ADD + LDR foldable to register-offset LDR at offset: 0x144 <_main+0x144>: -> ldr x0, [x1, x16] (2 instructions)
   add x16, x1, x16
   ldr x0, [x16]
 
-register write overwritten unread at offset: 0x13c <_main+0x13c>: -> delete; x16 is overwritten before any read (1 instructions)
+register write overwritten unread at offset: 0x14c <_main+0x14c>: -> delete; x16 is overwritten before any read (1 instructions)
   mov x16, #0
   mov x16, #0x2001
 
 Optimization opportunities by type:
-      10  MOV + ADD + LDP/STP foldable to ADD/SUB + immediate-offset LDP/STP
+      11  MOV + ADD + LDP/STP foldable to ADD/SUB + immediate-offset LDP/STP
        8  register write overwritten unread
        4  MOV + ADD + LDR/STR foldable to ADD/SUB + immediate-offset LDR/STR
        3  MOV + ADD/SUB foldable to two immediate ADD/SUBs
@@ -139,6 +145,6 @@ Optimization opportunities by type:
        1  MOV + ADD/SUB foldable to immediate form
 
 Optimization opportunities by function:
-      27  _main
+      28  _main
 
-27 optimization opportunities in 85 instructions
+28 optimization opportunities in 89 instructions

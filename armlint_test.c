@@ -11543,6 +11543,67 @@ static void test_mov_chain_orr_start(void)
     }
 }
 
+// Offsets past 16 MB, which one shifted ADD/SUB immediate does not
+// reach (VIXL's MacroAssembler, runtimes/vixl work item 9): a single
+// access's scaled offset holds the rest (check_mov_reg_offset_split),
+// and a pair takes a second, unshifted ADD/SUB
+// (check_mov_add_pair_split).
+static void test_offsets_past_16mb(void)
+{
+    const char *add = "MOV chain + register-offset LDR/STR foldable to "
+                      "ADD + immediate offset";
+    const char *pair = "MOV + ADD + LDP/STP foldable to ADD/SUB + "
+                       "immediate-offset LDP/STP";
+    enum { KILL = 0xD29A3DB0u, RET = 0xD65F03C0u };
+    const struct {
+        const char *name;
+        uint32_t words[8];
+        unsigned n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // mov x16, #0xffe; movk x16, #0x100, lsl #16; ldrh w0, [x2, x16]
+        { add, { 0xD281FFD0u, 0xF2A02010u, 0x78706840u, KILL, RET },
+          5, 1, "-> add x16, x2, #0xfff, lsl #12 ; ldrh w0, [x16, #0x1ffe]" },
+        // The furthest a doubleword and a 128-bit register reach.
+        // mov x16, #0x6ff8; movk x16, #0x100, lsl #16; ldr x0, [x2, x16]
+        { add, { 0xD28DFF10u, 0xF2A02010u, 0xF8706840u, KILL, RET },
+          5, 1, "-> add x16, x2, #0xfff, lsl #12 ; ldr x0, [x16, #0x7ff8]" },
+        // mov x16, #0xeff0; movk x16, #0x100, lsl #16; str q0, [sp, x16]
+        { add, { 0xD29DFE10u, 0xF2A02010u, 0x3CB06BE0u, KILL, RET },
+          5, 1, "-> add x16, sp, #0xfff, lsl #12 ; str q0, [x16, #0xfff0]" },
+        // Negative: one doubleword further, and an offset the size
+        // does not divide.
+        // mov x16, #0x7000; movk x16, #0x100, lsl #16; ldr x0, [x2, x16]
+        { add, { 0xD28E0010u, 0xF2A02010u, 0xF8706840u, KILL, RET },
+          5, 0, NULL },
+        // mov x16, #0x9; movk x16, #0x100, lsl #16; ldr x0, [x2, x16]
+        { add, { 0xD2800130u, 0xF2A02010u, 0xF8706840u, KILL, RET },
+          5, 0, NULL },
+        // A pair: four instructions to three.
+        // movn x16, #0xb; movk x16, #0xfeff, lsl #16; add x16, x2, x16; ldp w0, w1, [x16]
+        { pair, { 0x92800170u, 0xF2BFDFF0u, 0x8B100050u, 0x29400600u, KILL,
+                  RET },
+          6, 1, "-> sub x16, x2, #0xfff, lsl #12 ; sub x16, x16, #0xffc ; "
+          "ldp w0, w1, [x16, #-0x10] (a cycle more)" },
+        // mov x16, #0x8; movk x16, #0x100, lsl #16; add x16, sp, x16; ldp x0, x1, [x16]
+        { pair, { 0xD2800110u, 0xF2A02010u, 0x8B3063F0u, 0xA9400600u, KILL,
+                  RET },
+          6, 1, "-> add x16, sp, #0xfff, lsl #12 ; add x16, x16, #0xff8 ; "
+          "ldp x0, x1, [x16, #0x10] (a cycle more)" },
+        // Negative: beyond the two immediates and the pair's offset.
+        // mov x16, #0x5678; movk x16, #0x1234, lsl #16; add x16, x2, x16; ldp x0, x1, [x16]
+        { pair, { 0xD28ACF10u, 0xF2A24690u, 0x8B100050u, 0xA9400600u, KILL,
+                  RET },
+          6, 0, NULL },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        check_word_case("test_offsets_past_16mb", i, cases[i].name,
+                        cases[i].words, cases[i].n, cases[i].expect,
+                        cases[i].detail);
+    }
+}
+
 // check_mov_reg_offset_shared: a chain kept for several register-
 // offset accesses off one base.
 static void test_mov_reg_offset_shared(void)
@@ -23261,6 +23322,7 @@ int main(void)
     test_mov_reg_offset_fp();
     test_mov_add_single_split();
     test_mov_chain_orr_start();
+    test_offsets_past_16mb();
     test_mov_reg_offset_shared();
     test_mov_reg_offset_split_up();
     test_mov_reg_offset_ext();

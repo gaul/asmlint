@@ -5007,7 +5007,10 @@ there, so they would want the pool bit alone.
   written and the proof is the sibling's: the register dead after the
   access, or the load writing it. The low 12 bits must be a multiple
   of the access size, or at most 255 for the unscaled form; the high
-  part at most 0xfff. One immediate's reach is the sibling's, a
+  part at most 0xfff. Past 16 MB the high part stays 0xfff and the
+  scaled offset holds the rest, up to 4095 times the access size
+  (`0x1000ffe` under an LDRH is `add #0xfff, lsl #12` and `#0x1ffe`).
+  One immediate's reach is the sibling's, a
   bitmask or over-long chain the MOVZ/MOVK chain check's.
 * LLVM 23 emits the two-instruction form for a load but still the
   three-instruction one for a store at the same offset.
@@ -5057,9 +5060,13 @@ there, so they would want the pool bit alone.
   `test_mov_offset_split_sub_pair` (13 for the SUB arm),
   `test_mov_reg_offset_fp` (FP/SIMD accesses, both folds),
   `test_mov_reg_offset_split_up` (rounding up),
-  `test_mov_reg_offset_ext` (extending index options) and
+  `test_mov_reg_offset_ext` (extending index options),
+  `test_offsets_past_16mb` (5 past 16 MB) and
   `fixtures/mov_reg_offset_split.s`; `tools/rwfuzz` mem shape 22 runs
-  both arms against offsets of up to 16 MB either way.
+  both arms against offsets of up to 16 MB either way, and none past
+  it. **VIXL, 2026-12-03:** 1,660 and 1,346 in 15,328 generated
+  MacroAssembler loads and stores (runtimes/vixl 980736c5), 164 of
+  the ADDs past 16 MB.
 
 ## MOV chain + register-offset accesses foldable to one ADD/SUB + immediate offsets
 
@@ -5158,6 +5165,26 @@ there, so they would want the pool bit alone.
 
   It reaches 0xfff plus the pair's 63 scales, or a single access's
   scaled offset.
+* Past 16 MB no one ADD or SUB immediate reaches, and a chain of two
+  or more links is worth two of them: the largest shifted immediate,
+  an unshifted one, and the pair's offset as above. Four instructions
+  to three, and as with "MOV + ADD/SUB foldable to two immediate
+  ADD/SUBs" the base passes two dependent ADDs, which the finding
+  notes:
+
+  ```
+  mov  x16, #0x8            ; Ldp(x0, x1, MemOperand(sp, 0x1000008))
+  movk x16, #0x100, lsl #16
+  add  x16, sp, x16
+  ldp  x0, x1, [x16]
+                            ->  add x16, sp, #0xfff, lsl #12
+                                add x16, x16, #0xff8
+                                ldp x0, x1, [x16, #0x10]
+  ```
+
+  It reaches 0xfff000 plus 0xfff plus the pair's 63 scales. A single
+  access through the sum needs no second ADD there: its scaled offset
+  holds the rest.
 * Matched: a chain of at most three links; a 64-bit ADD in either
   operand order, a SUB of the constant, or the extended-register ADD
   an SP base takes; the constant shifted left at the ADD or SUB (LSL,
@@ -5199,15 +5226,16 @@ there, so they would want the pool bit alone.
   librustc_driver or clang; none of them assembles through VIXL's
   pair macro. The shape is VIXL's (ART, and the generated
   MacroAssembler calls the work item was found with).
-* **VIXL, 2026-12-03:** 924 in 15,328 generated MacroAssembler loads
+* **VIXL, 2026-12-03:** 1,052 in 15,328 generated MacroAssembler loads
   and stores (runtimes/vixl 980736c5; 4,342 of them pairs VIXL
   expands), 311 through a shifted ADD -- every such pair a shorter
-  sequence exists for -- and 124 with an unshifted immediate. 36 of
-  the 924 have a constant VIXL builds with an ORR of a bitmask
-  immediate. None in ART's boot.oat.
+  sequence exists for -- 124 with an unshifted immediate and 128 past
+  16 MB. 36 of the 1,052 have a constant VIXL builds with an ORR of a
+  bitmask immediate. None in ART's boot.oat.
 * **Verification.** `test_mov_offset_split_sub_pair` (32 pair cases and
   3 for the two-ADD downgrade), `test_mov_add_single_split` (18 and
   3), `test_mov_chain_orr_start` (5, across the chain's consumers),
+  `test_offsets_past_16mb` (3 pairs past 16 MB),
   `fixtures/mov_add_pair_split.s`, and
   `tools/rwfuzz` mem shape 22, which generates neither the shifted
   ADD nor the ORR.

@@ -51,6 +51,12 @@ _main:
     mov     x16, #0x1001
     add     x16, x2, x16
     ldp     w0, w1, [x16]       // -> add x16, x2, #0xffd ; ldp w0, w1, [x16, #0x4]
+    // 5f) Past 16 MB: two ADDs and the pair's offset, four
+    //     instructions to three.
+    mov     x16, #0x8
+    movk    x16, #0x100, lsl #16
+    add     x16, sp, x16
+    ldp     x0, x1, [x16]       // -> add x16, sp, #0xfff, lsl #12 ; add x16, x16, #0xff8 ; ldp x0, x1, [x16, #0x10]
     // 5d) The constant a bitmask immediate, which an ORR builds.
     mov     x16, #0xffffffffffe001ff
     add     x16, x2, x16, lsl #3

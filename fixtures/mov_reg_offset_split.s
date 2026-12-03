@@ -121,6 +121,12 @@ _main:
     movk    x16, #0xfffe, lsl #16
     ldr     x0, [x1, x16]       // -> sub x16, x1, #0x10, lsl #12 ; ldur x0, [x16, #-0x3]
     mov     x16, #0
+    // 13a) Past 16 MB: the largest shifted ADD, and the scaled offset
+    //      holds the rest.
+    mov     x16, #0xffe
+    movk    x16, #0x100, lsl #16
+    ldrh    w0, [x2, x16]       // -> add x16, x2, #0xfff, lsl #12 ; ldrh w0, [x16, #0x1ffe]
+    mov     x16, #0
     // 14) Negative: no remainder fits either way.
     mov     x16, #0xfffffffffffff7ff
     movk    x16, #0xfffe, lsl #16
