@@ -436,6 +436,36 @@ static int run_named_buffer_check(const uint8_t *code, size_t code_size,
 }
 
 // The same with feature bits set and no detail wanted.
+static void write_le32(uint8_t out[4], uint32_t word);
+
+// One word-level case of a table-driven test: run the registry over
+// WORDS with the buffer set, count the findings named NAME, and
+// require EXPECT of them -- with the first one's detail equal to
+// DETAIL_WANT where that is given. WHAT and I name the case in the
+// failure message.
+static void check_word_case(const char *what, size_t i, const char *name,
+                            const uint32_t *words, size_t n, int expect,
+                            const char *detail_want)
+{
+    uint8_t code[64];
+    assert(n * 4u <= sizeof(code));
+    for (size_t k = 0; k < n; k++) {
+        write_le32(&code[4 * k], words[k]);
+    }
+    char detail[ARMLINT_FINDING_DETAIL_LEN] = "";
+    int got = run_named_buffer_check(code, n * 4u, name, detail,
+                                     sizeof(detail));
+    if (got != expect
+            || (detail_want != NULL && strcmp(detail, detail_want) != 0)) {
+        fprintf(stderr, "%s case %zu: %d findings (want %d), detail "
+                "\"%s\"\n", what, i, got, expect, detail);
+        if (detail_want != NULL) {
+            fprintf(stderr, "  wanted detail \"%s\"\n", detail_want);
+        }
+        assert(0);
+    }
+}
+
 static int run_named_features_buffer_check(const uint8_t *code,
                                            size_t code_size,
                                            unsigned features,
@@ -9367,18 +9397,9 @@ static void test_mov_cmp_branch_bvs(void)
         { { 0xD2F00000u, 0xEB00005Fu, 0xFA401064u, 0xFA4010A4u, 0x54000060u,
             0xD2800020u, 0x2B0700C5u, 0xD65F03C0u }, 8, 0, NULL },
     };
-    char detail[ARMLINT_FINDING_DETAIL_LEN];
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        detail[0] = '\0';
-        int got = run_lvn_words(cases[i].words, cases[i].n, kBvs, detail,
-                                sizeof(detail));
-        if (got != cases[i].expect
-                || (cases[i].detail != NULL
-                    && strcmp(detail, cases[i].detail) != 0)) {
-            fprintf(stderr, "bvs consumer case %zu: %d findings, "
-                    "detail \"%s\"\n", i, got, detail);
-            assert(0);
-        }
+        check_word_case("bvs consumer", i, kBvs, cases[i].words, cases[i].n,
+                        cases[i].expect, cases[i].detail);
     }
 }
 
@@ -9586,7 +9607,6 @@ static void test_mov_add_sub_imm_fold(void)
 static void test_mov_add_sub_split(void)
 {
     const char *name = "MOV + ADD/SUB foldable to two immediate ADD/SUBs";
-    char detail[ARMLINT_FINDING_DETAIL_LEN];
     // mov w9, #0xdeb8 ; movk w9, #0x1, lsl #16: w9 = 0x1deb8, the
     // rustc field offset the fold was found on. KILL overwrites x9.
     enum {
@@ -9661,20 +9681,8 @@ static void test_mov_add_sub_split(void)
         { { MOVZ_W, MOVK_W, 0x8B0903F5u, KILL }, 4, 0, NULL },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        uint8_t code[20];
-        for (size_t k = 0; k < cases[i].n; k++) {
-            write_le32(&code[4 * k], cases[i].words[k]);
-        }
-        detail[0] = '\0';
-        int got = run_named_buffer_check(code, cases[i].n * 4u, name,
-                                         detail, sizeof(detail));
-        if (got != cases[i].expect
-                || (cases[i].detail != NULL
-                    && strcmp(detail, cases[i].detail) != 0)) {
-            fprintf(stderr, "mov_add_sub_split case %zu: %d findings, "
-                    "detail \"%s\"\n", i, got, detail);
-            assert(0);
-        }
+        check_word_case("mov_add_sub_split", i, name, cases[i].words, cases[i].n,
+                        cases[i].expect, cases[i].detail);
     }
 }
 
@@ -10123,7 +10131,6 @@ static void test_value_recompute(void)
     const char *name = "register already holds the recomputed value";
     const char *adrp_name =
         "ADR/ADRP of an address its register already holds";
-    char detail[ARMLINT_FINDING_DETAIL_LEN];
 
     // The irregexp lookahead shape: input+pos re-formed while x16, x0
     // and x2 are all untouched (the compare only writes flags).
@@ -10273,23 +10280,13 @@ static void test_value_recompute(void)
         { { 0x8B020010u, 0xF8408445u, 0x8B020010u }, 3, false, 0, NULL },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        detail[0] = '\0';
-        int got = run_lvn_words(cases[i].words, cases[i].n,
-                                cases[i].adrp ? adrp_name : name,
-                                detail, sizeof(detail));
-        if (got != cases[i].expect
-                || (cases[i].detail != NULL
-                    && strcmp(detail, cases[i].detail) != 0)) {
-            fprintf(stderr, "value_recompute case %zu: %d findings, "
-                    "detail \"%s\"\n", i, got, detail);
-            assert(0);
-        }
+        check_word_case("value_recompute", i, cases[i].adrp ? adrp_name : name, cases[i].words, cases[i].n,
+                        cases[i].expect, cases[i].detail);
     }
 }
 
 static void test_dead_write(void)
 {
-    char detail[ARMLINT_FINDING_DETAIL_LEN];
     static const struct {
         uint32_t words[5];
         unsigned n;
@@ -10359,16 +10356,8 @@ static void test_dead_write(void)
             0x52800501u }, 5, 1, NULL },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        detail[0] = '\0';
-        int got = run_lvn_words(cases[i].words, cases[i].n, kDeadWrite,
-                                detail, sizeof(detail));
-        if (got != cases[i].expect
-                || (cases[i].detail != NULL
-                    && strcmp(detail, cases[i].detail) != 0)) {
-            fprintf(stderr, "dead_write case %zu: %d findings, "
-                    "detail \"%s\"\n", i, got, detail);
-            assert(0);
-        }
+        check_word_case("dead_write", i, kDeadWrite, cases[i].words, cases[i].n,
+                        cases[i].expect, cases[i].detail);
     }
 
     // The window: thirty-one undecided instructions fit, thirty-two
@@ -10936,7 +10925,6 @@ static void test_and_mov_cmp_ubfx(void)
 {
     const char *name =
         "AND + MOV + CMP of a masked field foldable to UBFX + CMP #imm";
-    char detail[ARMLINT_FINDING_DETAIL_LEN];
     // Each branch lands on a block killing the field register, the
     // constant and the flags: the rewrite changes all three, so they
     // must be dead where it goes as well as on the fall-through.
@@ -11013,16 +11001,8 @@ static void test_and_mov_cmp_ubfx(void)
             0x5280000Bu, 0xD65F03C0u }, 7, 0, NULL },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        detail[0] = '\0';
-        int got = run_lvn_words(cases[i].words, cases[i].n, name, detail,
-                                sizeof(detail));
-        if (got != cases[i].expect
-                || (cases[i].detail != NULL
-                    && strcmp(detail, cases[i].detail) != 0)) {
-            fprintf(stderr, "and_mov_cmp_ubfx case %zu: %d findings, "
-                    "detail \"%s\"\n", i, got, detail);
-            assert(0);
-        }
+        check_word_case("and_mov_cmp_ubfx", i, name, cases[i].words, cases[i].n,
+                        cases[i].expect, cases[i].detail);
     }
 }
 
@@ -11033,7 +11013,6 @@ static void test_mov_reg_offset_split(void)
 {
     const char *name = "MOV chain + register-offset LDR/STR foldable to "
                        "ADD + immediate offset";
-    char detail[ARMLINT_FINDING_DETAIL_LEN];
     static const struct {
         uint32_t words[8];
         unsigned n;
@@ -11082,16 +11061,8 @@ static void test_mov_reg_offset_split(void)
             0xD65F03C0u }, 6, 0, NULL },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        detail[0] = '\0';
-        int got = run_lvn_words(cases[i].words, cases[i].n, name, detail,
-                                sizeof(detail));
-        if (got != cases[i].expect
-                || (cases[i].detail != NULL
-                    && strcmp(detail, cases[i].detail) != 0)) {
-            fprintf(stderr, "mov_reg_offset_split case %zu: %d findings, "
-                    "detail \"%s\"\n", i, got, detail);
-            assert(0);
-        }
+        check_word_case("mov_reg_offset_split", i, name, cases[i].words, cases[i].n,
+                        cases[i].expect, cases[i].detail);
     }
 }
 
@@ -11350,20 +11321,11 @@ static void test_mov_reg_offset_fp(void)
         { "MOV chain + register-offset LDR/STR foldable to SUB + immediate offset",
           t2_cases, sizeof(t2_cases) / sizeof(t2_cases[0]) },
     };
-    char detail[ARMLINT_FINDING_DETAIL_LEN];
     for (size_t t = 0; t < sizeof(tables) / sizeof(tables[0]); t++) {
         for (size_t i = 0; i < tables[t].n; i++) {
             const struct test_mov_reg_offset_fp_case *c = &tables[t].cases[i];
-            detail[0] = '\0';
-            int got = run_lvn_words(c->words, c->n, tables[t].name, detail,
-                                    sizeof(detail));
-            if (got != c->expect
-                    || (c->detail != NULL
-                        && strcmp(detail, c->detail) != 0)) {
-                fprintf(stderr, "test_mov_reg_offset_fp table %zu case %zu: %d findings, "
-                        "detail \"%s\"\n", t, i, got, detail);
-                assert(0);
-            }
+            check_word_case("test_mov_reg_offset_fp", i, tables[t].name, c->words, c->n,
+                            c->expect, c->detail);
         }
     }
 }
@@ -11456,20 +11418,11 @@ static void test_mov_add_single_split(void)
         { "MOV + ADD/SUB foldable to two immediate ADD/SUBs",
           t1_cases, sizeof(t1_cases) / sizeof(t1_cases[0]) },
     };
-    char detail[ARMLINT_FINDING_DETAIL_LEN];
     for (size_t t = 0; t < sizeof(tables) / sizeof(tables[0]); t++) {
         for (size_t i = 0; i < tables[t].n; i++) {
             const struct test_mov_add_single_split_case *c = &tables[t].cases[i];
-            detail[0] = '\0';
-            int got = run_lvn_words(c->words, c->n, tables[t].name, detail,
-                                    sizeof(detail));
-            if (got != c->expect
-                    || (c->detail != NULL
-                        && strcmp(detail, c->detail) != 0)) {
-                fprintf(stderr, "test_mov_add_single_split table %zu case %zu: %d findings, "
-                        "detail \"%s\"\n", t, i, got, detail);
-                assert(0);
-            }
+            check_word_case("test_mov_add_single_split", i, tables[t].name, c->words, c->n,
+                            c->expect, c->detail);
         }
     }
 }
@@ -11554,20 +11507,11 @@ static void test_mov_reg_offset_shared(void)
         { "MOV chain + register-offset accesses foldable to one ADD/SUB + immediate offsets",
           t1_cases, sizeof(t1_cases) / sizeof(t1_cases[0]) },
     };
-    char detail[ARMLINT_FINDING_DETAIL_LEN];
     for (size_t t = 0; t < sizeof(tables) / sizeof(tables[0]); t++) {
         for (size_t i = 0; i < tables[t].n; i++) {
             const struct test_mov_reg_offset_shared_case *c = &tables[t].cases[i];
-            detail[0] = '\0';
-            int got = run_lvn_words(c->words, c->n, tables[t].name, detail,
-                                    sizeof(detail));
-            if (got != c->expect
-                    || (c->detail != NULL
-                        && strcmp(detail, c->detail) != 0)) {
-                fprintf(stderr, "test_mov_reg_offset_shared table %zu case %zu: %d findings, "
-                        "detail \"%s\"\n", t, i, got, detail);
-                assert(0);
-            }
+            check_word_case("test_mov_reg_offset_shared", i, tables[t].name, c->words, c->n,
+                            c->expect, c->detail);
         }
     }
 }
@@ -11613,20 +11557,11 @@ static void test_mov_reg_offset_split_up(void)
         { "MOV chain + register-offset LDR/STR foldable to ADD + immediate offset",
           t0_cases, sizeof(t0_cases) / sizeof(t0_cases[0]) },
     };
-    char detail[ARMLINT_FINDING_DETAIL_LEN];
     for (size_t t = 0; t < sizeof(tables) / sizeof(tables[0]); t++) {
         for (size_t i = 0; i < tables[t].n; i++) {
             const struct test_mov_reg_offset_split_up_case *c = &tables[t].cases[i];
-            detail[0] = '\0';
-            int got = run_lvn_words(c->words, c->n, tables[t].name, detail,
-                                    sizeof(detail));
-            if (got != c->expect
-                    || (c->detail != NULL
-                        && strcmp(detail, c->detail) != 0)) {
-                fprintf(stderr, "test_mov_reg_offset_split_up table %zu case %zu: %d findings, "
-                        "detail \"%s\"\n", t, i, got, detail);
-                assert(0);
-            }
+            check_word_case("test_mov_reg_offset_split_up", i, tables[t].name, c->words, c->n,
+                            c->expect, c->detail);
         }
     }
 }
@@ -11705,20 +11640,11 @@ static void test_mov_reg_offset_ext(void)
         { "MOV chain + register-offset accesses foldable to one ADD/SUB + immediate offsets",
           t3_cases, sizeof(t3_cases) / sizeof(t3_cases[0]) },
     };
-    char detail[ARMLINT_FINDING_DETAIL_LEN];
     for (size_t t = 0; t < sizeof(tables) / sizeof(tables[0]); t++) {
         for (size_t i = 0; i < tables[t].n; i++) {
             const struct test_mov_reg_offset_ext_case *c = &tables[t].cases[i];
-            detail[0] = '\0';
-            int got = run_lvn_words(c->words, c->n, tables[t].name, detail,
-                                    sizeof(detail));
-            if (got != c->expect
-                    || (c->detail != NULL
-                        && strcmp(detail, c->detail) != 0)) {
-                fprintf(stderr, "test_mov_reg_offset_ext table %zu case %zu: %d findings, "
-                        "detail \"%s\"\n", t, i, got, detail);
-                assert(0);
-            }
+            check_word_case("test_mov_reg_offset_ext", i, tables[t].name, c->words, c->n,
+                            c->expect, c->detail);
         }
     }
 }
@@ -11777,20 +11703,11 @@ static void test_ldr_cvtf_fold_modes(void)
         { "load + SCVTF/UCVTF via GPR foldable to FP load + convert",
           t0_cases, sizeof(t0_cases) / sizeof(t0_cases[0]) },
     };
-    char detail[ARMLINT_FINDING_DETAIL_LEN];
     for (size_t t = 0; t < sizeof(tables) / sizeof(tables[0]); t++) {
         for (size_t i = 0; i < tables[t].n; i++) {
             const struct test_ldr_cvtf_fold_modes_case *c = &tables[t].cases[i];
-            detail[0] = '\0';
-            int got = run_lvn_words(c->words, c->n, tables[t].name, detail,
-                                    sizeof(detail));
-            if (got != c->expect
-                    || (c->detail != NULL
-                        && strcmp(detail, c->detail) != 0)) {
-                fprintf(stderr, "test_ldr_cvtf_fold_modes table %zu case %zu: %d findings, "
-                        "detail \"%s\"\n", t, i, got, detail);
-                assert(0);
-            }
+            check_word_case("test_ldr_cvtf_fold_modes", i, tables[t].name, c->words, c->n,
+                            c->expect, c->detail);
         }
     }
 }
@@ -11860,20 +11777,11 @@ static void test_ldr_sext_fold_modes(void)
         { "load + sign-extend foldable to LDRSB/LDRSH/LDRSW",
           t0_cases, sizeof(t0_cases) / sizeof(t0_cases[0]) },
     };
-    char detail[ARMLINT_FINDING_DETAIL_LEN];
     for (size_t t = 0; t < sizeof(tables) / sizeof(tables[0]); t++) {
         for (size_t i = 0; i < tables[t].n; i++) {
             const struct test_ldr_sext_fold_modes_case *c = &tables[t].cases[i];
-            detail[0] = '\0';
-            int got = run_lvn_words(c->words, c->n, tables[t].name, detail,
-                                    sizeof(detail));
-            if (got != c->expect
-                    || (c->detail != NULL
-                        && strcmp(detail, c->detail) != 0)) {
-                fprintf(stderr, "test_ldr_sext_fold_modes table %zu case %zu: %d findings, "
-                        "detail \"%s\"\n", t, i, got, detail);
-                assert(0);
-            }
+            check_word_case("test_ldr_sext_fold_modes", i, tables[t].name, c->words, c->n,
+                            c->expect, c->detail);
         }
     }
 }
@@ -11946,7 +11854,6 @@ static void test_mov_logic_known_bits(void)
 {
     const char *name =
         "MOV + AND/TST that known bits make a bitmask immediate";
-    char detail[ARMLINT_FINDING_DETAIL_LEN];
     static const struct {
         uint32_t words[8];
         unsigned n;
@@ -12006,16 +11913,8 @@ static void test_mov_logic_known_bits(void)
             0xD65F03C0u }, 5, 0, NULL },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        detail[0] = '\0';
-        int got = run_lvn_words(cases[i].words, cases[i].n, name, detail,
-                                sizeof(detail));
-        if (got != cases[i].expect
-                || (cases[i].detail != NULL
-                    && strcmp(detail, cases[i].detail) != 0)) {
-            fprintf(stderr, "mov_logic_known_bits case %zu: %d findings, "
-                    "detail \"%s\"\n", i, got, detail);
-            assert(0);
-        }
+        check_word_case("mov_logic_known_bits", i, name, cases[i].words, cases[i].n,
+                        cases[i].expect, cases[i].detail);
     }
 }
 
@@ -15161,7 +15060,6 @@ static void test_index_ldr_fold_kinds(void)
         "ADD + LDR foldable to register-offset LDR";
     static const char *const AS =
         "ADD + STR foldable to register-offset STR";
-    char detail[ARMLINT_FINDING_DETAIL_LEN];
     const struct {
         const char *name;
         uint32_t words[4];
@@ -15278,21 +15176,8 @@ static void test_index_ldr_fold_kinds(void)
         { AS, { 0x8B214049u, 0xF9000129u, 0xD29A3DA9u }, 3, 0, NULL },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        uint8_t code[16];
-        for (size_t k = 0; k < cases[i].n; k++) {
-            write_le32(&code[4 * k], cases[i].words[k]);
-        }
-        detail[0] = '\0';
-        int got = run_named_buffer_check(code, cases[i].n * 4u,
-                                         cases[i].name, detail,
-                                         sizeof(detail));
-        if (got != cases[i].expect
-                || (cases[i].detail != NULL
-                    && strcmp(detail, cases[i].detail) != 0)) {
-            fprintf(stderr, "index_ldr_fold_kinds case %zu: %d findings, "
-                    "detail \"%s\"\n", i, got, detail);
-            assert(0);
-        }
+        check_word_case("index_ldr_fold_kinds", i, cases[i].name, cases[i].words, cases[i].n,
+                        cases[i].expect, cases[i].detail);
     }
 }
 
@@ -15300,7 +15185,6 @@ static void test_load_narrow(void)
 {
     static const char *const N =
         "load + field extract foldable to narrower load";
-    char detail[ARMLINT_FINDING_DETAIL_LEN];
     const struct {
         const char *name;
         uint32_t words[3];
@@ -15391,21 +15275,8 @@ static void test_load_narrow(void)
         { N, { 0xB94003E8u, 0xD3407D08u }, 2, 0, NULL },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        uint8_t code[12];
-        for (size_t k = 0; k < cases[i].n; k++) {
-            write_le32(&code[4 * k], cases[i].words[k]);
-        }
-        detail[0] = '\0';
-        int got = run_named_buffer_check(code, cases[i].n * 4u,
-                                         cases[i].name, detail,
-                                         sizeof(detail));
-        if (got != cases[i].expect
-                || (cases[i].detail != NULL
-                    && strcmp(detail, cases[i].detail) != 0)) {
-            fprintf(stderr, "test_load_narrow case %zu: %d findings, "
-                    "detail \"%s\"\n", i, got, detail);
-            assert(0);
-        }
+        check_word_case("test_load_narrow", i, cases[i].name, cases[i].words, cases[i].n,
+                        cases[i].expect, cases[i].detail);
     }
 }
 
@@ -15415,7 +15286,6 @@ static void test_extend_cmp_zext_fold(void)
         "extend + ADD/SUB foldable to extended-register form";
     static const char *const LV =
         "ADD/SUB of a live extend foldable to extended-register form";
-    char detail[ARMLINT_FINDING_DETAIL_LEN];
     const struct {
         const char *name;
         uint32_t words[4];
@@ -15483,21 +15353,8 @@ static void test_extend_cmp_zext_fold(void)
         { E, { 0x2A0103E9u, 0x8B090043u, 0x8B090084u, 0xD29A3DA9u }, 4, 0, NULL },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        uint8_t code[16];
-        for (size_t k = 0; k < cases[i].n; k++) {
-            write_le32(&code[4 * k], cases[i].words[k]);
-        }
-        detail[0] = '\0';
-        int got = run_named_buffer_check(code, cases[i].n * 4u,
-                                         cases[i].name, detail,
-                                         sizeof(detail));
-        if (got != cases[i].expect
-                || (cases[i].detail != NULL
-                    && strcmp(detail, cases[i].detail) != 0)) {
-            fprintf(stderr, "test_extend_cmp_zext_fold case %zu: %d findings, "
-                    "detail \"%s\"\n", i, got, detail);
-            assert(0);
-        }
+        check_word_case("test_extend_cmp_zext_fold", i, cases[i].name, cases[i].words, cases[i].n,
+                        cases[i].expect, cases[i].detail);
     }
 }
 
@@ -15505,7 +15362,6 @@ static void test_lsl_fold_compare(void)
 {
     static const char *const S =
         "shift foldable into shifted-register form";
-    char detail[ARMLINT_FINDING_DETAIL_LEN];
     const struct {
         const char *name;
         uint32_t words[4];
@@ -15558,21 +15414,8 @@ static void test_lsl_fold_compare(void)
         { S, { 0xD37DF029u, 0xEA29005Fu, 0xD29A3DA9u }, 3, 0, NULL },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        uint8_t code[16];
-        for (size_t k = 0; k < cases[i].n; k++) {
-            write_le32(&code[4 * k], cases[i].words[k]);
-        }
-        detail[0] = '\0';
-        int got = run_named_buffer_check(code, cases[i].n * 4u,
-                                         cases[i].name, detail,
-                                         sizeof(detail));
-        if (got != cases[i].expect
-                || (cases[i].detail != NULL
-                    && strcmp(detail, cases[i].detail) != 0)) {
-            fprintf(stderr, "test_lsl_fold_compare case %zu: %d findings, "
-                    "detail \"%s\"\n", i, got, detail);
-            assert(0);
-        }
+        check_word_case("test_lsl_fold_compare", i, cases[i].name, cases[i].words, cases[i].n,
+                        cases[i].expect, cases[i].detail);
     }
 }
 
@@ -15580,7 +15423,6 @@ static void test_sext_lsl_sbfiz(void)
 {
     static const char *const S =
         "sign-extend + LSL foldable into SBFIZ";
-    char detail[ARMLINT_FINDING_DETAIL_LEN];
     const struct {
         const char *name;
         uint32_t words[3];
@@ -15616,21 +15458,8 @@ static void test_sext_lsl_sbfiz(void)
         { S, { 0x93407C29u, 0xD342FD29u }, 2, 0, NULL },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        uint8_t code[12];
-        for (size_t k = 0; k < cases[i].n; k++) {
-            write_le32(&code[4 * k], cases[i].words[k]);
-        }
-        detail[0] = '\0';
-        int got = run_named_buffer_check(code, cases[i].n * 4u,
-                                         cases[i].name, detail,
-                                         sizeof(detail));
-        if (got != cases[i].expect
-                || (cases[i].detail != NULL
-                    && strcmp(detail, cases[i].detail) != 0)) {
-            fprintf(stderr, "test_sext_lsl_sbfiz case %zu: %d findings, "
-                    "detail \"%s\"\n", i, got, detail);
-            assert(0);
-        }
+        check_word_case("test_sext_lsl_sbfiz", i, cases[i].name, cases[i].words, cases[i].n,
+                        cases[i].expect, cases[i].detail);
     }
 }
 
@@ -15638,7 +15467,6 @@ static void test_copy_branch_fold(void)
 {
     static const char *const C =
         "register copy + CBZ/TBZ foldable to a branch on the source";
-    char detail[ARMLINT_FINDING_DETAIL_LEN];
     const struct {
         const char *name;
         uint32_t words[6];
@@ -15690,21 +15518,8 @@ static void test_copy_branch_fold(void)
         { C, { 0x2A0903E9u, 0x35000069u, 0xD29A3DA9u, 0xD65F03C0u, 0xD29A3DA9u, 0xD65F03C0u }, 6, 0, NULL },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        uint8_t code[24];
-        for (size_t k = 0; k < cases[i].n; k++) {
-            write_le32(&code[4 * k], cases[i].words[k]);
-        }
-        detail[0] = '\0';
-        int got = run_named_buffer_check(code, cases[i].n * 4u,
-                                         cases[i].name, detail,
-                                         sizeof(detail));
-        if (got != cases[i].expect
-                || (cases[i].detail != NULL
-                    && strcmp(detail, cases[i].detail) != 0)) {
-            fprintf(stderr, "test_copy_branch_fold case %zu: %d findings, "
-                    "detail \"%s\"\n", i, got, detail);
-            assert(0);
-        }
+        check_word_case("test_copy_branch_fold", i, cases[i].name, cases[i].words, cases[i].n,
+                        cases[i].expect, cases[i].detail);
     }
 }
 
@@ -15712,7 +15527,6 @@ static void test_copy_store_fold(void)
 {
     static const char *const C =
         "register copy + STR foldable to a store of the source";
-    char detail[ARMLINT_FINDING_DETAIL_LEN];
     const struct {
         const char *name;
         uint32_t words[4];
@@ -15755,21 +15569,8 @@ static void test_copy_store_fold(void)
         { C, { 0xAA0003E9u, 0xA9000829u, 0xD29A3DA9u }, 3, 0, NULL },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        uint8_t code[16];
-        for (size_t k = 0; k < cases[i].n; k++) {
-            write_le32(&code[4 * k], cases[i].words[k]);
-        }
-        detail[0] = '\0';
-        int got = run_named_buffer_check(code, cases[i].n * 4u,
-                                         cases[i].name, detail,
-                                         sizeof(detail));
-        if (got != cases[i].expect
-                || (cases[i].detail != NULL
-                    && strcmp(detail, cases[i].detail) != 0)) {
-            fprintf(stderr, "test_copy_store_fold case %zu: %d findings, "
-                    "detail \"%s\"\n", i, got, detail);
-            assert(0);
-        }
+        check_word_case("test_copy_store_fold", i, cases[i].name, cases[i].words, cases[i].n,
+                        cases[i].expect, cases[i].detail);
     }
 }
 
@@ -15777,7 +15578,6 @@ static void test_ldr_fmov_fold(void)
 {
     static const char *const L =
         "LDR + FMOV foldable to FP load";
-    char detail[ARMLINT_FINDING_DETAIL_LEN];
     const struct {
         const char *name;
         uint32_t words[4];
@@ -15827,21 +15627,8 @@ static void test_ldr_fmov_fold(void)
         { L, { 0xF9402BE9u, 0x9EAF0120u, 0xD29A3DA9u }, 3, 0, NULL },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        uint8_t code[16];
-        for (size_t k = 0; k < cases[i].n; k++) {
-            write_le32(&code[4 * k], cases[i].words[k]);
-        }
-        detail[0] = '\0';
-        int got = run_named_buffer_check(code, cases[i].n * 4u,
-                                         cases[i].name, detail,
-                                         sizeof(detail));
-        if (got != cases[i].expect
-                || (cases[i].detail != NULL
-                    && strcmp(detail, cases[i].detail) != 0)) {
-            fprintf(stderr, "test_ldr_fmov_fold case %zu: %d findings, "
-                    "detail \"%s\"\n", i, got, detail);
-            assert(0);
-        }
+        check_word_case("test_ldr_fmov_fold", i, cases[i].name, cases[i].words, cases[i].n,
+                        cases[i].expect, cases[i].detail);
     }
 }
 
@@ -15849,7 +15636,6 @@ static void test_fmov_str_fold(void)
 {
     static const char *const F =
         "FMOV + STR foldable to FP store";
-    char detail[ARMLINT_FINDING_DETAIL_LEN];
     const struct {
         const char *name;
         uint32_t words[4];
@@ -15905,21 +15691,8 @@ static void test_fmov_str_fold(void)
         { F, { 0x9EAE0009u, 0xF9000029u, 0xD29A3DA9u }, 3, 0, NULL },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        uint8_t code[16];
-        for (size_t k = 0; k < cases[i].n; k++) {
-            write_le32(&code[4 * k], cases[i].words[k]);
-        }
-        detail[0] = '\0';
-        int got = run_named_buffer_check(code, cases[i].n * 4u,
-                                         cases[i].name, detail,
-                                         sizeof(detail));
-        if (got != cases[i].expect
-                || (cases[i].detail != NULL
-                    && strcmp(detail, cases[i].detail) != 0)) {
-            fprintf(stderr, "test_fmov_str_fold case %zu: %d findings, "
-                    "detail \"%s\"\n", i, got, detail);
-            assert(0);
-        }
+        check_word_case("test_fmov_str_fold", i, cases[i].name, cases[i].words, cases[i].n,
+                        cases[i].expect, cases[i].detail);
     }
 }
 
@@ -15927,7 +15700,6 @@ static void test_simd_cmp_zero_deferred(void)
 {
     static const char *const V =
         "MOVI #0 + vector compare foldable to compare-with-zero";
-    char detail[ARMLINT_FINDING_DETAIL_LEN];
     const struct {
         const char *name;
         uint32_t words[4];
@@ -15987,21 +15759,8 @@ static void test_simd_cmp_zero_deferred(void)
         { V, { 0x6F00E400u, 0x4EA08C23u, 0x3DC00000u }, 3, 0, NULL },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        uint8_t code[16];
-        for (size_t k = 0; k < cases[i].n; k++) {
-            write_le32(&code[4 * k], cases[i].words[k]);
-        }
-        detail[0] = '\0';
-        int got = run_named_buffer_check(code, cases[i].n * 4u,
-                                         cases[i].name, detail,
-                                         sizeof(detail));
-        if (got != cases[i].expect
-                || (cases[i].detail != NULL
-                    && strcmp(detail, cases[i].detail) != 0)) {
-            fprintf(stderr, "test_simd_cmp_zero_deferred case %zu: %d findings, "
-                    "detail \"%s\"\n", i, got, detail);
-            assert(0);
-        }
+        check_word_case("test_simd_cmp_zero_deferred", i, cases[i].name, cases[i].words, cases[i].n,
+                        cases[i].expect, cases[i].detail);
     }
 }
 
@@ -16078,7 +15837,6 @@ static void test_vreg_overwrite_forms(void)
 {
     static const char *const V =
         "MOVI #0 + vector compare foldable to compare-with-zero";
-    char detail[ARMLINT_FINDING_DETAIL_LEN];
     const struct {
         const char *name;
         uint32_t words[4];
@@ -16189,21 +15947,8 @@ static void test_vreg_overwrite_forms(void)
         { V, { 0x6F00E400u, 0x4EA03423u, 0x4E241C40u }, 3, 0, NULL },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        uint8_t code[16];
-        for (size_t k = 0; k < cases[i].n; k++) {
-            write_le32(&code[4 * k], cases[i].words[k]);
-        }
-        detail[0] = '\0';
-        int got = run_named_buffer_check(code, cases[i].n * 4u,
-                                         cases[i].name, detail,
-                                         sizeof(detail));
-        if (got != cases[i].expect
-                || (cases[i].detail != NULL
-                    && strcmp(detail, cases[i].detail) != 0)) {
-            fprintf(stderr, "test_vreg_overwrite_forms case %zu: %d findings, "
-                    "detail \"%s\"\n", i, got, detail);
-            assert(0);
-        }
+        check_word_case("test_vreg_overwrite_forms", i, cases[i].name, cases[i].words, cases[i].n,
+                        cases[i].expect, cases[i].detail);
     }
 }
 
@@ -16310,7 +16055,6 @@ static void test_index_offset_fold(void)
 {
     const char *name = "index shift + ADD + register-offset LDR/STR "
                        "foldable to scaled register offset";
-    char detail[ARMLINT_FINDING_DETAIL_LEN];
     // KILL overwrites x9: mov x9, #0xd1ed.
     enum { KILL = 0xD29A3DA9u };
     static const struct {
@@ -16363,20 +16107,8 @@ static void test_index_offset_fold(void)
         { { 0xD37DF029u, 0x91002129u, 0xF8A96840u, KILL }, 4, 0, NULL },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        uint8_t code[20];
-        for (size_t k = 0; k < cases[i].n; k++) {
-            write_le32(&code[4 * k], cases[i].words[k]);
-        }
-        detail[0] = '\0';
-        int got = run_named_buffer_check(code, cases[i].n * 4u, name,
-                                         detail, sizeof(detail));
-        if (got != cases[i].expect
-                || (cases[i].detail != NULL
-                    && strcmp(detail, cases[i].detail) != 0)) {
-            fprintf(stderr, "index_offset_fold case %zu: %d findings, "
-                    "detail \"%s\"\n", i, got, detail);
-            assert(0);
-        }
+        check_word_case("index_offset_fold", i, name, cases[i].words, cases[i].n,
+                        cases[i].expect, cases[i].detail);
     }
 }
 
