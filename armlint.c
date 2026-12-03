@@ -23146,8 +23146,16 @@ bool check_mov_reg_offset_split(armlint_state *state, const cs_insn *insn,
     if (!sub) {
         hi = (uint64_t)byte_off >> 12;
         lo = byte_off & 0xFFF;
-        if (hi == 0 || ((lo % asize) != 0 && lo > 255)) {
+        if (hi == 0) {
             return false;
+        }
+        if ((lo % asize) != 0 && lo > 255) {
+            // Add past the address and reach back down, unscaled.
+            hi++;
+            lo -= 4096;
+            if (hi > 0xFFFu || lo < -256) {
+                return false;
+            }
         }
     } else {
         // Subtract past the address and reach back up with a scaled

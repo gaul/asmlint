@@ -5008,6 +5008,11 @@ there, so they would want the pool bit alone.
   of two or more links left 58 functions growing, by up to 35
   instructions, where a longer chain had been shared; the saving was
   92,308 instructions, 0.69%.
+* A low part the access size does not divide, too large for the
+  unscaled form but within 256 below the next multiple of 4096, rounds
+  the ADD up and reaches back: `0x10ffd` under an 8-byte load is
+  `add #0x11, lsl #12` and `ldur #-0x3` (added 2026-12-03: V8 5,325 ->
+  5,667, SpiderMonkey wasm 83,178 -> 83,413).
 * SIMD&FP accesses split the same way (added 2026-12-03:
   SpiderMonkey wasm 82,161 -> 83,178, V8 +11, librustc_driver +5).
 * **Negative offsets** split the same way through a SUB, reported as
@@ -5032,7 +5037,8 @@ there, so they would want the pool bit alone.
   and the JIT corpora none.
 * **Verification.** `test_mov_reg_offset_split` (13 word-level cases),
   `test_mov_offset_split_sub_pair` (13 for the SUB arm),
-  `test_mov_reg_offset_fp` (FP/SIMD accesses, both folds) and
+  `test_mov_reg_offset_fp` (FP/SIMD accesses, both folds),
+  `test_mov_reg_offset_split_up` (rounding up) and
   `fixtures/mov_reg_offset_split.s`; `tools/rwfuzz` mem shape 22 runs
   both arms against offsets of up to 16 MB either way.
 

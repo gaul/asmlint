@@ -1786,10 +1786,12 @@ static void plant_mem_shape(unsigned shape)
         // chain; a pair, with no register offset, has it added to the
         // base first. The fold keeps a shifted ADD or SUB and gives
         // the access the remainder -- which is now and then nothing,
-        // now and then just below 4096 (a SUB past the address), and
+        // now and then just below 4096 (an ADD or SUB past the address,
+        // back with an unscaled offset where the size does not divide
+        // it), and
         // now and then one no offset field holds.
         unsigned lo = rr(4) == 0 ? rr(4096)
-            : rr(3) == 0 ? 4096u - 8u * (1u + rr(40))
+            : rr(3) == 0 ? 4096u - (rr(2) == 0 ? 8u * (1u + rr(40)) : 1u + rr(300))
             : rr(8) == 0 ? 0u : 8u * rr(64);
         // Now and then an offset one immediate holds.
         int64_t off = (int64_t)((rr(8) == 0 ? rr(16) : 1u + rr(0xFE0u)) << 12
@@ -5158,11 +5160,11 @@ static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
     50, 126, 143, 50, 50, 174, 50, 50, 50, 50, 50, 130, 57,
     // mem 0..22
-    52, 200, 200, 51, 72, 50, 200, 50, 65, 155, 67, 136,
+    52, 200, 200, 50, 72, 50, 200, 50, 65, 155, 66, 136,
     200, 83, 50, 50, 53, 71, 61, 200, 67, 57, 200,
     // arith 0..41
     200, 200, 123, 123, 200, 175, 149, 58, 82, 200, 200, 200,
-    124, 200, 50, 200, 200, 135, 200, 200, 171, 200, 153, 50,
+    124, 200, 50, 200, 200, 135, 200, 199, 171, 200, 153, 50,
     138, 50, 87, 50, 53, 160, 51, 50, 126, 50, 67, 62,
     65, 50, 50, 55, 136, 50,
     // fp 0..11

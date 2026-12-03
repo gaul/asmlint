@@ -11570,6 +11570,65 @@ static void test_mov_reg_offset_shared(void)
     }
 }
 
+// check_mov_reg_offset_split's positive arm rounding up: a low part
+// the access size does not divide, within 256 below the next multiple
+// of 4096.
+static void test_mov_reg_offset_split_up(void)
+{
+    static const struct test_mov_reg_offset_split_up_case {
+        uint32_t words[8];
+        unsigned n;
+        int expect;
+        const char *detail;
+    } t0_cases[] = {
+        // movz w9, #0xffd; movk w9, #0x1, lsl #16; ldr x8, [x0, x9]; mov x9, #0xd1ed; ret
+        { { 0x5281FFA9u, 0x72A00029u, 0xF8696808u, 0xD29A3DA9u, 0xD65F03C0u },
+          5, 1, "-> add x9, x0, #0x11, lsl #12 ; ldur x8, [x9, #-0x3]" },
+        // movz w9, #0xaf01; movk w9, #0x7, lsl #16; ldrh w8, [x0, x9]; mov x9, #0xd1ed; ret
+        { { 0x5295E029u, 0x72A000E9u, 0x78696808u, 0xD29A3DA9u, 0xD65F03C0u },
+          5, 1, "-> add x9, x0, #0x7b, lsl #12 ; ldurh w8, [x9, #-0xff]" },
+        // movz w9, #0xff8; movk w9, #0x1, lsl #16; str q0, [x0, x9]; mov x9, #0xd1ed; ret
+        { { 0x5281FF09u, 0x72A00029u, 0x3CA96800u, 0xD29A3DA9u, 0xD65F03C0u },
+          5, 1, "-> add x9, x0, #0x11, lsl #12 ; stur q0, [x9, #-0x8]" },
+        // Rounding down still comes first.
+        // movz w9, #0xff8; movk w9, #0x1, lsl #16; ldr x8, [x0, x9]; mov x9, #0xd1ed; ret
+        { { 0x5281FF09u, 0x72A00029u, 0xF8696808u, 0xD29A3DA9u, 0xD65F03C0u },
+          5, 1, "-> add x9, x0, #0x10, lsl #12 ; ldr x8, [x9, #0xff8]" },
+        // Negatives: 257 below the next multiple; the largest ADD
+        // already.
+        // movz w9, #0xeff; movk w9, #0x1, lsl #16; ldr x8, [x0, x9]; mov x9, #0xd1ed; ret
+        { { 0x5281DFE9u, 0x72A00029u, 0xF8696808u, 0xD29A3DA9u, 0xD65F03C0u },
+          5, 0, NULL },
+        // movz w9, #0xfffd; movk w9, #0xff, lsl #16; ldr x8, [x0, x9]; mov x9, #0xd1ed; ret
+        { { 0x529FFFA9u, 0x72A01FE9u, 0xF8696808u, 0xD29A3DA9u, 0xD65F03C0u },
+          5, 0, NULL },
+    };
+    static const struct {
+        const char *name;
+        const struct test_mov_reg_offset_split_up_case *cases;
+        size_t n;
+    } tables[] = {
+        { "MOV chain + register-offset LDR/STR foldable to ADD + immediate offset",
+          t0_cases, sizeof(t0_cases) / sizeof(t0_cases[0]) },
+    };
+    char detail[ARMLINT_FINDING_DETAIL_LEN];
+    for (size_t t = 0; t < sizeof(tables) / sizeof(tables[0]); t++) {
+        for (size_t i = 0; i < tables[t].n; i++) {
+            const struct test_mov_reg_offset_split_up_case *c = &tables[t].cases[i];
+            detail[0] = '\0';
+            int got = run_lvn_words(c->words, c->n, tables[t].name, detail,
+                                    sizeof(detail));
+            if (got != c->expect
+                    || (c->detail != NULL
+                        && strcmp(detail, c->detail) != 0)) {
+                fprintf(stderr, "test_mov_reg_offset_split_up table %zu case %zu: %d findings, "
+                        "detail \"%s\"\n", t, i, got, detail);
+                assert(0);
+            }
+        }
+    }
+}
+
 // The dead-MOV deferral across direct branches: the register must be
 // dead at the target (reg_dead_at_target) and, for a conditional
 // branch, on the fall-through too. The two-ADD fold stands in for
@@ -23103,6 +23162,7 @@ int main(void)
     test_mov_reg_offset_fp();
     test_mov_add_single_split();
     test_mov_reg_offset_shared();
+    test_mov_reg_offset_split_up();
     test_and_mov_cmp_ubfx();
     test_mov_cage_orr_add();
     test_cheap_const_copy();

@@ -38,6 +38,15 @@ _main:
     mov     x9, #0
     ret
 
+    // 4a) A low part the size does not divide, just below the next
+    //     multiple of 4096: the ADD goes past and the access reaches
+    //     back.
+    movz    w9, #0xffd
+    movk    w9, #1, lsl #16
+    ldr     x8, [x0, x9]        // -> add x9, x0, #0x11, lsl #12 ; ldur x8, [x9, #-0x3]
+    mov     x9, #0
+    ret
+
     // Negatives:
     // 5) One immediate reaches it (the sibling fold's).
     mov     x9, #0x1000
