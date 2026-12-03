@@ -59,7 +59,7 @@ integration-test-regen: armlint
 rwfuzz-test: tools/rwfuzz
 	./scripts/rwfuzz_test.sh
 
-# Corpus-mining research utilities (see "Mining tools" in README.md);
+# Corpus-mining research utilities (see "Mining tools" in tools.md);
 # not part of the default build or test targets.
 tools: tools/pairscan tools/defuse tools/rwfuzz tools/tblgen_probe
 

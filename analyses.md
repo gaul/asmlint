@@ -2,8 +2,8 @@
 
 Full reference for every analysis armlint implements -- mechanics,
 soundness, and what each rewrite saves. See the
-[README](README.md) for an at-a-glance table and the project's
-design and soundness model.
+[README](README.md) for an at-a-glance table and
+[design.md](design.md) for the project's design and soundness model.
 
 Throughout, `datasize` is the operand width in bits: 32 for the W-form,
 64 for the X-form.

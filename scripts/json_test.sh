@@ -2,7 +2,7 @@
 #
 # Driver test for --json: assemble one fixture, scan it both ways, and
 # check that the JSON document parses, agrees with the human report's
-# count, carries the fields the README documents, and that the modes
+# count, carries the fields design.md documents, and that the modes
 # whose output would interleave with it are refused. Exit status: 0
 # passed, 1 a check failed, 2 the test could not run (no armlint
 # binary, no clang able to assemble AArch64).
