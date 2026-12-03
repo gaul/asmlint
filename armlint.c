@@ -1974,6 +1974,57 @@ static void finding_rewrite_tail(armlint_finding *out)
     }
 }
 
+// A base register as an address names it: "sp" for 31, else "xN".
+static void format_base_reg(char *buf, size_t bufsz, unsigned rn)
+{
+    if (rn == 31) {
+        snprintf(buf, bufsz, "sp");
+    } else {
+        snprintf(buf, bufsz, "x%u", rn);
+    }
+}
+
+// A base-plus-displacement address as assembly spells it: "[base]"
+// for a zero offset, else "[base, #0x10]" or "[base, #-0x10]".
+static void format_addr(char *buf, size_t bufsz, const char *base,
+                        int64_t off)
+{
+    if (off == 0) {
+        snprintf(buf, bufsz, "[%s]", base);
+    } else {
+        snprintf(buf, bufsz, "[%s, #%s0x%" PRIx64 "]", base,
+            off < 0 ? "-" : "", (uint64_t)(off < 0 ? -off : off));
+    }
+}
+
+// The open MOV chain as its instructions, one to a line and at most
+// MAX of them, in the register width W_OR_X names: what a finding that
+// consumes the chain shows ahead of its consumer. Returns the number
+// of lines written.
+static unsigned render_mov_chain(const armlint_state *state,
+                                 char (*lines)[ARMLINT_FINDING_LINE_LEN],
+                                 char w_or_x, unsigned max)
+{
+    unsigned n = state->mov_insn_count;
+    if (n > max) {
+        n = max;
+    }
+    for (unsigned i = 0; i < n; i++) {
+        const mov_entry *e = &state->mov_entries[i];
+        const char *mnem = e->opc == 2 ? "movz"
+                       : (e->opc == 0 ? "movn" : "movk");
+        unsigned shift = (unsigned)e->shift_div_16 * 16u;
+        if (shift == 0) {
+            snprintf(lines[i], sizeof(lines[i]), "%s %c%u, #0x%x",
+                mnem, w_or_x, state->mov_rd, e->imm16);
+        } else {
+            snprintf(lines[i], sizeof(lines[i]), "%s %c%u, #0x%x, lsl #%u",
+                mnem, w_or_x, state->mov_rd, e->imm16, shift);
+        }
+    }
+    return n;
+}
+
 // Assemble the little-endian 4-byte A64 instruction word. Every check
 // decodes from the raw bytes (rather than Capstone's parsed fields) to
 // avoid ambiguity from alias selection; this centralizes that assembly.
@@ -2646,21 +2697,7 @@ static bool mov_close(armlint_state *state, armlint_finding *out)
             if (n > MOV_CHAIN_MAX) {
                 n = MOV_CHAIN_MAX;
             }
-            for (unsigned i = 0; i < n; i++) {
-                const mov_entry *e = &state->mov_entries[i];
-                const char *mnem = e->opc == 2 ? "movz"
-                               : (e->opc == 0 ? "movn" : "movk");
-                unsigned shift = (unsigned)e->shift_div_16 * 16;
-                if (shift == 0) {
-                    snprintf(out->lines[i], sizeof(out->lines[i]),
-                        "%s %c%u, #0x%x",
-                        mnem, w_or_x, state->mov_rd, e->imm16);
-                } else {
-                    snprintf(out->lines[i], sizeof(out->lines[i]),
-                        "%s %c%u, #0x%x, lsl #%u",
-                        mnem, w_or_x, state->mov_rd, e->imm16, shift);
-                }
-            }
+            render_mov_chain(state, out->lines, w_or_x, n);
             produced = true;
         }
     }
@@ -12118,26 +12155,8 @@ bool check_mul_strength_reduce(armlint_state *state, const cs_insn *insn,
     finding_rewrite_tail(out);
 
     // Render MOV chain, leaving one line for the MUL itself.
-    unsigned max_mov_lines = ARMLINT_FINDING_LINES - 1u;
-    unsigned chain_n = state->mov_insn_count;
-    if (chain_n > max_mov_lines) {
-        chain_n = max_mov_lines;
-    }
-    for (unsigned i = 0; i < chain_n; i++) {
-        const mov_entry *e = &state->mov_entries[i];
-        const char *mnem = e->opc == 2 ? "movz"
-                       : (e->opc == 0 ? "movn" : "movk");
-        unsigned shift = (unsigned)e->shift_div_16 * 16u;
-        if (shift == 0) {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s %c%u, #0x%x",
-                mnem, w_or_x, state->mov_rd, e->imm16);
-        } else {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s %c%u, #0x%x, lsl #%u",
-                mnem, w_or_x, state->mov_rd, e->imm16, shift);
-        }
-    }
+    unsigned chain_n = render_mov_chain(state, out->lines, w_or_x,
+        ARMLINT_FINDING_LINES - 1u);
     snprintf(out->lines[chain_n], sizeof(out->lines[chain_n]),
         "mul %c%u, %c%u, %c%u",
         w_or_x, rd, w_or_x, rn, w_or_x, rm);
@@ -12281,26 +12300,8 @@ bool check_mneg_strength_reduce(armlint_state *state, const cs_insn *insn,
     }
     finding_rewrite_tail(out);
 
-    unsigned max_mov_lines = ARMLINT_FINDING_LINES - 1u;
-    unsigned chain_n = state->mov_insn_count;
-    if (chain_n > max_mov_lines) {
-        chain_n = max_mov_lines;
-    }
-    for (unsigned i = 0; i < chain_n; i++) {
-        const mov_entry *e = &state->mov_entries[i];
-        const char *mnem = e->opc == 2 ? "movz"
-                       : (e->opc == 0 ? "movn" : "movk");
-        unsigned shift = (unsigned)e->shift_div_16 * 16u;
-        if (shift == 0) {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s %c%u, #0x%x",
-                mnem, w_or_x, state->mov_rd, e->imm16);
-        } else {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s %c%u, #0x%x, lsl #%u",
-                mnem, w_or_x, state->mov_rd, e->imm16, shift);
-        }
-    }
+    unsigned chain_n = render_mov_chain(state, out->lines, w_or_x,
+        ARMLINT_FINDING_LINES - 1u);
     snprintf(out->lines[chain_n], sizeof(out->lines[chain_n]),
         "mneg %c%u, %c%u, %c%u",
         w_or_x, rd, w_or_x, rn, w_or_x, rm);
@@ -12414,26 +12415,8 @@ bool check_udiv_strength_reduce(armlint_state *state, const cs_insn *insn,
         w_or_x, rd, w_or_x, rn, n);
     finding_rewrite_tail(out);
 
-    unsigned max_mov_lines = ARMLINT_FINDING_LINES - 1u;
-    unsigned chain_n = state->mov_insn_count;
-    if (chain_n > max_mov_lines) {
-        chain_n = max_mov_lines;
-    }
-    for (unsigned i = 0; i < chain_n; i++) {
-        const mov_entry *e = &state->mov_entries[i];
-        const char *mnem = e->opc == 2 ? "movz"
-                       : (e->opc == 0 ? "movn" : "movk");
-        unsigned shift = (unsigned)e->shift_div_16 * 16u;
-        if (shift == 0) {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s %c%u, #0x%x",
-                mnem, w_or_x, state->mov_rd, e->imm16);
-        } else {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s %c%u, #0x%x, lsl #%u",
-                mnem, w_or_x, state->mov_rd, e->imm16, shift);
-        }
-    }
+    unsigned chain_n = render_mov_chain(state, out->lines, w_or_x,
+        ARMLINT_FINDING_LINES - 1u);
     snprintf(out->lines[chain_n], sizeof(out->lines[chain_n]),
         "udiv %c%u, %c%u, %c%u",
         w_or_x, rd, w_or_x, rn, w_or_x, rm);
@@ -12643,26 +12626,8 @@ bool check_mov_add_sub_imm_fold(armlint_state *state, const cs_insn *insn,
     }
     finding_rewrite_tail(out);
 
-    unsigned max_mov_lines = ARMLINT_FINDING_LINES - 1u;
-    unsigned chain_n = state->mov_insn_count;
-    if (chain_n > max_mov_lines) {
-        chain_n = max_mov_lines;
-    }
-    for (unsigned i = 0; i < chain_n; i++) {
-        const mov_entry *e = &state->mov_entries[i];
-        const char *mov_mnem = e->opc == 2 ? "movz"
-                          : (e->opc == 0 ? "movn" : "movk");
-        unsigned shift = (unsigned)e->shift_div_16 * 16u;
-        if (shift == 0) {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s %c%u, #0x%x",
-                mov_mnem, w_or_x, state->mov_rd, e->imm16);
-        } else {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s %c%u, #0x%x, lsl #%u",
-                mov_mnem, w_or_x, state->mov_rd, e->imm16, shift);
-        }
-    }
+    unsigned chain_n = render_mov_chain(state, out->lines, w_or_x,
+        ARMLINT_FINDING_LINES - 1u);
     // Capstone's own text renders the CMP/CMN aliases correctly
     // (the manual spelling would print the Rd = 31 slot as "x31").
     snprintf(out->lines[chain_n], sizeof(out->lines[chain_n]),
@@ -12868,26 +12833,8 @@ bool check_mov_add_sub_split(armlint_state *state, const cs_insn *insn,
     finding_rewrite_tail(out);
 
     char chain_w_or_x = state->mov_is_64bit ? 'x' : 'w';
-    unsigned max_mov_lines = ARMLINT_FINDING_LINES - 1u;
-    unsigned chain_n = state->mov_insn_count;
-    if (chain_n > max_mov_lines) {
-        chain_n = max_mov_lines;
-    }
-    for (unsigned i = 0; i < chain_n; i++) {
-        const mov_entry *e = &state->mov_entries[i];
-        const char *mov_mnem = e->opc == 2 ? "movz"
-                          : (e->opc == 0 ? "movn" : "movk");
-        unsigned shift = (unsigned)e->shift_div_16 * 16u;
-        if (shift == 0) {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s %c%u, #0x%x",
-                mov_mnem, chain_w_or_x, state->mov_rd, e->imm16);
-        } else {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s %c%u, #0x%x, lsl #%u",
-                mov_mnem, chain_w_or_x, state->mov_rd, e->imm16, shift);
-        }
-    }
+    unsigned chain_n = render_mov_chain(state, out->lines, chain_w_or_x,
+        ARMLINT_FINDING_LINES - 1u);
     snprintf(out->lines[chain_n], sizeof(out->lines[chain_n]),
         "%s %s", insn->mnemonic, insn->op_str);
 
@@ -13145,26 +13092,8 @@ bool check_mov_logic_imm_fold(armlint_state *state, const cs_insn *insn,
     }
     finding_rewrite_tail(out);
 
-    unsigned max_mov_lines = ARMLINT_FINDING_LINES - 1u;
-    unsigned chain_n = state->mov_insn_count;
-    if (chain_n > max_mov_lines) {
-        chain_n = max_mov_lines;
-    }
-    for (unsigned i = 0; i < chain_n; i++) {
-        const mov_entry *e = &state->mov_entries[i];
-        const char *mov_mnem = e->opc == 2 ? "movz"
-                          : (e->opc == 0 ? "movn" : "movk");
-        unsigned shift = (unsigned)e->shift_div_16 * 16u;
-        if (shift == 0) {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s %c%u, #0x%x",
-                mov_mnem, w_or_x, state->mov_rd, e->imm16);
-        } else {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s %c%u, #0x%x, lsl #%u",
-                mov_mnem, w_or_x, state->mov_rd, e->imm16, shift);
-        }
-    }
+    unsigned chain_n = render_mov_chain(state, out->lines, w_or_x,
+        ARMLINT_FINDING_LINES - 1u);
     // Capstone's own text renders the TST alias (and a Rd = 31 BICS)
     // correctly (the manual spelling would print that slot as "x31").
     snprintf(out->lines[chain_n], sizeof(out->lines[chain_n]),
@@ -13253,25 +13182,8 @@ bool check_mov_cage_orr_add(armlint_state *state, const cs_insn *insn,
         "-> add x%u, x28, #0x%" PRIx64, rd, c);
     finding_rewrite_tail(out);
 
-    unsigned max_mov_lines = ARMLINT_FINDING_LINES - 1u;
-    unsigned chain_n = state->mov_insn_count;
-    if (chain_n > max_mov_lines) {
-        chain_n = max_mov_lines;
-    }
-    for (unsigned i = 0; i < chain_n; i++) {
-        const mov_entry *e = &state->mov_entries[i];
-        const char *mov_mnem = e->opc == 2 ? "movz"
-                          : (e->opc == 0 ? "movn" : "movk");
-        unsigned shift = (unsigned)e->shift_div_16 * 16u;
-        if (shift == 0) {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s x%u, #0x%x", mov_mnem, state->mov_rd, e->imm16);
-        } else {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s x%u, #0x%x, lsl #%u",
-                mov_mnem, state->mov_rd, e->imm16, shift);
-        }
-    }
+    unsigned chain_n = render_mov_chain(state, out->lines, 'x',
+        ARMLINT_FINDING_LINES - 1u);
     snprintf(out->lines[chain_n], sizeof(out->lines[chain_n]),
         "%s %s", insn->mnemonic, insn->op_str);
 
@@ -17014,26 +16926,8 @@ bool check_mov_logic_known_bits(armlint_state *state, const cs_insn *insn,
     // the operation.
     snprintf(out->lines[0], sizeof(out->lines[0]), "%s",
              state->kv_src_text[other]);
-    unsigned max_mov_lines = ARMLINT_FINDING_LINES - 2u;
-    unsigned chain_n = state->mov_insn_count;
-    if (chain_n > max_mov_lines) {
-        chain_n = max_mov_lines;
-    }
-    for (unsigned i = 0; i < chain_n; i++) {
-        const mov_entry *e = &state->mov_entries[i];
-        const char *mov_mnem = e->opc == 2 ? "movz"
-                          : (e->opc == 0 ? "movn" : "movk");
-        unsigned shift = (unsigned)e->shift_div_16 * 16u;
-        if (shift == 0) {
-            snprintf(out->lines[1u + i], sizeof(out->lines[0]),
-                "%s %c%u, #0x%x",
-                mov_mnem, w_or_x, state->mov_rd, e->imm16);
-        } else {
-            snprintf(out->lines[1u + i], sizeof(out->lines[0]),
-                "%s %c%u, #0x%x, lsl #%u",
-                mov_mnem, w_or_x, state->mov_rd, e->imm16, shift);
-        }
-    }
+    unsigned chain_n = render_mov_chain(state, out->lines + 1, w_or_x,
+        ARMLINT_FINDING_LINES - 2u);
     snprintf(out->lines[1u + chain_n], sizeof(out->lines[0]),
         "%s %s", insn->mnemonic, insn->op_str);
 
@@ -17481,26 +17375,8 @@ bool check_mov_ccmp_imm_fold(armlint_state *state, const cs_insn *insn,
         fold_mnem, w_or_x, rn, imm, nzcv, a64_cond_names[cond]);
     finding_rewrite_tail(out);
 
-    unsigned max_mov_lines = ARMLINT_FINDING_LINES - 1u;
-    unsigned chain_n = state->mov_insn_count;
-    if (chain_n > max_mov_lines) {
-        chain_n = max_mov_lines;
-    }
-    for (unsigned i = 0; i < chain_n; i++) {
-        const mov_entry *e = &state->mov_entries[i];
-        const char *mov_mnem = e->opc == 2 ? "movz"
-                          : (e->opc == 0 ? "movn" : "movk");
-        unsigned mshift = (unsigned)e->shift_div_16 * 16u;
-        if (mshift == 0) {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s %c%u, #0x%x",
-                mov_mnem, w_or_x, state->mov_rd, e->imm16);
-        } else {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s %c%u, #0x%x, lsl #%u",
-                mov_mnem, w_or_x, state->mov_rd, e->imm16, mshift);
-        }
-    }
+    unsigned chain_n = render_mov_chain(state, out->lines, w_or_x,
+        ARMLINT_FINDING_LINES - 1u);
     snprintf(out->lines[chain_n], sizeof(out->lines[chain_n]),
         "%s %c%u, %c%u, #0x%x, %s",
         mnem, w_or_x, rn, w_or_x, rm, nzcv, a64_cond_names[cond]);
@@ -17611,26 +17487,8 @@ bool check_mov_csel_fold(armlint_state *state, const cs_insn *insn,
     }
     finding_rewrite_tail(out);
 
-    unsigned max_mov_lines = ARMLINT_FINDING_LINES - 1u;
-    unsigned chain_n = state->mov_insn_count;
-    if (chain_n > max_mov_lines) {
-        chain_n = max_mov_lines;
-    }
-    for (unsigned i = 0; i < chain_n; i++) {
-        const mov_entry *e = &state->mov_entries[i];
-        const char *mov_mnem = e->opc == 2 ? "movz"
-                          : (e->opc == 0 ? "movn" : "movk");
-        unsigned mshift = (unsigned)e->shift_div_16 * 16u;
-        if (mshift == 0) {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s %c%u, #0x%x",
-                mov_mnem, w_or_x, state->mov_rd, e->imm16);
-        } else {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s %c%u, #0x%x, lsl #%u",
-                mov_mnem, w_or_x, state->mov_rd, e->imm16, mshift);
-        }
-    }
+    unsigned chain_n = render_mov_chain(state, out->lines, w_or_x,
+        ARMLINT_FINDING_LINES - 1u);
     snprintf(out->lines[chain_n], sizeof(out->lines[chain_n]),
         "csel %c%u, %s, %s, %s",
         w_or_x, rd, rn_buf, rm_buf, a64_cond_names[cond]);
@@ -17707,26 +17565,8 @@ bool check_mov_shift_fold(armlint_state *state, const cs_insn *insn,
         insn->mnemonic, w_or_x, rd, w_or_x, rn, amount);
     finding_rewrite_tail(out);
 
-    unsigned max_mov_lines = ARMLINT_FINDING_LINES - 1u;
-    unsigned chain_n = state->mov_insn_count;
-    if (chain_n > max_mov_lines) {
-        chain_n = max_mov_lines;
-    }
-    for (unsigned i = 0; i < chain_n; i++) {
-        const mov_entry *e = &state->mov_entries[i];
-        const char *mov_mnem = e->opc == 2 ? "movz"
-                          : (e->opc == 0 ? "movn" : "movk");
-        unsigned mshift = (unsigned)e->shift_div_16 * 16u;
-        if (mshift == 0) {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s %c%u, #0x%x",
-                mov_mnem, w_or_x, state->mov_rd, e->imm16);
-        } else {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s %c%u, #0x%x, lsl #%u",
-                mov_mnem, w_or_x, state->mov_rd, e->imm16, mshift);
-        }
-    }
+    unsigned chain_n = render_mov_chain(state, out->lines, w_or_x,
+        ARMLINT_FINDING_LINES - 1u);
     snprintf(out->lines[chain_n], sizeof(out->lines[chain_n]),
         "%s %s", insn->mnemonic, insn->op_str);
 
@@ -17830,26 +17670,8 @@ bool check_mov_madd_fold(armlint_state *state, const cs_insn *insn,
     }
     finding_rewrite_tail(out);
 
-    unsigned max_mov_lines = ARMLINT_FINDING_LINES - 1u;
-    unsigned chain_n = state->mov_insn_count;
-    if (chain_n > max_mov_lines) {
-        chain_n = max_mov_lines;
-    }
-    for (unsigned i = 0; i < chain_n; i++) {
-        const mov_entry *e = &state->mov_entries[i];
-        const char *mov_mnem = e->opc == 2 ? "movz"
-                          : (e->opc == 0 ? "movn" : "movk");
-        unsigned mshift = (unsigned)e->shift_div_16 * 16u;
-        if (mshift == 0) {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s %c%u, #0x%x",
-                mov_mnem, w_or_x, state->mov_rd, e->imm16);
-        } else {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s %c%u, #0x%x, lsl #%u",
-                mov_mnem, w_or_x, state->mov_rd, e->imm16, mshift);
-        }
-    }
+    unsigned chain_n = render_mov_chain(state, out->lines, w_or_x,
+        ARMLINT_FINDING_LINES - 1u);
     snprintf(out->lines[chain_n], sizeof(out->lines[chain_n]),
         "%s %s", insn->mnemonic, insn->op_str);
 
@@ -17960,27 +17782,8 @@ bool check_udiv_msub_remainder(armlint_state *state, const cs_insn *insn,
 
                 // Two lines are reserved for the UDIV and MSUB, so a
                 // long chain truncates like the other MOV-chain folds.
-                unsigned max_chain = ARMLINT_FINDING_LINES - 2u;
-                unsigned chain_n = state->mov_insn_count;
-                if (chain_n > max_chain) {
-                    chain_n = max_chain;
-                }
-                for (unsigned i = 0; i < chain_n; i++) {
-                    const mov_entry *e = &state->mov_entries[i];
-                    const char *mov_mnem = e->opc == 2 ? "movz"
-                                      : (e->opc == 0 ? "movn" : "movk");
-                    unsigned mshift = (unsigned)e->shift_div_16 * 16u;
-                    if (mshift == 0) {
-                        snprintf(p->lines[i], sizeof(p->lines[i]),
-                            "%s %c%u, #0x%x",
-                            mov_mnem, w_or_x, state->mov_rd, e->imm16);
-                    } else {
-                        snprintf(p->lines[i], sizeof(p->lines[i]),
-                            "%s %c%u, #0x%x, lsl #%u",
-                            mov_mnem, w_or_x, state->mov_rd, e->imm16,
-                            mshift);
-                    }
-                }
+                unsigned chain_n = render_mov_chain(state, p->lines,
+                    w_or_x, ARMLINT_FINDING_LINES - 2u);
                 snprintf(p->lines[chain_n], sizeof(p->lines[chain_n]),
                     "%s %s", insn->mnemonic, insn->op_str);
 
@@ -18228,12 +18031,7 @@ bool check_ldr_cvtf_fold(armlint_state *state, const cs_insn *insn,
             unsigned scale = state->lcv_is_64bit ? 8u : 4u;
             unsigned byte_off = state->lcv_imm12 * scale;
             char base_buf[8];
-            if (state->lcv_rn == 31) {
-                snprintf(base_buf, sizeof(base_buf), "sp");
-            } else {
-                snprintf(base_buf, sizeof(base_buf), "x%u",
-                    state->lcv_rn);
-            }
+            format_base_reg(base_buf, sizeof(base_buf), state->lcv_rn);
 
             out->name = "load + SCVTF/UCVTF via GPR foldable to "
                 "FP load + convert";
@@ -19248,26 +19046,8 @@ bool check_mov_fmov_imm_fold(armlint_state *state, const cs_insn *insn,
     // Chain lines render in the chain's own width; the consumer line
     // in the source width (they differ for a W chain read as X).
     char w_or_x = state->mov_is_64bit ? 'x' : 'w';
-    unsigned max_mov_lines = ARMLINT_FINDING_LINES - 1u;
-    unsigned chain_n = state->mov_insn_count;
-    if (chain_n > max_mov_lines) {
-        chain_n = max_mov_lines;
-    }
-    for (unsigned i = 0; i < chain_n; i++) {
-        const mov_entry *e = &state->mov_entries[i];
-        const char *mov_mnem = e->opc == 2 ? "movz"
-                          : (e->opc == 0 ? "movn" : "movk");
-        unsigned mshift = (unsigned)e->shift_div_16 * 16u;
-        if (mshift == 0) {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s %c%u, #0x%x",
-                mov_mnem, w_or_x, state->mov_rd, e->imm16);
-        } else {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s %c%u, #0x%x, lsl #%u",
-                mov_mnem, w_or_x, state->mov_rd, e->imm16, mshift);
-        }
-    }
+    unsigned chain_n = render_mov_chain(state, out->lines, w_or_x,
+        ARMLINT_FINDING_LINES - 1u);
     snprintf(out->lines[chain_n], sizeof(out->lines[chain_n]),
         "%s %c%u, %c%u", mnem, fp_c, rd, src_c, rn);
 
@@ -19411,26 +19191,8 @@ bool check_fp_zero_to_movi(armlint_state *state, const cs_insn *insn,
     finding_rewrite_tail(out);
 
     char w_or_x = state->mov_is_64bit ? 'x' : 'w';
-    unsigned max_mov_lines = ARMLINT_FINDING_LINES - 1u;
-    unsigned chain_n = state->mov_insn_count;
-    if (chain_n > max_mov_lines) {
-        chain_n = max_mov_lines;
-    }
-    for (unsigned i = 0; i < chain_n; i++) {
-        const mov_entry *e = &state->mov_entries[i];
-        const char *mov_mnem = e->opc == 2 ? "movz"
-                          : (e->opc == 0 ? "movn" : "movk");
-        unsigned mshift = (unsigned)e->shift_div_16 * 16u;
-        if (mshift == 0) {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s %c%u, #0x%x",
-                mov_mnem, w_or_x, state->mov_rd, e->imm16);
-        } else {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s %c%u, #0x%x, lsl #%u",
-                mov_mnem, w_or_x, state->mov_rd, e->imm16, mshift);
-        }
-    }
+    unsigned chain_n = render_mov_chain(state, out->lines, w_or_x,
+        ARMLINT_FINDING_LINES - 1u);
     snprintf(out->lines[chain_n], sizeof(out->lines[chain_n]),
         "%s %s", insn->mnemonic, insn->op_str);
 
@@ -20873,26 +20635,8 @@ static void mov_zero_finding_render_lines(const armlint_state *state,
                                           const char *consumer_line)
 {
     char mov_w_or_x = state->mov_is_64bit ? 'x' : 'w';
-    unsigned max_mov_lines = ARMLINT_FINDING_LINES - 1u;
-    unsigned chain_n = state->mov_insn_count;
-    if (chain_n > max_mov_lines) {
-        chain_n = max_mov_lines;
-    }
-    for (unsigned i = 0; i < chain_n; i++) {
-        const mov_entry *e = &state->mov_entries[i];
-        const char *mov_mnem = e->opc == 2 ? "movz"
-                          : (e->opc == 0 ? "movn" : "movk");
-        unsigned shift = (unsigned)e->shift_div_16 * 16u;
-        if (shift == 0) {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s %c%u, #0x%x",
-                mov_mnem, mov_w_or_x, state->mov_rd, e->imm16);
-        } else {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s %c%u, #0x%x, lsl #%u",
-                mov_mnem, mov_w_or_x, state->mov_rd, e->imm16, shift);
-        }
-    }
+    unsigned chain_n = render_mov_chain(state, out->lines, mov_w_or_x,
+        ARMLINT_FINDING_LINES - 1u);
     snprintf(out->lines[chain_n], sizeof(out->lines[chain_n]),
         "%s", consumer_line);
 }
@@ -20976,23 +20720,11 @@ bool check_mov_zero_to_xzr(armlint_state *state, const cs_insn *insn,
         }
         if (matched && rt == state->mov_rd && rn != state->mov_rd) {
             char base_buf[8];
-            if (rn == 31) {
-                snprintf(base_buf, sizeof(base_buf), "sp");
-            } else {
-                snprintf(base_buf, sizeof(base_buf), "x%u", rn);
-            }
+            format_base_reg(base_buf, sizeof(base_buf), rn);
             // One address rendering for both spellings and all three
             // signs; the rewrite never touches it.
             char addr_buf[24];
-            if (byte_off == 0) {
-                snprintf(addr_buf, sizeof(addr_buf), "[%s]", base_buf);
-            } else if (byte_off < 0) {
-                snprintf(addr_buf, sizeof(addr_buf), "[%s, #-0x%x]",
-                    base_buf, (unsigned)(-byte_off));
-            } else {
-                snprintf(addr_buf, sizeof(addr_buf), "[%s, #0x%x]",
-                    base_buf, (unsigned)byte_off);
-            }
+            format_addr(addr_buf, sizeof(addr_buf), base_buf, byte_off);
 
             out->name = "MOV #0 + use foldable to ZR";
             out->start_offset = state->mov_start_offset;
@@ -21943,11 +21675,7 @@ bool check_ldp_stp_coalesce(armlint_state *state, const cs_insn *insn,
         clear_finding_strings(out);
 
         char rn_buf[8];
-        if (rn == 31) {
-            snprintf(rn_buf, sizeof(rn_buf), "sp");
-        } else {
-            snprintf(rn_buf, sizeof(rn_buf), "x%u", rn);
-        }
+        format_base_reg(rn_buf, sizeof(rn_buf), rn);
 
         if (zero_store) {
             // STR's scaled offset must be a non-negative multiple of 8;
@@ -22078,11 +21806,7 @@ bool check_stp_wzr_to_str_xzr(armlint_state *state, const cs_insn *insn,
     int byte_off = imm7 * 4;
 
     char rn_buf[8];
-    if (rn == 31) {
-        snprintf(rn_buf, sizeof(rn_buf), "sp");
-    } else {
-        snprintf(rn_buf, sizeof(rn_buf), "x%u", rn);
-    }
+    format_base_reg(rn_buf, sizeof(rn_buf), rn);
 
     // STR's scaled offset must be a non-negative multiple of 8; a
     // negative or odd-slot offset needs unscaled STUR. byte_off is in
@@ -22418,12 +22142,7 @@ bool check_add_ldr_register_offset(armlint_state *state,
                 // Rn = 31 is SP in both the extended-register ADD and
                 // the access's base.
                 char base_buf[8];
-                if (state->add_pending_rn == 31) {
-                    snprintf(base_buf, sizeof(base_buf), "sp");
-                } else {
-                    snprintf(base_buf, sizeof(base_buf), "x%u",
-                        state->add_pending_rn);
-                }
+                format_base_reg(base_buf, sizeof(base_buf), state->add_pending_rn);
                 char index_buf[24];
                 unsigned ext = state->add_pending_ext;
                 int n = snprintf(index_buf, sizeof(index_buf), "%c%u",
@@ -22654,11 +22373,7 @@ bool check_index_ldr_fold(armlint_state *state, const cs_insn *insn,
                     || (a.s == 0 && a.scale == state->sxl_shift))
                 && !(a.is_store && !a.is_fp && a.rt == state->sxl_rd)) {
             char base_buf[8];
-            if (a.rn == 31) {
-                snprintf(base_buf, sizeof(base_buf), "sp");
-            } else {
-                snprintf(base_buf, sizeof(base_buf), "x%u", a.rn);
-            }
+            format_base_reg(base_buf, sizeof(base_buf), a.rn);
             static const char *const names[3][2] = {
                 { "SXTW + register-offset LDR foldable into the load",
                   "SXTW + register-offset STR foldable into the store" },
@@ -22797,11 +22512,7 @@ bool check_index_offset_fold(armlint_state *state, const cs_insn *insn,
                 && scale == state->ixo_shift
                 && !(is_store && !is_fp && rt == state->ixo_rd)) {
             char base_buf[8];
-            if (rn == 31) {
-                snprintf(base_buf, sizeof(base_buf), "sp");
-            } else {
-                snprintf(base_buf, sizeof(base_buf), "x%u", rn);
-            }
+            format_base_reg(base_buf, sizeof(base_buf), rn);
             char index_buf[24];
             if (state->ixo_ext == 0) {
                 snprintf(index_buf, sizeof(index_buf), "x%u, lsl #%u",
@@ -23000,11 +22711,7 @@ bool check_mov_reg_offset_fold(armlint_state *state, const cs_insn *insn,
     const char *new_mnem = fits_scaled ? mnem : unscaled_mnem(mnem);
 
     char base_buf[8];
-    if (rn == 31) {
-        snprintf(base_buf, sizeof(base_buf), "sp");
-    } else {
-        snprintf(base_buf, sizeof(base_buf), "x%u", rn);
-    }
+    format_base_reg(base_buf, sizeof(base_buf), rn);
 
     out->name =
         "MOV + register-offset LDR/STR foldable to immediate offset";
@@ -23012,41 +22719,15 @@ bool check_mov_reg_offset_fold(armlint_state *state, const cs_insn *insn,
     out->insn_count = state->mov_insn_count + 1;
     clear_finding_strings(out);
 
-    if (byte_off == 0) {
-        snprintf(out->detail, sizeof(out->detail),
-            "-> %s %s, [%s]", new_mnem, rt_buf, base_buf);
-    } else if (byte_off < 0) {
-        snprintf(out->detail, sizeof(out->detail),
-            "-> %s %s, [%s, #-0x%" PRIx64 "]",
-            new_mnem, rt_buf, base_buf, (uint64_t)-byte_off);
-    } else {
-        snprintf(out->detail, sizeof(out->detail),
-            "-> %s %s, [%s, #0x%" PRIx64 "]",
-            new_mnem, rt_buf, base_buf, (uint64_t)byte_off);
-    }
+    char addr_buf[40];
+    format_addr(addr_buf, sizeof(addr_buf), base_buf, byte_off);
+    snprintf(out->detail, sizeof(out->detail), "-> %s %s, %s",
+        new_mnem, rt_buf, addr_buf);
     finding_rewrite_tail(out);
 
     char w_or_x = state->mov_is_64bit ? 'x' : 'w';
-    unsigned max_mov_lines = ARMLINT_FINDING_LINES - 1u;
-    unsigned chain_n = state->mov_insn_count;
-    if (chain_n > max_mov_lines) {
-        chain_n = max_mov_lines;
-    }
-    for (unsigned i = 0; i < chain_n; i++) {
-        const mov_entry *e = &state->mov_entries[i];
-        const char *mov_mnem = e->opc == 2 ? "movz"
-                          : (e->opc == 0 ? "movn" : "movk");
-        unsigned mshift = (unsigned)e->shift_div_16 * 16u;
-        if (mshift == 0) {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s %c%u, #0x%x",
-                mov_mnem, w_or_x, state->mov_rd, e->imm16);
-        } else {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s %c%u, #0x%x, lsl #%u",
-                mov_mnem, w_or_x, state->mov_rd, e->imm16, mshift);
-        }
-    }
+    unsigned chain_n = render_mov_chain(state, out->lines, w_or_x,
+        ARMLINT_FINDING_LINES - 1u);
     if (option != 3u) {
         snprintf(out->lines[chain_n], sizeof(out->lines[chain_n]),
             "%s %s", insn->mnemonic, insn->op_str);
@@ -23090,14 +22771,11 @@ static void sh_record_use(armlint_state *state, const cs_insn *insn,
                           const char *new_mnem, int64_t lo)
 {
     char text[ARMLINT_FINDING_EDIT_LEN];
-    if (lo == 0) {
-        snprintf(text, sizeof(text), "%s %s, [x%u]", new_mnem, a->rt_buf,
-            state->sh_rc);
-    } else {
-        snprintf(text, sizeof(text), "%s %s, [x%u, #%s0x%" PRIx64 "]",
-            new_mnem, a->rt_buf, state->sh_rc, lo < 0 ? "-" : "",
-            (uint64_t)(lo < 0 ? -lo : lo));
-    }
+    char rc_buf[8], addr_buf[32];
+    format_base_reg(rc_buf, sizeof(rc_buf), state->sh_rc);
+    format_addr(addr_buf, sizeof(addr_buf), rc_buf, lo);
+    snprintf(text, sizeof(text), "%s %s, %s", new_mnem, a->rt_buf,
+        addr_buf);
     if (state->sh_uses < ARMLINT_FINDING_EDITS) {
         state->sh_edits[state->sh_uses].offset = offset;
         snprintf(state->sh_edits[state->sh_uses].text,
@@ -23202,11 +22880,7 @@ bool check_mov_reg_offset_split(armlint_state *state, const cs_insn *insn,
     const char *new_mnem = scaled ? mnem : unscaled_mnem(mnem);
 
     char base_buf[8];
-    if (rn == 31) {
-        snprintf(base_buf, sizeof(base_buf), "sp");
-    } else {
-        snprintf(base_buf, sizeof(base_buf), "x%u", rn);
-    }
+    format_base_reg(base_buf, sizeof(base_buf), rn);
     unsigned rc = state->mov_rd;
 
     out->name = sub
@@ -23217,38 +22891,17 @@ bool check_mov_reg_offset_split(armlint_state *state, const cs_insn *insn,
     out->start_offset = state->mov_start_offset;
     out->insn_count = state->mov_insn_count + 1;
     clear_finding_strings(out);
-    int n = snprintf(out->detail, sizeof(out->detail),
-        "-> %s x%u, %s, #0x%" PRIx64 ", lsl #12 ; %s %s, [x%u",
-        sub ? "sub" : "add", rc, base_buf, hi, new_mnem, rt_buf, rc);
-    if (lo == 0) {
-        snprintf(out->detail + n, sizeof(out->detail) - (size_t)n, "]");
-    } else {
-        snprintf(out->detail + n, sizeof(out->detail) - (size_t)n,
-            ", #%s0x%" PRIx64 "]", lo < 0 ? "-" : "",
-            (uint64_t)(lo < 0 ? -lo : lo));
-    }
+    char rc_buf[8], addr_buf[32];
+    format_base_reg(rc_buf, sizeof(rc_buf), rc);
+    format_addr(addr_buf, sizeof(addr_buf), rc_buf, lo);
+    snprintf(out->detail, sizeof(out->detail),
+        "-> %s x%u, %s, #0x%" PRIx64 ", lsl #12 ; %s %s, %s",
+        sub ? "sub" : "add", rc, base_buf, hi, new_mnem, rt_buf, addr_buf);
     finding_rewrite_tail(out);
 
     char w_or_x = state->mov_is_64bit ? 'x' : 'w';
-    unsigned max_mov_lines = ARMLINT_FINDING_LINES - 1u;
-    unsigned chain_n = state->mov_insn_count;
-    if (chain_n > max_mov_lines) {
-        chain_n = max_mov_lines;
-    }
-    for (unsigned i = 0; i < chain_n; i++) {
-        const mov_entry *e = &state->mov_entries[i];
-        const char *mov_mnem = e->opc == 2 ? "movz"
-                          : (e->opc == 0 ? "movn" : "movk");
-        unsigned mshift = (unsigned)e->shift_div_16 * 16u;
-        if (mshift == 0) {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s %c%u, #0x%x", mov_mnem, w_or_x, rc, e->imm16);
-        } else {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s %c%u, #0x%x, lsl #%u",
-                mov_mnem, w_or_x, rc, e->imm16, mshift);
-        }
-    }
+    unsigned chain_n = render_mov_chain(state, out->lines, w_or_x,
+        ARMLINT_FINDING_LINES - 1u);
     snprintf(out->lines[chain_n], sizeof(out->lines[chain_n]),
         "%s %s", insn->mnemonic, insn->op_str);
 
@@ -23300,11 +22953,7 @@ bool check_mov_reg_offset_split(armlint_state *state, const cs_insn *insn,
 static void sh_build(const armlint_state *state, armlint_finding *out)
 {
     char base_buf[8];
-    if (state->sh_base == 31) {
-        snprintf(base_buf, sizeof(base_buf), "sp");
-    } else {
-        snprintf(base_buf, sizeof(base_buf), "x%u", state->sh_base);
-    }
+    format_base_reg(base_buf, sizeof(base_buf), state->sh_base);
     out->name = "MOV chain + register-offset accesses foldable to one "
                 "ADD/SUB + immediate offsets";
     out->start_offset = state->sh_start;
@@ -23518,21 +23167,13 @@ bool check_mov_add_pair_split(armlint_state *state, const cs_insn *insn,
               "immediate-offset LDR/STR";
         out->insn_count++;
         char base_buf[8];
-        if (state->map_base == 31) {
-            snprintf(base_buf, sizeof(base_buf), "sp");
-        } else {
-            snprintf(base_buf, sizeof(base_buf), "x%u", state->map_base);
-        }
-        int n = snprintf(out->detail, sizeof(out->detail),
-            "-> %s x%u, %s, #0x%x, lsl #12 ; %s, [x%u",
-            ps.sub ? "sub" : "add", rd, base_buf, ps.hi, ps.head, rd);
-        if (ps.lo == 0) {
-            snprintf(out->detail + n, sizeof(out->detail) - (size_t)n, "]");
-        } else {
-            snprintf(out->detail + n, sizeof(out->detail) - (size_t)n,
-                ", #%s0x%x]", ps.lo < 0 ? "-" : "",
-                (unsigned)(ps.lo < 0 ? -ps.lo : ps.lo));
-        }
+        format_base_reg(base_buf, sizeof(base_buf), state->map_base);
+        char rd_buf[8], addr_buf[32];
+        format_base_reg(rd_buf, sizeof(rd_buf), rd);
+        format_addr(addr_buf, sizeof(addr_buf), rd_buf, ps.lo);
+        snprintf(out->detail, sizeof(out->detail),
+            "-> %s x%u, %s, #0x%x, lsl #12 ; %s, %s",
+            ps.sub ? "sub" : "add", rd, base_buf, ps.hi, ps.head, addr_buf);
         finding_rewrite_tail(out);
         snprintf(out->lines[out->insn_count - 1u],
             sizeof(out->lines[0]), "%s %s", insn->mnemonic, insn->op_str);
@@ -23602,20 +23243,7 @@ bool check_mov_add_pair_split(armlint_state *state, const cs_insn *insn,
     f->insn_count = state->mov_insn_count + 1;
     clear_finding_strings(f);
     char w_or_x = state->mov_is_64bit ? 'x' : 'w';
-    for (unsigned i = 0; i < state->mov_insn_count; i++) {
-        const mov_entry *e = &state->mov_entries[i];
-        const char *mov_mnem = e->opc == 2 ? "movz"
-                          : (e->opc == 0 ? "movn" : "movk");
-        unsigned mshift = (unsigned)e->shift_div_16 * 16u;
-        if (mshift == 0) {
-            snprintf(f->lines[i], sizeof(f->lines[i]),
-                "%s %c%u, #0x%x", mov_mnem, w_or_x, rc, e->imm16);
-        } else {
-            snprintf(f->lines[i], sizeof(f->lines[i]),
-                "%s %c%u, #0x%x, lsl #%u",
-                mov_mnem, w_or_x, rc, e->imm16, mshift);
-        }
-    }
+    render_mov_chain(state, f->lines, w_or_x, state->mov_insn_count);
     snprintf(f->lines[state->mov_insn_count], sizeof(f->lines[0]),
         "%s %s", insn->mnemonic, insn->op_str);
     return false;
@@ -24092,25 +23720,8 @@ static unsigned imm_audit_render_chain(const armlint_state *state,
                                        armlint_finding *out)
 {
     char w_or_x = state->mov_is_64bit ? 'x' : 'w';
-    unsigned max_mov_lines = ARMLINT_FINDING_LINES - 1u;
-    unsigned chain_n = state->mov_insn_count;
-    if (chain_n > max_mov_lines) {
-        chain_n = max_mov_lines;
-    }
-    for (unsigned i = 0; i < chain_n; i++) {
-        const mov_entry *e = &state->mov_entries[i];
-        const char *mov_mnem = e->opc == 2 ? "movz"
-                          : (e->opc == 0 ? "movn" : "movk");
-        unsigned mshift = (unsigned)e->shift_div_16 * 16u;
-        if (mshift == 0) {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s %c%u, #0x%x", mov_mnem, w_or_x, state->mov_rd, e->imm16);
-        } else {
-            snprintf(out->lines[i], sizeof(out->lines[i]),
-                "%s %c%u, #0x%x, lsl #%u",
-                mov_mnem, w_or_x, state->mov_rd, e->imm16, mshift);
-        }
-    }
+    unsigned chain_n = render_mov_chain(state, out->lines, w_or_x,
+        ARMLINT_FINDING_LINES - 1u);
     return chain_n;
 }
 
@@ -24214,22 +23825,12 @@ static void const_audit_render_form(const imm_audit_site *s, char *buf,
         const char *mnem = s->ld_scaled ? s->ld_mnem
                                         : unscaled_mnem(s->ld_mnem);
         char base_buf[8];
-        if (s->ld_rn == 31) {
-            snprintf(base_buf, sizeof(base_buf), "sp");
-        } else {
-            snprintf(base_buf, sizeof(base_buf), "x%u", s->ld_rn);
-        }
+        format_base_reg(base_buf, sizeof(base_buf), s->ld_rn);
         char rt_buf[8];
         format_reg(rt_buf, sizeof(rt_buf), s->ld_rt_wx, s->ld_rt);
-        if (s->byte_off == 0) {
-            snprintf(buf, cap, "-> %s %s, [%s]", mnem, rt_buf, base_buf);
-        } else if (s->byte_off < 0) {
-            snprintf(buf, cap, "-> %s %s, [%s, #-0x%" PRIx64 "]",
-                mnem, rt_buf, base_buf, (uint64_t)-s->byte_off);
-        } else {
-            snprintf(buf, cap, "-> %s %s, [%s, #0x%" PRIx64 "]",
-                mnem, rt_buf, base_buf, (uint64_t)s->byte_off);
-        }
+        char addr_buf[40];
+        format_addr(addr_buf, sizeof(addr_buf), base_buf, s->byte_off);
+        snprintf(buf, cap, "-> %s %s, %s", mnem, rt_buf, addr_buf);
         break;
     }
     }
@@ -24561,26 +24162,8 @@ bool check_mov_cmp_branch_bvs(armlint_state *state, const cs_insn *insn,
     f->insn_count = state->mov_insn_count + 1u;
     clear_finding_strings(f);
     char w_or_x = is_64bit ? 'x' : 'w';
-    unsigned max_mov_lines = ARMLINT_FINDING_LINES - 2u;
-    unsigned chain_n = state->mov_insn_count;
-    if (chain_n > max_mov_lines) {
-        chain_n = max_mov_lines;
-    }
-    for (unsigned i = 0; i < chain_n; i++) {
-        const mov_entry *e = &state->mov_entries[i];
-        const char *mov_mnem = e->opc == 2 ? "movz"
-                          : (e->opc == 0 ? "movn" : "movk");
-        unsigned mshift = (unsigned)e->shift_div_16 * 16u;
-        if (mshift == 0) {
-            snprintf(f->lines[i], sizeof(f->lines[i]),
-                "%s %c%u, #0x%x", mov_mnem, w_or_x, state->mov_rd,
-                e->imm16);
-        } else {
-            snprintf(f->lines[i], sizeof(f->lines[i]),
-                "%s %c%u, #0x%x, lsl #%u",
-                mov_mnem, w_or_x, state->mov_rd, e->imm16, mshift);
-        }
-    }
+    unsigned chain_n = render_mov_chain(state, f->lines, w_or_x,
+        ARMLINT_FINDING_LINES - 2u);
     snprintf(f->lines[chain_n], sizeof(f->lines[chain_n]),
         "%s %s", insn->mnemonic, insn->op_str);
 
@@ -24990,12 +24573,7 @@ bool check_ldr_sext_fold(armlint_state *state, const cs_insn *insn,
             char rt_wx = (c_w == 64u) ? 'x' : 'w';
             unsigned bytes = state->lsx_imm12 << state->lsx_size;
             char base_buf[8];
-            if (state->lsx_rn == 31) {
-                snprintf(base_buf, sizeof(base_buf), "sp");
-            } else {
-                snprintf(base_buf, sizeof(base_buf), "x%u",
-                    state->lsx_rn);
-            }
+            format_base_reg(base_buf, sizeof(base_buf), state->lsx_rn);
 
             out->name =
                 "load + sign-extend foldable to LDRSB/LDRSH/LDRSW";
@@ -25134,15 +24712,9 @@ static void format_mem_off(char *buf, size_t bufsz, const char *prefix,
                             const char *mnem, const char *rts,
                             const char *base, int32_t byte_off)
 {
-    if (byte_off == 0) {
-        snprintf(buf, bufsz, "%s%s %s, [%s]", prefix, mnem, rts, base);
-    } else if (byte_off < 0) {
-        snprintf(buf, bufsz, "%s%s %s, [%s, #-0x%x]",
-            prefix, mnem, rts, base, (unsigned)(-byte_off));
-    } else {
-        snprintf(buf, bufsz, "%s%s %s, [%s, #0x%x]",
-            prefix, mnem, rts, base, (unsigned)byte_off);
-    }
+    char addr_buf[40];
+    format_addr(addr_buf, sizeof(addr_buf), base, byte_off);
+    snprintf(buf, bufsz, "%s%s %s, %s", prefix, mnem, rts, addr_buf);
 }
 
 bool check_add_ldr_imm_offset(armlint_state *state,
@@ -25286,12 +24858,7 @@ bool check_add_ldr_imm_offset(armlint_state *state,
                 // MOV-from-SP alias with a zero-offset access, and now
                 // also through an unscaled offset that cancels the ADD.
                 char base_buf[8];
-                if (state->addi_pending_rn == 31) {
-                    snprintf(base_buf, sizeof(base_buf), "sp");
-                } else {
-                    snprintf(base_buf, sizeof(base_buf), "x%u",
-                        state->addi_pending_rn);
-                }
+                format_base_reg(base_buf, sizeof(base_buf), state->addi_pending_rn);
                 format_mem_off(out->detail, sizeof(out->detail),
                     "-> ", new_mnem, rt_buf, base_buf, combined);
                 finding_rewrite_tail(out);
@@ -25383,12 +24950,7 @@ bool check_add_ldr_imm_offset(armlint_state *state,
                 clear_finding_strings(out);
 
                 char base_buf[8];
-                if (state->addi_pending_rn == 31) {
-                    snprintf(base_buf, sizeof(base_buf), "sp");
-                } else {
-                    snprintf(base_buf, sizeof(base_buf), "x%u",
-                        state->addi_pending_rn);
-                }
+                format_base_reg(base_buf, sizeof(base_buf), state->addi_pending_rn);
                 format_mem_off(out->detail, sizeof(out->detail),
                     "-> ", mnem, rts, base_buf, combined);
                 finding_rewrite_tail(out);
@@ -25628,11 +25190,7 @@ static bool mf_source_clobbered(const armlint_state *state,
 static void mf_base_name(const armlint_state *state, char *buf,
                          size_t bufsz)
 {
-    if (state->mf_rn == 31) {
-        snprintf(buf, bufsz, "sp");
-    } else {
-        snprintf(buf, bufsz, "x%u", state->mf_rn);
-    }
+    format_base_reg(buf, bufsz, state->mf_rn);
 }
 
 // Record one rebasable use. The rendering pairs the instruction as it
@@ -25648,15 +25206,7 @@ static void mf_record_use(armlint_state *state, const cs_insn *insn,
     char base_buf[8];
     char newloc[24];
     mf_base_name(state, base_buf, sizeof(base_buf));
-    if (combined == 0) {
-        snprintf(newloc, sizeof(newloc), "[%s]", base_buf);
-    } else if (combined < 0) {
-        snprintf(newloc, sizeof(newloc), "[%s, #-0x%x]", base_buf,
-            (unsigned)(-combined));
-    } else {
-        snprintf(newloc, sizeof(newloc), "[%s, #0x%x]", base_buf,
-            (unsigned)combined);
-    }
+    format_addr(newloc, sizeof(newloc), base_buf, combined);
     if (state->mf_uses < MF_MAX_LINES) {
         snprintf(state->mf_lines[state->mf_uses],
             sizeof(state->mf_lines[0]), "%s %s  -> %s",
@@ -27265,12 +26815,7 @@ bool check_load_narrow(armlint_state *state, const cs_insn *insn,
                 // extract did.
                 char reg = is_signed && sf ? 'x' : 'w';
                 char base_buf[8];
-                if (state->nrl_rn == 31) {
-                    snprintf(base_buf, sizeof(base_buf), "sp");
-                } else {
-                    snprintf(base_buf, sizeof(base_buf), "x%u",
-                        state->nrl_rn);
-                }
+                format_base_reg(base_buf, sizeof(base_buf), state->nrl_rn);
                 out->name = "load + field extract foldable to narrower "
                             "load";
                 out->start_offset = state->nrl_offset;
