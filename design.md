@@ -298,6 +298,13 @@ the code's. The names that older sections document under other
 wording are listed in `scripts/doc_check_legacy_names.txt`, which may
 only shrink.
 
+It runs `scripts/state_check.py` as well. A check that matches
+across instructions keeps a flag saying its window is open, and
+`armlint_flush` closes every window at a barrier -- an undecodable
+word, a constant pool, the end of a region -- by clearing those flags
+one by one; the script verifies that no flag of the state is missing
+from that list.
+
 On an AArch64 host, `make rwfuzz-test` runs armlint's advice:
 `tools/rwfuzz` (see [Mining tools](tools.md#mining-tools)) applies every
 finding's rewrite to random programs and runs original and rewrite
