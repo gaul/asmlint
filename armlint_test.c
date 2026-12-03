@@ -19651,7 +19651,7 @@ static void test_add_ldp_stp_imm_offset(void)
     assert(run_named_check(code, 12, ldp_name) == 0);
 
     // Negative: the writeback pair forms belong to the pre-/post-
-    // index checks, not this one -- decode_pair_soff rejects them.
+    // index checks, not this one -- only MEM_OFFSET pairs are taken.
     add_x_imm(&code[0], 8, 1, 16);
     stp_x_pre(&code[4], 3, 4, 8, 0);
     assert(run_named_check(code, 8, stp_name) == 0);

@@ -1398,7 +1398,7 @@ struct armlint_state {
     // and an FP Rt can never alias the integer base.
     // lspi_pending_is_sw flags LDPSW (4-byte transfers into Xt
     // destinations). An integer single load carries its mnemonic and
-    // destination width from decode_int_load_uimm in
+    // destination width from decode_mem_access in
     // lspi_pending_ld_mnem / lspi_pending_ld_wx (NULL otherwise), so
     // the sign-extending LDRSB/LDRSH (Wt or Xt) and LDRSW fold like
     // the zero-extending loads: each has a post-indexed form. Strict
@@ -3022,10 +3022,6 @@ static bool pending_mz_slot_free(const armlint_state *state);
 static void format_reg(char *buf, size_t bufsz, char w_or_x, unsigned reg);
 static bool classify_int_store(unsigned size, unsigned opc,
                                const char **out_mnem, char *out_rt_wx);
-static bool decode_int_ldst_simm9(uint32_t op, unsigned *out_size,
-                                  const char **out_mnem, char *out_rt_wx,
-                                  bool *out_is_store, int32_t *out_off,
-                                  unsigned *out_rn, unsigned *out_rt);
 static const char *unscaled_mnem(const char *mnem);
 static bool insn_writes_sp(uint32_t op);
 static bool decode_cvtf_from_gpr(uint32_t op, bool *out_src_64,
@@ -3055,6 +3051,218 @@ static bool branch_reads_reg(uint32_t op, int reg);
 static bool pcs_ends_reg(unsigned features, uint32_t op, unsigned reg);
 static bool direct_branch_target(uint32_t op, size_t offset,
                                  int64_t *target, bool *conditional);
+
+static bool classify_int_load(unsigned size, unsigned opc,
+                              const char **out_mnem, char *out_rt_wx);
+static int32_t simm9_of(uint32_t op);
+
+// === One decoded memory access ===
+//
+// A load or store as the address folds read it, whichever of its
+// encodings it has: a single register or a pair, integer or FP/SIMD,
+// with a plain immediate offset (the scaled unsigned form, the
+// unscaled LDUR/STUR form, a pair's signed form), a pre- or
+// post-indexed writeback, or a register offset.
+//
+//   single:  size 111 V 01 opc imm12 Rn Rt             unsigned offset
+//            size 111 V 00 opc 0 imm9 mm Rn Rt         mm: 00 unscaled,
+//                                                      01 post, 11 pre
+//            size 111 V 00 opc 1 Rm option S 10 Rn Rt  register offset
+//   pair:    opc 101 V 0 mm L imm7 Rt2 Rn Rt           mm: 01 post,
+//                                                      10 signed, 11 pre
+//
+// Refused: PRFM and PRFUM, whose Rt is a prefetch operation; the
+// unprivileged, atomic and authenticated loads that share the single
+// class; LDNP/STNP and STGP; and the unallocated size/opc slots.
+//
+// scale is the log2 of the bytes one register transfers, which is
+// what scales imm12, a pair's imm7 and a register offset's S bit: 4
+// for a Q register, 2 for LDPSW. mnem is the scaled spelling
+// ("ldrsw", "str", "ldp", "ldpsw"); mem_access_mnem gives the one a
+// rewritten offset needs. rt_buf and rt2_buf render the data
+// registers, 31 as WZR/XZR in the integer file.
+typedef enum {
+    MEM_OFFSET,     // [Rn, #byte_off]
+    MEM_PRE,        // [Rn, #byte_off]!
+    MEM_POST,       // [Rn], #byte_off
+    MEM_REG,        // [Rn, Rm, option S]
+} mem_mode;
+
+typedef struct {
+    mem_mode mode;
+    bool unscaled;      // MEM_OFFSET spelled LDUR/STUR
+    bool is_pair;
+    bool is_store;
+    bool is_fp;
+    unsigned scale;
+    unsigned rn;
+    unsigned rt;
+    unsigned rt2;       // pairs
+    int32_t byte_off;   // MEM_OFFSET, MEM_PRE, MEM_POST
+    unsigned rm;        // MEM_REG
+    unsigned option;
+    unsigned s;
+    const char *mnem;
+    char rt_wx;         // w, x, b, h, s, d or q
+    char rt_buf[8];
+    char rt2_buf[8];
+} mem_access;
+
+static void mem_access_format_rt(const mem_access *a, char *buf,
+                                 size_t bufsz, unsigned rt)
+{
+    if (a->is_fp) {
+        snprintf(buf, bufsz, "%c%u", a->rt_wx, rt);
+    } else {
+        format_reg(buf, bufsz, a->rt_wx, rt);
+    }
+}
+
+static bool decode_mem_access(uint32_t op, mem_access *a)
+{
+    unsigned opc = (op >> 22) & 0x3u;
+    a->is_fp = ((op >> 26) & 1u) != 0;
+    a->rn = (op >> 5) & 0x1Fu;
+    a->rt = op & 0x1Fu;
+    a->rt2 = 0;
+    a->unscaled = false;
+    a->is_pair = false;
+    a->byte_off = 0;
+    a->rm = 0;
+    a->option = 0;
+    a->s = 0;
+    a->rt2_buf[0] = '\0';
+
+    if ((op & 0x3A000000u) == 0x28000000u) {
+        // A pair. opc is bits 31..30 here, and bit 22 is L.
+        unsigned popc = op >> 30;
+        switch ((op >> 23) & 0x3u) {
+        case 1u: a->mode = MEM_POST; break;
+        case 2u: a->mode = MEM_OFFSET; break;
+        case 3u: a->mode = MEM_PRE; break;
+        default: return false;          // LDNP/STNP
+        }
+        a->is_pair = true;
+        a->is_store = ((op >> 22) & 1u) == 0;
+        a->rt2 = (op >> 10) & 0x1Fu;
+        a->mnem = a->is_store ? "stp" : "ldp";
+        if (popc == 3u) {
+            return false;               // unallocated in both files
+        }
+        if (a->is_fp) {
+            a->scale = popc + 2u;
+            a->rt_wx = "sdq"[popc];
+        } else if (popc == 1u) {
+            if (a->is_store) {
+                return false;           // STGP
+            }
+            a->scale = 2u;              // LDPSW: words into X registers
+            a->rt_wx = 'x';
+            a->mnem = "ldpsw";
+        } else {
+            a->scale = popc == 0u ? 2u : 3u;
+            a->rt_wx = popc == 0u ? 'w' : 'x';
+        }
+        int imm7 = (int)((op >> 15) & 0x7Fu);
+        if (imm7 & 0x40) {
+            imm7 -= 128;
+        }
+        a->byte_off = imm7 * (int32_t)(1u << a->scale);
+        mem_access_format_rt(a, a->rt_buf, sizeof(a->rt_buf), a->rt);
+        mem_access_format_rt(a, a->rt2_buf, sizeof(a->rt2_buf), a->rt2);
+        return true;
+    }
+
+    if ((op & 0x3A000000u) != 0x38000000u) {
+        return false;
+    }
+    unsigned size = (op >> 30) & 0x3u;
+    if (a->is_fp) {
+        a->scale = size + ((opc & 0x2u) << 1);
+        if (a->scale > 4u) {
+            return false;               // opc<1> with size != 00
+        }
+        a->is_store = (opc & 1u) == 0;
+        a->mnem = a->is_store ? "str" : "ldr";
+        a->rt_wx = "bhsdq"[a->scale];
+    } else {
+        a->scale = size;
+        a->is_store = false;
+        if (!classify_int_load(size, opc, &a->mnem, &a->rt_wx)) {
+            if (!classify_int_store(size, opc, &a->mnem, &a->rt_wx)) {
+                return false;           // a prefetch, or unallocated
+            }
+            a->is_store = true;
+        }
+    }
+    if ((op & 0x01000000u) != 0) {
+        a->mode = MEM_OFFSET;
+        a->byte_off = (int32_t)(((op >> 10) & 0xFFFu) << a->scale);
+    } else if ((op & 0x00200000u) == 0) {
+        switch ((op >> 10) & 0x3u) {
+        case 0u: a->mode = MEM_OFFSET; a->unscaled = true; break;
+        case 1u: a->mode = MEM_POST; break;
+        case 3u: a->mode = MEM_PRE; break;
+        default: return false;          // unprivileged
+        }
+        a->byte_off = simm9_of(op);
+    } else if (((op >> 10) & 0x3u) == 2u) {
+        a->mode = MEM_REG;
+        a->rm = (op >> 16) & 0x1Fu;
+        a->option = (op >> 13) & 0x7u;
+        a->s = (op >> 12) & 0x1u;
+    } else {
+        return false;                   // atomic, authenticated
+    }
+    mem_access_format_rt(a, a->rt_buf, sizeof(a->rt_buf), a->rt);
+    return true;
+}
+
+// Whether REG is a general register the access transfers: one a load
+// writes or a store reads as data. An FP/SIMD data register is in the
+// other file and never is.
+static bool mem_access_data_is(const mem_access *a, unsigned reg)
+{
+    return !a->is_fp && (a->rt == reg || (a->is_pair && a->rt2 == reg));
+}
+
+// How the access can carry the byte offset OFF as a plain immediate:
+// 1 the scaled form (a single access's unsigned imm12, a pair's signed
+// imm7), 2 a single access's unscaled imm9, 0 not at all.
+static int mem_access_offset_form(const mem_access *a, int64_t off)
+{
+    int64_t unit = (int64_t)1 << a->scale;
+    if (off % unit == 0) {
+        int64_t scaled = off / unit;
+        if (a->is_pair) {
+            return scaled >= -64 && scaled <= 63 ? 1 : 0;
+        }
+        if (off >= 0 && scaled <= 4095) {
+            return 1;
+        }
+    } else if (a->is_pair) {
+        return 0;
+    }
+    return off >= -256 && off <= 255 ? 2 : 0;
+}
+
+// LDPSW: a pair of words loaded into X registers.
+static bool mem_access_is_ldpsw(const mem_access *a)
+{
+    return a->is_pair && !a->is_fp && a->scale == 2u && a->rt_wx == 'x';
+}
+
+// The mnemonic for an offset of that form.
+static const char *mem_access_mnem(const mem_access *a, int form)
+{
+    return form == 2 ? unscaled_mnem(a->mnem) : a->mnem;
+}
+
+// The register-offset accesses alone.
+static bool decode_reg_offset_access(uint32_t op, mem_access *a)
+{
+    return decode_mem_access(op, a) && a->mode == MEM_REG;
+}
 
 // Shift-type names indexed by the shifted-register encoding's
 // shift-type field (bits 23..22).
@@ -12644,12 +12852,14 @@ bool check_mov_add_sub_imm_fold(armlint_state *state, const cs_insn *insn,
     return defer_dead_mov(state, out, state->mov_rd);
 }
 
-// check_mov_add_pair_split's arithmetic: an LDP/STP (signed offset, no
-// writeback) through RD, which holds a base plus OFF, as one shifted
-// ADD/SUB immediate and a pair offset. The total offset rounds to a
-// multiple of 4096 either way; the remainder must be a multiple of the
-// pair's scale within its signed seven bits. A GPR store of RD itself
-// stores the address, which the rewrite changes.
+// check_mov_add_pair_split's arithmetic: a load or store with a plain
+// immediate offset through RD, which holds a base plus OFF, as one
+// shifted ADD/SUB immediate and the access's own offset. The total
+// offset rounds to a multiple of 4096 either way, and the remainder
+// must be one the access encodes: for a pair a multiple of its scale
+// within the signed seven bits, for a single access a scaled unsigned
+// offset or an unscaled one. A GPR store of RD itself stores the
+// address, which the rewrite changes.
 struct pair_split {
     bool sub;           // SUB #hi, LSL #12 rather than ADD
     unsigned hi;
@@ -12661,82 +12871,6 @@ struct pair_split {
 
 static bool mov_add_access_plan(int64_t off, unsigned rd, uint32_t op,
                                 struct pair_split *ps);
-
-static bool mov_add_pair_plan(int64_t off, unsigned rd, uint32_t op,
-                              struct pair_split *ps)
-{
-    if ((op & 0x3B800000u) != 0x29000000u
-            || ((op >> 5) & 0x1Fu) != rd) {
-        return false;
-    }
-    unsigned opc = op >> 30;
-    bool v = ((op >> 26) & 1u) != 0;
-    bool load = ((op >> 22) & 1u) != 0;
-    unsigned rt = op & 0x1Fu;
-    unsigned rt2 = (op >> 10) & 0x1Fu;
-    int scale;
-    const char *mnem = load ? "ldp" : "stp";
-    char rc;
-    ps->pair = true;
-    if (v) {
-        if (opc == 3u) {
-            return false;
-        }
-        scale = 4 << opc;
-        rc = "sdq"[opc];
-        ps->loads_rd = false;
-    } else {
-        if (opc == 3u || (opc == 1u && !load)) {
-            return false;       // unallocated; STGP
-        }
-        scale = opc == 2u ? 8 : 4;
-        rc = opc == 0u ? 'w' : 'x';
-        if (opc == 1u) {
-            mnem = "ldpsw";
-        }
-        if (!load && (rt == rd || rt2 == rd)) {
-            return false;
-        }
-        if (load && rt == rt2) {
-            return false;       // unpredictable
-        }
-        ps->loads_rd = load && (rt == rd || rt2 == rd);
-    }
-    int imm7 = (int)((op >> 15) & 0x7Fu);
-    if (imm7 >= 64) {
-        imm7 -= 128;
-    }
-    if (off <= -0x1000000 || off >= 0x1000000) {
-        return false;
-    }
-    int64_t total = off + (int64_t)imm7 * scale;
-    int64_t fl = total >= 0 ? total >> 12 : -((-total + 4095) >> 12);
-    bool found = false;
-    for (int64_t h = fl; h <= fl + 1; h++) {
-        int64_t lo = total - h * 4096;
-        if (h == 0 || h < -0xFFF || h > 0xFFF || lo % scale != 0
-                || lo < -64 * scale || lo > 63 * scale) {
-            continue;
-        }
-        if (found && (lo < 0 ? -lo : lo) >= (ps->lo < 0 ? -ps->lo : ps->lo)) {
-            continue;
-        }
-        found = true;
-        ps->sub = h < 0;
-        ps->hi = (unsigned)(h < 0 ? -h : h);
-        ps->lo = (int)lo;
-    }
-    char r1[8], r2[8];
-    if (v) {
-        snprintf(r1, sizeof(r1), "%c%u", rc, rt);
-        snprintf(r2, sizeof(r2), "%c%u", rc, rt2);
-    } else {
-        format_reg(r1, sizeof(r1), rc, rt);
-        format_reg(r2, sizeof(r2), rc, rt2);
-    }
-    snprintf(ps->head, sizeof(ps->head), "%s %s, %s", mnem, r1, r2);
-    return found;
-}
 
 bool check_mov_add_sub_split(armlint_state *state, const cs_insn *insn,
                              size_t offset, armlint_finding *out)
@@ -20606,27 +20740,6 @@ bool check_extend_add_sub_fold(armlint_state *state, const cs_insn *insn,
     return produced;
 }
 
-// Decode unsigned-offset STR (any size: B/H/W/X), integer-register
-// form only. Mask 0x3FC00000 covers bits 29..22 (the LDR/STR opcode
-// block plus V bit and opc bits). Value 0x39000000 fixes V=0,
-// opc=00 (STR). Size at bits 31..30 is left free so all four widths
-// match; bit 24 = 1 selects the unsigned-offset addressing form.
-static bool decode_str_uimm_any_size(uint32_t op,
-                                     unsigned *out_size,
-                                     unsigned *out_imm12,
-                                     unsigned *out_rn,
-                                     unsigned *out_rt)
-{
-    if ((op & 0x3FC00000u) != 0x39000000u) {
-        return false;
-    }
-    *out_size = (op >> 30) & 0x3u;
-    *out_imm12 = (op >> 10) & 0xFFFu;
-    *out_rn = (op >> 5) & 0x1Fu;
-    *out_rt = op & 0x1Fu;
-    return true;
-}
-
 // Render the MOV chain into out->lines[0 .. chain_n-1] and the
 // consumer disassembly into out->lines[chain_n]. Shared by the three
 // branches of check_mov_zero_to_xzr.
@@ -20700,24 +20813,17 @@ bool check_mov_zero_to_xzr(armlint_state *state, const cs_insn *insn,
     // change `str xN, [xN]`'s address from 0 to whatever xN held
     // before.
     {
-        unsigned size, imm12, rn = 0, rt = 0;
-        const char *str_mnem = NULL;
-        char rt_wx = 'w';
-        int32_t byte_off = 0;
-        bool is_store = false;
-        bool matched = false;
-        if (decode_str_uimm_any_size(op, &size, &imm12, &rn, &rt)
-                && classify_int_store(size, 0u, &str_mnem, &rt_wx)) {
-            matched = true;
-            byte_off = (int32_t)((uint32_t)imm12 << size);
-        } else if (decode_int_ldst_simm9(op, &size, &str_mnem, &rt_wx,
-                                         &is_store, &byte_off, &rn, &rt)
-                && is_store) {
-            matched = true;
-            // The shared decoder names the scaled spelling; this one
-            // renders as STUR/STURB/STURH.
-            str_mnem = unscaled_mnem(str_mnem);
-        }
+        // An integer store in either immediate spelling. The decoder
+        // names the scaled one; an unscaled store renders as
+        // STUR/STURB/STURH.
+        mem_access ma = { 0 };
+        bool matched = decode_mem_access(op, &ma) && ma.mode == MEM_OFFSET
+            && !ma.is_pair && !ma.is_fp && ma.is_store;
+        unsigned rn = ma.rn, rt = ma.rt;
+        char rt_wx = ma.rt_wx;
+        int32_t byte_off = ma.byte_off;
+        const char *str_mnem = matched && ma.unscaled
+            ? unscaled_mnem(ma.mnem) : ma.mnem;
         if (matched && rt == state->mov_rd && rn != state->mov_rd) {
             char base_buf[8];
             format_base_reg(base_buf, sizeof(base_buf), rn);
@@ -21852,8 +21958,7 @@ static bool decode_add_x_shifted_lsl(uint32_t op,
 }
 
 // Decode unsigned-offset LDR (any size: B/H/W/X), integer-register
-// form only. Parallel to decode_str_uimm_any_size but for opc=01
-// (LDR) rather than 00 (STR).
+// form only: opc=01 (LDR), where 00 is STR.
 static bool decode_ldr_uimm_any_size(uint32_t op,
                                      unsigned *out_size,
                                      unsigned *out_imm12,
@@ -21939,31 +22044,6 @@ static bool classify_int_load(unsigned size, unsigned opc,
     }
 }
 
-// Decode an unsigned-offset integer load of any size and extension
-// family (see classify_int_load). Mask 0x3F000000 / value 0x39000000
-// fixes bits 29..24 (the load/store register class, V=0,
-// unsigned-offset form), leaving size and opc free; classification
-// filters out the non-load members.
-static bool decode_int_load_uimm(uint32_t op, unsigned *out_size,
-                                 const char **out_mnem, char *out_rt_wx,
-                                 unsigned *out_imm12, unsigned *out_rn,
-                                 unsigned *out_rt)
-{
-    if ((op & 0x3F000000u) != 0x39000000u) {
-        return false;
-    }
-    unsigned size = (op >> 30) & 0x3u;
-    unsigned opc = (op >> 22) & 0x3u;
-    if (!classify_int_load(size, opc, out_mnem, out_rt_wx)) {
-        return false;
-    }
-    *out_size = size;
-    *out_imm12 = (op >> 10) & 0xFFFu;
-    *out_rn = (op >> 5) & 0x1Fu;
-    *out_rt = op & 0x1Fu;
-    return true;
-}
-
 // Store counterpart of classify_int_load: opc == 00 is
 // STRB/STRH/STR W/STR X by size. The data register Rt is read, not
 // written -- which matters to the callers' deadness reasoning (a
@@ -21979,51 +22059,6 @@ static bool classify_int_store(unsigned size, unsigned opc,
     }
     *out_mnem = store_mnem[size];
     *out_rt_wx = (size == 3u) ? 'x' : 'w';
-    return true;
-}
-
-// Unscaled (LDUR/STUR) counterpart of decode_int_load_uimm and
-// decode_str_uimm_any_size, covering loads and stores in one decode
-// because the two spellings differ only in opc. AArch64 gives every
-// base+offset access two encodings -- the unsigned-offset form, whose
-// imm12 is scaled by the transfer size and cannot go negative, and
-// this one, whose imm9 is a signed byte count -- and assemblers pick
-// per instruction, so a consumer that decodes only the scaled form
-// goes blind wherever the offset is negative or misaligned. That is
-// exactly where the unscaled form exists to reach.
-//
-// Mask 0x3F200C00 / value 0x38000000 fixes bits 29..24 to the
-// load/store register class with V = 0 and the 25..24 = 00 addressing
-// group, then bit 21 clear and bits 11..10 zero pick the plain
-// unscaled member out of that group: the pre-indexed, post-indexed and
-// register-offset members write back or take a register operand and
-// are not interchangeable with a plain base-plus-offset access. size
-// and opc stay free; classification splits loads from stores and
-// rejects PRFM and the unallocated slots exactly as the scaled
-// decoders do.
-static bool decode_int_ldst_simm9(uint32_t op, unsigned *out_size,
-                                  const char **out_mnem, char *out_rt_wx,
-                                  bool *out_is_store, int32_t *out_off,
-                                  unsigned *out_rn, unsigned *out_rt)
-{
-    if ((op & 0x3F200C00u) != 0x38000000u) {
-        return false;
-    }
-    unsigned size = (op >> 30) & 0x3u;
-    unsigned opc = (op >> 22) & 0x3u;
-    bool is_store = (opc == 0u);
-    if (is_store) {
-        if (!classify_int_store(size, opc, out_mnem, out_rt_wx)) {
-            return false;
-        }
-    } else if (!classify_int_load(size, opc, out_mnem, out_rt_wx)) {
-        return false;
-    }
-    *out_size = size;
-    *out_is_store = is_store;
-    *out_off = simm9_of(op);
-    *out_rn = (op >> 5) & 0x1Fu;
-    *out_rt = op & 0x1Fu;
     return true;
 }
 
@@ -22105,22 +22140,17 @@ bool check_add_ldr_register_offset(armlint_state *state,
     //     through the forward register-liveness scan until the address
     //     register is provably overwritten before any read.
     if (state->add_pending) {
-        unsigned size, imm12, ls_rn, ls_rt;
-        const char *ls_mnem;
-        char rt_wx;
-        bool is_store = false;
-        bool matched = decode_int_load_uimm(op, &size, &ls_mnem, &rt_wx,
-                                            &imm12, &ls_rn, &ls_rt);
-        if (!matched
-                && decode_str_uimm_any_size(op, &size, &imm12,
-                                            &ls_rn, &ls_rt)
-                && classify_int_store(size, 0u, &ls_mnem, &rt_wx)) {
-            matched = true;
-            is_store = true;
-        }
+        // The integer accesses in the unsigned-offset spelling, at
+        // offset zero.
+        mem_access ls = { 0 };
+        bool matched = decode_mem_access(op, &ls) && ls.mode == MEM_OFFSET
+            && !ls.is_pair && !ls.is_fp && !ls.unscaled;
+        unsigned size = ls.scale, ls_rn = ls.rn, ls_rt = ls.rt;
+        const char *ls_mnem = ls.mnem;
+        bool is_store = ls.is_store;
         // A store whose data register is the ADD's Rd cannot fold:
         // the rewritten store would read the deleted sum.
-        if (matched && imm12 == 0
+        if (matched && ls.byte_off == 0
                 && ls_rn == state->add_pending_rd
                 && !(is_store && ls_rt == state->add_pending_rd)) {
             // The register-offset form accepts only two shift
@@ -22130,8 +22160,7 @@ bool check_add_ldr_register_offset(armlint_state *state,
             if (s == 0 || s == size) {
                 // Rt = 31 is WZR/XZR here (a zero store, or a load to
                 // the discard register), never SP.
-                char rt_buf[8];
-                format_reg(rt_buf, sizeof(rt_buf), rt_wx, ls_rt);
+                const char *rt_buf = ls.rt_buf;
                 out->name = is_store
                     ? "ADD + STR foldable to register-offset STR"
                     : "ADD + LDR foldable to register-offset LDR";
@@ -22263,67 +22292,6 @@ static bool decode_ldr_reg_offset(uint32_t op, unsigned *out_size,
     return true;
 }
 
-// A register-offset load or store, integer or FP/SIMD:
-//   size 111 V 00 opc 1 Rm option S 10 Rn Rt
-// PRFM is refused: its Rt is a prefetch operation. scale is the log2
-// of the access size, which is what the S bit scales the index by: the
-// size field, or 4 for a 128-bit register (opc<1> with size 00).
-typedef struct {
-    unsigned scale;
-    unsigned rm;
-    unsigned option;
-    unsigned s;
-    unsigned rn;
-    unsigned rt;
-    bool is_store;
-    bool is_fp;
-    const char *mnem;
-    char rt_buf[8];
-} reg_offset_access;
-
-static bool decode_reg_offset_access(uint32_t op, reg_offset_access *a)
-{
-    if ((op & 0x3B200C00u) != 0x38200800u) {
-        return false;
-    }
-    unsigned size = (op >> 30) & 0x3u;
-    unsigned opc = (op >> 22) & 0x3u;
-    a->scale = size;
-    a->rm = (op >> 16) & 0x1Fu;
-    a->option = (op >> 13) & 0x7u;
-    a->s = (op >> 12) & 0x1u;
-    a->rn = (op >> 5) & 0x1Fu;
-    a->rt = op & 0x1Fu;
-    a->is_fp = ((op >> 26) & 1u) != 0;
-    a->is_store = false;
-    if (a->is_fp) {
-        static const char fp_reg[4] = { 'b', 'h', 's', 'd' };
-        char reg = fp_reg[size];
-        if ((opc & 2u) != 0) {
-            if (size != 0) {
-                return false;
-            }
-            reg = 'q';
-            a->scale = 4;
-        }
-        a->is_store = (opc & 1u) == 0;
-        a->mnem = a->is_store ? "str" : "ldr";
-        snprintf(a->rt_buf, sizeof(a->rt_buf), "%c%u", reg, a->rt);
-        return true;
-    }
-    char rt_wx;
-    if (!classify_int_load(size, opc, &a->mnem, &rt_wx)) {
-        if (!classify_int_store(size, opc, &a->mnem, &rt_wx)) {
-            return false;
-        }
-        a->is_store = true;
-    }
-    // Rt = 31 is WZR/XZR here (a zero store, or a load to the discard
-    // register), never SP.
-    format_reg(a->rt_buf, sizeof(a->rt_buf), rt_wx, a->rt);
-    return true;
-}
-
 // === index extend or shift + register-offset access -> its index ===
 //
 // A register offset extends a word index and scales it by the access
@@ -22356,7 +22324,7 @@ bool check_index_ldr_fold(armlint_state *state, const cs_insn *insn,
     //     register-liveness scan until the index is provably
     //     overwritten before any read.
     if (state->sxl_pending) {
-        reg_offset_access a = { 0 };
+        mem_access a = { 0 };
         unsigned kind = state->sxl_kind;
         // The index is read whole: LSL/UXTX, or SXTX, which names the
         // same 64 bits. An extend carries the access's scale bit over
@@ -22495,7 +22463,7 @@ bool check_index_offset_fold(armlint_state *state, const cs_insn *insn,
 
     if (state->ixo_stage == 2) {
         state->ixo_stage = 0;
-        reg_offset_access a = { 0 };
+        mem_access a = { 0 };
         bool classified = decode_reg_offset_access(op, &a);
         unsigned rm = a.rm, option = a.option, s = a.s;
         unsigned rn = a.rn, rt = a.rt, scale = a.scale;
@@ -22651,7 +22619,7 @@ bool check_mov_reg_offset_fold(armlint_state *state, const cs_insn *insn,
 
     // Integer or FP/SIMD. An FP/SIMD Rt is in the other register file
     // and never the constant register: 32 matches none.
-    reg_offset_access a;
+    mem_access a;
     if (!decode_reg_offset_access(op, &a)) {
         return false;       // PRFM or unallocated (size, opc)
     }
@@ -22767,7 +22735,7 @@ bool check_mov_reg_offset_fold(armlint_state *state, const cs_insn *insn,
 // check_mov_reg_offset_shared's bookkeeping: one access as it stands
 // and as rewritten through the constant register, LO from it.
 static void sh_record_use(armlint_state *state, const cs_insn *insn,
-                          size_t offset, const reg_offset_access *a,
+                          size_t offset, const mem_access *a,
                           const char *new_mnem, int64_t lo)
 {
     char text[ARMLINT_FINDING_EDIT_LEN];
@@ -22800,7 +22768,7 @@ bool check_mov_reg_offset_split(armlint_state *state, const cs_insn *insn,
     uint32_t op = insn_word(insn);
     // Integer or FP/SIMD. An FP/SIMD Rt is in the other register file
     // and never the constant register: 32 matches none.
-    reg_offset_access a;
+    mem_access a;
     if (!decode_reg_offset_access(op, &a)) {
         return false;       // PRFM or unallocated (size, opc)
     }
@@ -23012,7 +22980,7 @@ bool check_mov_reg_offset_shared(armlint_state *state, const cs_insn *insn,
     }
     uint32_t op = insn_word(insn);
     unsigned rc = state->sh_rc;
-    reg_offset_access a;
+    mem_access a;
     int64_t idx;
     if (decode_reg_offset_access(op, &a) && a.rm == rc
             && chain_index_value(state->sh_value, a.option, &idx)
@@ -23056,69 +23024,49 @@ bool check_mov_reg_offset_shared(armlint_state *state, const cs_insn *insn,
     return false;
 }
 
-// The same for a single load or store through RD, in either immediate
-// spelling: the remainder is a scaled unsigned offset where the access
-// size divides it, else an unscaled one within [-256, 255].
-static bool mov_add_single_plan(int64_t off, unsigned rd, uint32_t op,
+static bool mov_add_access_plan(int64_t off, unsigned rd, uint32_t op,
                                 struct pair_split *ps)
 {
-    int64_t imm;
-    bool uimm = (op & 0x3B000000u) == 0x39000000u;
-    if (!uimm && (op & 0x3B200C00u) != 0x38000000u) {
+    mem_access a;
+    if (!decode_mem_access(op, &a) || a.mode != MEM_OFFSET || a.rn != rd) {
         return false;
     }
-    if (((op >> 5) & 0x1Fu) != rd) {
+    if (a.is_store && mem_access_data_is(&a, rd)) {
         return false;
     }
-    // Size, V and opc mean what they do in the register-offset class:
-    // classify through its decoder.
-    reg_offset_access a;
-    if (!decode_reg_offset_access((op & 0xC4C0001Fu) | 0x38200800u, &a)) {
-        return false;       // a prefetch, or unallocated
-    }
-    if (uimm) {
-        imm = (int64_t)((op >> 10) & 0xFFFu) << a.scale;
-    } else {
-        imm = (int64_t)((op >> 12) & 0x1FFu);
-        if (imm >= 256) {
-            imm -= 512;
-        }
-    }
-    if (!a.is_fp && a.is_store && a.rt == rd) {
-        return false;
+    if (a.is_pair && !a.is_fp && !a.is_store && a.rt == a.rt2) {
+        return false;       // unpredictable
     }
     if (off <= -0x1000000 || off >= 0x1000000) {
         return false;
     }
-    int64_t asize = (int64_t)1 << a.scale;
-    int64_t total = off + imm;
+    // Rounding down first: a single access prefers the scaled offset
+    // that leaves, and a pair has room for one of the two at most.
+    int64_t total = off + a.byte_off;
     int64_t fl = total >= 0 ? total >> 12 : -((-total + 4095) >> 12);
-    bool found = false;
-    bool scaled = false;
-    for (int64_t h = fl; h <= fl + 1 && !found; h++) {
+    int form = 0;
+    for (int64_t h = fl; h <= fl + 1 && form == 0; h++) {
         int64_t lo = total - h * 4096;
-        scaled = lo >= 0 && lo % asize == 0;
-        if (h == 0 || h < -0xFFF || h > 0xFFF
-                || (!scaled && (lo < -256 || lo > 255))) {
+        if (h == 0 || h < -0xFFF || h > 0xFFF) {
             continue;
         }
-        found = true;
-        ps->sub = h < 0;
-        ps->hi = (unsigned)(h < 0 ? -h : h);
-        ps->lo = (int)lo;
+        form = mem_access_offset_form(&a, lo);
+        if (form != 0) {
+            ps->sub = h < 0;
+            ps->hi = (unsigned)(h < 0 ? -h : h);
+            ps->lo = (int)lo;
+        }
     }
-    ps->pair = false;
-    ps->loads_rd = !a.is_fp && !a.is_store && a.rt == rd;
-    snprintf(ps->head, sizeof(ps->head), "%s %s",
-             scaled ? a.mnem : unscaled_mnem(a.mnem), a.rt_buf);
-    return found;
-}
-
-static bool mov_add_access_plan(int64_t off, unsigned rd, uint32_t op,
-                                struct pair_split *ps)
-{
-    return mov_add_pair_plan(off, rd, op, ps)
-        || mov_add_single_plan(off, rd, op, ps);
+    ps->pair = a.is_pair;
+    ps->loads_rd = !a.is_store && mem_access_data_is(&a, rd);
+    if (a.is_pair) {
+        snprintf(ps->head, sizeof(ps->head), "%s %s, %s", a.mnem, a.rt_buf,
+                 a.rt2_buf);
+    } else {
+        snprintf(ps->head, sizeof(ps->head), "%s %s",
+                 mem_access_mnem(&a, form), a.rt_buf);
+    }
+    return form != 0;
 }
 
 // === MOV chain + ADD + LDP/STP -> ADD (shifted) + immediate-offset pair ===
@@ -24632,59 +24580,6 @@ bool check_ldr_sext_fold(armlint_state *state, const cs_insn *insn,
     return produced;
 }
 
-// Decode a load/store pair, signed-offset (no-writeback) form:
-// opc(2) 101 V(1) 010 L(1) imm7 Rt2 Rn Rt. Accepts exactly the
-// combinations that have pre-/post-indexed counterparts: integer W
-// (opc=00) and X (opc=10) pairs, LDPSW (opc=01 with L=1: two 4-byte
-// sign-extending loads into Xt destinations, flagged in out_is_sw),
-// and SIMD&FP S/D/Q pairs (V=1, opc=00/01/10). opc=11 and the opc=01
-// integer store are unallocated. out_lg2size is the log2 PER-REGISTER
-// transfer bytes (2/3/4); imm7 (returned sign-extended) and the
-// writeback immediate of the indexed forms are scaled by that size.
-// LDNP/STNP use a different mode field (000) and do not match.
-static bool decode_pair_soff(uint32_t op, bool *out_is_load,
-                             bool *out_is_fp, bool *out_is_sw,
-                             unsigned *out_lg2size, int *out_imm7,
-                             unsigned *out_rn, unsigned *out_rt,
-                             unsigned *out_rt2)
-{
-    if ((op & 0x3B800000u) != 0x29000000u) {
-        return false;
-    }
-    unsigned opc = (op >> 30) & 0x3u;
-    bool is_fp = ((op >> 26) & 1u) != 0;
-    bool is_load = ((op >> 22) & 1u) != 0;
-    bool is_sw = false;
-    unsigned lg2;
-    if (opc == 3u) {
-        return false;               // unallocated in both files
-    }
-    if (is_fp) {
-        lg2 = opc + 2u;             // S/D/Q
-    } else if (opc == 1u) {
-        if (!is_load) {
-            return false;           // integer opc=01 store: unallocated
-        }
-        is_sw = true;               // LDPSW
-        lg2 = 2u;
-    } else {
-        lg2 = opc == 0u ? 2u : 3u;  // W / X
-    }
-    *out_is_load = is_load;
-    *out_is_fp = is_fp;
-    *out_is_sw = is_sw;
-    *out_lg2size = lg2;
-    int imm7 = (int)((op >> 15) & 0x7Fu);
-    if (imm7 & 0x40) {
-        imm7 -= 128;
-    }
-    *out_imm7 = imm7;
-    *out_rt2 = (op >> 10) & 0x1Fu;
-    *out_rn = (op >> 5) & 0x1Fu;
-    *out_rt = op & 0x1Fu;
-    return true;
-}
-
 // Pair mnemonic: LDPSW carries its own; otherwise ldp/stp by
 // direction (SIMD&FP pairs share the integer mnemonics).
 static const char *pair_mnemonic(bool is_load, bool is_sw)
@@ -24754,49 +24649,19 @@ bool check_add_ldr_imm_offset(armlint_state *state,
     //     register-liveness scan until the address register is
     //     provably overwritten before any read.
     if (state->addi_pending) {
-        unsigned size, imm12, ls_rn, ls_rt;
-        const char *ls_mnem;
-        char rt_wx;
-        bool is_store = false;
-        bool ls_unscaled = false;
-        bool ls_is_fp = false;
-        bool fp_is_load = false;
-        int32_t ls_byte_imm = 0;
-        // size is the log2 transfer size throughout -- the integer
-        // decoders' size field and the SIMD&FP decoders' lg2size are
-        // the same quantity, which is what lets the range test and the
+        // One decode for every spelling: the unsigned-offset and the
+        // unscaled form, in either register file. scale is the log2
+        // transfer size, which is what lets the range test and the
         // rendering below stay common to both files.
-        bool matched = decode_int_load_uimm(op, &size, &ls_mnem, &rt_wx,
-                                            &imm12, &ls_rn, &ls_rt);
-        if (matched) {
-            ls_byte_imm = (int32_t)((uint32_t)imm12 << size);
-        } else if (decode_str_uimm_any_size(op, &size, &imm12,
-                                            &ls_rn, &ls_rt)
-                && classify_int_store(size, 0u, &ls_mnem, &rt_wx)) {
-            matched = true;
-            is_store = true;
-            ls_byte_imm = (int32_t)((uint32_t)imm12 << size);
-        } else if (decode_int_ldst_simm9(op, &size, &ls_mnem, &rt_wx,
-                                         &is_store, &ls_byte_imm,
-                                         &ls_rn, &ls_rt)) {
-            matched = true;
-            ls_unscaled = true;
-        } else if (decode_fp_ldr_str_uimm(op, &fp_is_load, &size,
-                                          &imm12, &ls_rn, &ls_rt)) {
-            matched = true;
-            ls_is_fp = true;
-            is_store = !fp_is_load;
-            ls_mnem = ls_mnemonic(true, fp_is_load, size);
-            ls_byte_imm = (int32_t)((uint32_t)imm12 << size);
-        } else if (decode_fp_ldr_str_simm9(op, &fp_is_load, &size,
-                                           &ls_byte_imm, &ls_rn,
-                                           &ls_rt)) {
-            matched = true;
-            ls_is_fp = true;
-            ls_unscaled = true;
-            is_store = !fp_is_load;
-            ls_mnem = ls_mnemonic(true, fp_is_load, size);
-        }
+        mem_access ls = { 0 };
+        bool plain = decode_mem_access(op, &ls) && ls.mode == MEM_OFFSET;
+        bool matched = plain && !ls.is_pair;
+        unsigned ls_rn = ls.rn, ls_rt = ls.rt;
+        const char *ls_mnem = ls.mnem;
+        bool is_store = ls.is_store;
+        bool ls_unscaled = ls.unscaled;
+        bool ls_is_fp = ls.is_fp;
+        int32_t ls_byte_imm = ls.byte_off;
         // A store whose data register is the ADD's Rd cannot fold:
         // the rewritten store would read the deleted sum. The test is
         // for integer stores only -- a SIMD&FP data register lives in
@@ -24823,29 +24688,18 @@ bool check_add_ldr_imm_offset(armlint_state *state,
             //
             // int32_t holds every intermediate: add_imm <= 0xFFF000 (24
             // bits) and ls_byte_imm is within [-256, 4095 * 8].
-            unsigned access_size = 1u << size;
             int32_t add_imm = (int32_t)state->addi_pending_imm;
             int32_t combined = add_imm + ls_byte_imm;
-            bool fits_scaled = combined >= 0
-                && (combined % (int32_t)access_size) == 0
-                && (combined / (int32_t)access_size) <= 4095;
-            bool fits_unscaled = combined >= -256 && combined <= 255;
-            if (fits_scaled || fits_unscaled) {
+            int form = mem_access_offset_form(&ls, combined);
+            if (form != 0) {
                 // Rt = 31 is WZR/XZR here (a zero store, or a load to
                 // the discard register), never SP.
-                char rt_buf[8];
-                if (ls_is_fp) {
-                    format_ls_rt(rt_buf, sizeof(rt_buf), true, size,
-                        ls_rt);
-                } else {
-                    format_reg(rt_buf, sizeof(rt_buf), rt_wx, ls_rt);
-                }
+                const char *rt_buf = ls.rt_buf;
                 // A sum that is negative or off the access-size grid
                 // has no unsigned-offset spelling and must render as
                 // the unscaled form; the input's own spelling has no
                 // say in it.
-                const char *new_mnem = fits_scaled
-                    ? ls_mnem : unscaled_mnem(ls_mnem);
+                const char *new_mnem = mem_access_mnem(&ls, form);
                 out->name = is_store
                     ? "ADD + STR foldable to immediate-offset STR"
                     : "ADD + LDR foldable to immediate-offset LDR";
@@ -24858,7 +24712,8 @@ bool check_add_ldr_imm_offset(armlint_state *state,
                 // MOV-from-SP alias with a zero-offset access, and now
                 // also through an unscaled offset that cancels the ADD.
                 char base_buf[8];
-                format_base_reg(base_buf, sizeof(base_buf), state->addi_pending_rn);
+                format_base_reg(base_buf, sizeof(base_buf),
+                                state->addi_pending_rn);
                 format_mem_off(out->detail, sizeof(out->detail),
                     "-> ", new_mnem, rt_buf, base_buf, combined);
                 finding_rewrite_tail(out);
@@ -24900,11 +24755,9 @@ bool check_add_ldr_imm_offset(armlint_state *state,
         //     which the single-access fold cannot express at all,
         //     since LDR/STR-uimm has no negative offset. The deleted
         //     ADD is the same saving; only the range test differs.
-        unsigned p_lg2, p_rn, p_rt, p_rt2;
-        int p_imm7;
-        bool p_is_load, p_is_fp, p_is_sw;
-        if (decode_pair_soff(op, &p_is_load, &p_is_fp, &p_is_sw,
-                             &p_lg2, &p_imm7, &p_rn, &p_rt, &p_rt2)
+        unsigned p_rn = ls.rn;
+        bool p_is_load = !ls.is_store;
+        if (plain && ls.is_pair
                 && p_rn == state->addi_pending_rd
                 && !offset_is_branch_target(state, offset)) {
             // A pair STORE whose data registers include the ADD's Rd
@@ -24914,33 +24767,21 @@ bool check_add_ldr_imm_offset(armlint_state *state,
             // integer pairs only -- the same split the single-access
             // fold makes. Rt = 31 in a pair is ZR, never SP, and the
             // ADD's Rd is never 31, so no ZR case slips through.
-            bool rt_aliases_rd = !p_is_fp
-                && (p_rt == state->addi_pending_rd
-                    || p_rt2 == state->addi_pending_rd);
+            bool rt_aliases_rd =
+                mem_access_data_is(&ls, state->addi_pending_rd);
             // imm7 is already scaled, so the combined offset's
             // alignment depends only on the ADD's byte immediate, and
             // the scaled total must fit signed 7 bits. add_imm <=
-            // 0xFFF000 and |p_imm7 * size| <= 1024, so int32_t holds
-            // every intermediate; combined is a multiple of
-            // access_size once the alignment test passes, which makes
-            // the division exact in both signs.
-            unsigned access_size = 1u << p_lg2;
+            // 0xFFF000 and the pair's own offset is within 1024, so
+            // int32_t holds every intermediate.
             int32_t add_imm = (int32_t)state->addi_pending_imm;
-            int32_t pair_byte_imm = p_imm7 * (int32_t)access_size;
+            int32_t pair_byte_imm = ls.byte_off;
             int32_t combined = add_imm + pair_byte_imm;
             if ((p_is_load || !rt_aliases_rd)
-                    && (add_imm & (int32_t)(access_size - 1u)) == 0
-                    && combined / (int32_t)access_size >= -64
-                    && combined / (int32_t)access_size <= 63) {
-                const char *mnem = pair_mnemonic(p_is_load, p_is_sw);
-                char rt_buf[8];
-                char rt2_buf[8];
+                    && mem_access_offset_form(&ls, combined) != 0) {
+                const char *mnem = ls.mnem;
                 char rts[20];
-                format_pair_rt(rt_buf, sizeof(rt_buf), p_is_fp, p_is_sw,
-                    p_lg2, p_rt);
-                format_pair_rt(rt2_buf, sizeof(rt2_buf), p_is_fp,
-                    p_is_sw, p_lg2, p_rt2);
-                snprintf(rts, sizeof(rts), "%s, %s", rt_buf, rt2_buf);
+                snprintf(rts, sizeof(rts), "%s, %s", ls.rt_buf, ls.rt2_buf);
 
                 out->name = p_is_load
                     ? "ADD + LDP foldable to immediate-offset LDP"
@@ -24950,7 +24791,8 @@ bool check_add_ldr_imm_offset(armlint_state *state,
                 clear_finding_strings(out);
 
                 char base_buf[8];
-                format_base_reg(base_buf, sizeof(base_buf), state->addi_pending_rn);
+                format_base_reg(base_buf, sizeof(base_buf),
+                                state->addi_pending_rn);
                 format_mem_off(out->detail, sizeof(out->detail),
                     "-> ", mnem, rts, base_buf, combined);
                 finding_rewrite_tail(out);
@@ -25023,113 +24865,17 @@ bool check_add_ldr_imm_offset(armlint_state *state,
 
 // === Multi-use ADD fold ===
 //
-// One member of the multi-use fold's use set. lg2size is the log2 of
-// the PER-REGISTER transfer size -- the unit both the unsigned-offset
-// imm12 and the pair's imm7 are scaled by. rt_aliases is true only
-// for an integer access naming the base among its data registers:
-// SIMD&FP data registers live in the other file and can never alias
-// an integer base.
-typedef struct {
-    int32_t byte_off;
-    unsigned lg2size;
-    bool is_load;
-    bool is_pair;
-    bool rt_aliases;
-} rebase_access;
-
-// True when `op` is an access based on `base` whose displacement is a
-// plain immediate -- one the multi-use fold could rewrite onto a
-// different base. Covers every such form: the integer and SIMD&FP
+// The multi-use fold's use set is the accesses whose displacement is a
+// plain immediate (mem_access's MEM_OFFSET): the integer and SIMD&FP
 // single accesses in both the unsigned-offset and the unscaled
-// spelling, and the signed-offset load/store pairs. The writeback
-// (pre- and post-index) and register-offset forms are absent by
-// design, not oversight: a writeback also updates the base, so
-// deleting the ADD would drop an observable update, and a
-// register-offset address is not a constant the ADD's immediate can
-// join. Whether the combined offset actually ENCODES is the caller's
-// question -- it depends on the ADD's immediate, which this does not
-// see.
-static bool decode_rebasable_access(uint32_t op, unsigned base,
-                                    rebase_access *out)
-{
-    unsigned size = 0, imm12 = 0, lg2 = 0, rn = 0, rt = 0, rt2 = 0;
-    const char *mnem;
-    char rt_wx;
-    bool is_store = false, is_load = false, is_fp = false, is_sw = false;
-    int32_t off = 0;
-    int imm7 = 0;
-
-    out->is_pair = false;
-    if (decode_int_load_uimm(op, &size, &mnem, &rt_wx, &imm12, &rn, &rt)) {
-        out->byte_off = (int32_t)((uint32_t)imm12 << size);
-        out->lg2size = size;
-        out->is_load = true;
-        out->rt_aliases = rt == base;
-    } else if (decode_str_uimm_any_size(op, &size, &imm12, &rn, &rt)) {
-        out->byte_off = (int32_t)((uint32_t)imm12 << size);
-        out->lg2size = size;
-        out->is_load = false;
-        out->rt_aliases = rt == base;
-    } else if (decode_int_ldst_simm9(op, &size, &mnem, &rt_wx, &is_store,
-                                     &off, &rn, &rt)) {
-        out->byte_off = off;
-        out->lg2size = size;
-        out->is_load = !is_store;
-        out->rt_aliases = rt == base;
-    } else if (decode_fp_ldr_str_uimm(op, &is_load, &lg2, &imm12, &rn,
-                                      &rt)) {
-        out->byte_off = (int32_t)((uint32_t)imm12 << lg2);
-        out->lg2size = lg2;
-        out->is_load = is_load;
-        out->rt_aliases = false;
-    } else if (decode_fp_ldr_str_simm9(op, &is_load, &lg2, &off,
-                                       &rn, &rt)) {
-        out->byte_off = off;
-        out->lg2size = lg2;
-        out->is_load = is_load;
-        out->rt_aliases = false;
-    } else if (decode_pair_soff(op, &is_load, &is_fp, &is_sw, &lg2,
-                                &imm7, &rn, &rt, &rt2)) {
-        out->byte_off = imm7 * (int32_t)(1u << lg2);
-        out->lg2size = lg2;
-        out->is_load = is_load;
-        out->is_pair = true;
-        out->rt_aliases = !is_fp && (rt == base || rt2 == base);
-    } else {
-        return false;
-    }
-    return rn == base;
-}
-
-// True when the rewritten access can carry `combined` -- the ADD's
-// immediate plus the access's own displacement. A single access takes
-// whichever of its two spellings fits, since the assembler picks
-// between them: unsigned-offset (non-negative, a multiple of the
-// transfer size, scaled value within imm12) or unscaled (a byte count
-// within imm9). The pair forms have no unsigned-offset spelling at
-// all -- imm7 is signed and scaled -- so there the sum must be a
-// multiple of the transfer size and fit signed 7 bits once scaled.
-//
-// int32_t holds every intermediate: the ADD's immediate is at most
-// 0xFFF000, and a displacement at most 4095 * 8 or -1024.
-static bool rebase_offset_encodable(const rebase_access *acc,
-                                    int32_t combined)
-{
-    int32_t unit = (int32_t)(1u << acc->lg2size);
-    if ((combined % unit) == 0) {
-        // Exact division in both signs once the alignment holds.
-        int32_t scaled = combined / unit;
-        if (acc->is_pair) {
-            return scaled >= -64 && scaled <= 63;
-        }
-        if (combined >= 0 && scaled <= 4095) {
-            return true;
-        }
-    } else if (acc->is_pair) {
-        return false;
-    }
-    return combined >= -256 && combined <= 255;
-}
+// spelling, and the signed-offset pairs. The writeback and
+// register-offset forms are absent by design, not oversight: a
+// writeback also updates the base, so deleting the ADD would drop an
+// observable update, and a register-offset address is not a constant
+// the ADD's immediate can join. Whether the combined offset ENCODES is
+// mem_access_offset_form's question: a single access takes whichever
+// of its two spellings fits, since the assembler picks between them,
+// and a pair has only its scaled signed seven bits.
 
 // True when `op` may write SP. The register-liveness scan cannot
 // answer this: arm64_gpr_num maps SP (like the zero register) to -1,
@@ -25338,25 +25084,27 @@ bool check_add_ldr_str_multi_fold(armlint_state *state,
         // makes the rewrite unsound or unprofitable.
         bool dead = false;
         bool give_up = false;
-        rebase_access acc;
+        mem_access acc;
 
-        if (decode_rebasable_access(op, state->mf_rd, &acc)) {
+        if (decode_mem_access(op, &acc) && acc.mode == MEM_OFFSET
+                && acc.rn == state->mf_rd) {
+            bool rt_aliases = mem_access_data_is(&acc, state->mf_rd);
             int32_t combined = (int32_t)state->mf_imm + acc.byte_off;
             if (state->mf_src_dead) {
                 // The register the rebase reads has already moved, so
                 // this use cannot follow it there.
                 give_up = true;
-            } else if (!rebase_offset_encodable(&acc, combined)) {
+            } else if (mem_access_offset_form(&acc, combined) == 0) {
                 // A use whose rewritten offset has no encoding. The
                 // ADD has to stay for it, so nothing is saved.
                 give_up = true;
-            } else if (!acc.is_load && acc.rt_aliases) {
+            } else if (acc.is_store && rt_aliases) {
                 // A store whose data register is the base: the
                 // rewritten store would read the deleted sum.
                 give_up = true;
             } else {
                 mf_record_use(state, insn, offset, combined);
-                if (acc.is_load && acc.rt_aliases) {
+                if (!acc.is_store && rt_aliases) {
                     // A load into the base overwrites it right here.
                     // (For a pair load naming it among the two
                     // destinations, the no-writeback form reads the
@@ -25703,41 +25451,23 @@ bool check_ldr_str_add_post_indexed(armlint_state *state,
     // (irregexp's backtrack pop is ldrsw + add); PRFM, whose Rt is a
     // prefetch operation and which has no post-indexed form, does not
     // decode as a load.
-    unsigned size, imm12, rn, rt;
-    unsigned rt2 = 0;
-    int pair_imm7 = 0;
-    bool opened = false;
-    bool is_load = false;
-    bool is_fp = false;
-    bool is_pair = false;
-    bool is_sw = false;
-    const char *ld_mnem = NULL;
-    char ld_wx = 'x';
-    if (decode_int_load_uimm(op, &size, &ld_mnem, &ld_wx, &imm12, &rn,
-                             &rt)
-            && imm12 == 0) {
-        opened = true;
-        is_load = true;
-    } else if (decode_str_uimm_any_size(op, &size, &imm12, &rn, &rt)
-            && imm12 == 0) {
-        opened = true;
-        is_load = false;
-    } else if (decode_fp_ldr_str_uimm(op, &is_load, &size, &imm12,
-                                      &rn, &rt)
-            && imm12 == 0) {
-        opened = true;
-        is_fp = true;
-    } else if (decode_pair_soff(op, &is_load, &is_fp, &is_sw, &size,
-                                &pair_imm7, &rn, &rt, &rt2)
-            && pair_imm7 == 0
-            && !(is_load && rt == rt2)) {
-        // A load pair with Rt == Rt2 is CONSTRAINED UNPREDICTABLE in
-        // both register files even without writeback, so never treat
-        // it as foldable; a store pair with a repeated source is fine
-        // (stp xzr, xzr is the common 16-byte zero store).
-        opened = true;
-        is_pair = true;
-    }
+    // A load pair with Rt == Rt2 is CONSTRAINED UNPREDICTABLE in both
+    // register files even without writeback, so never treat it as
+    // foldable; a store pair with a repeated source is fine (stp xzr,
+    // xzr is the common 16-byte zero store).
+    mem_access ma = { 0 };
+    bool opened = decode_mem_access(op, &ma) && ma.mode == MEM_OFFSET
+        && !ma.unscaled && ma.byte_off == 0
+        && !(ma.is_pair && !ma.is_store && ma.rt == ma.rt2);
+    unsigned size = ma.scale, rn = ma.rn, rt = ma.rt, rt2 = ma.rt2;
+    bool is_load = !ma.is_store;
+    bool is_fp = ma.is_fp;
+    bool is_pair = ma.is_pair;
+    bool is_sw = mem_access_is_ldpsw(&ma);
+    // An integer load names its own mnemonic and destination width.
+    bool int_load = opened && !is_pair && !is_fp && is_load;
+    const char *ld_mnem = int_load ? ma.mnem : NULL;
+    char ld_wx = int_load ? ma.rt_wx : 'x';
     if (opened) {
         state->lspi_pending = true;
         state->lspi_pending_is_load = is_load;
@@ -25802,48 +25532,30 @@ bool check_add_ldr_str_pre_indexed(armlint_state *state,
     // (1) Try to close: is this a zero-offset LDR/STR or
     // LDP/STP/LDPSW whose base matches the pending ADD self-update?
     if (state->lspr_pending) {
-        unsigned size, imm12, rn, rt;
-        unsigned rt2 = 0;
-        int pair_imm7 = 0;
-        bool matched = false;
-        bool is_load = false;
-        bool is_fp = false;
-        bool is_pair = false;
-        bool is_sw = false;
+        unsigned size, rn, rt;
+        // Every single access, integer or SIMD&FP, has a pre-indexed
+        // form, the sign-extending loads included. A load pair with
+        // Rt == Rt2 is CONSTRAINED UNPREDICTABLE even without
+        // writeback; never fold it. Store pairs with a repeated source
+        // are fine.
+        mem_access ma = { 0 };
+        bool matched = decode_mem_access(op, &ma) && ma.mode == MEM_OFFSET
+            && !ma.unscaled && ma.byte_off == 0
+            && ma.rn == state->lspr_pending_rd
+            && !(ma.is_pair && !ma.is_store && ma.rt == ma.rt2);
+        size = ma.scale;
+        rn = ma.rn;
+        rt = ma.rt;
+        unsigned rt2 = ma.rt2;
+        bool is_load = !ma.is_store;
+        bool is_fp = ma.is_fp;
+        bool is_pair = ma.is_pair;
+        bool is_sw = mem_access_is_ldpsw(&ma);
         // An integer load names its own mnemonic and destination
-        // width, so the sign-extending LDRSB/LDRSH/LDRSW, which have
-        // pre-indexed forms too, fold like the rest.
-        const char *ld_mnem = NULL;
-        char ld_wx = 'x';
-        if (decode_int_load_uimm(op, &size, &ld_mnem, &ld_wx, &imm12, &rn,
-                                 &rt)
-                && imm12 == 0
-                && rn == state->lspr_pending_rd) {
-            matched = true;
-            is_load = true;
-        } else if (decode_str_uimm_any_size(op, &size, &imm12, &rn, &rt)
-                && imm12 == 0
-                && rn == state->lspr_pending_rd) {
-            matched = true;
-            is_load = false;
-        } else if (decode_fp_ldr_str_uimm(op, &is_load, &size, &imm12,
-                                          &rn, &rt)
-                && imm12 == 0
-                && rn == state->lspr_pending_rd) {
-            // SIMD&FP access: every FP size has a pre-indexed form.
-            matched = true;
-            is_fp = true;
-        } else if (decode_pair_soff(op, &is_load, &is_fp, &is_sw, &size,
-                                    &pair_imm7, &rn, &rt, &rt2)
-                && pair_imm7 == 0
-                && rn == state->lspr_pending_rd
-                && !(is_load && rt == rt2)) {
-            // A load pair with Rt == Rt2 is CONSTRAINED UNPREDICTABLE
-            // even without writeback; never fold it. Store pairs with
-            // a repeated source are fine.
-            matched = true;
-            is_pair = true;
-        }
+        // width.
+        bool int_load = matched && !is_pair && !is_fp && is_load;
+        const char *ld_mnem = int_load ? ma.mnem : NULL;
+        char ld_wx = int_load ? ma.rt_wx : 'x';
         // Rt == Rn writeback is UNPREDICTABLE for loads and
         // CONSTRAINED UNPREDICTABLE for stores (same rule as
         // post-index); a pair extends the rule to its second data
@@ -26853,20 +26565,11 @@ bool check_load_narrow(armlint_state *state, const cs_insn *insn,
     // and through any other base that fault may be meant (a wasm heap
     // access at the guard page). A function's own frame has no such
     // edge.
-    unsigned size, imm12, l_rn, l_rt;
-    const char *l_mnem;
-    char rt_wx;
-    bool is_store;
-    int32_t l_off = 0;
-    bool load = false;
-    if (decode_int_load_uimm(op, &size, &l_mnem, &rt_wx, &imm12, &l_rn,
-                             &l_rt)) {
-        load = true;
-        l_off = (int32_t)(imm12 << size);
-    } else if (decode_int_ldst_simm9(op, &size, &l_mnem, &rt_wx, &is_store,
-                                     &l_off, &l_rn, &l_rt)) {
-        load = !is_store;
-    }
+    mem_access ma = { 0 };
+    bool load = decode_mem_access(op, &ma) && ma.mode == MEM_OFFSET
+        && !ma.is_pair && !ma.is_fp && !ma.is_store;
+    unsigned size = ma.scale, l_rn = ma.rn, l_rt = ma.rt;
+    int32_t l_off = ma.byte_off;
     // opc = 01 is the zero-extending load.
     if (load && ((op >> 22) & 0x3u) == 1u && size >= 1u && l_rt != 31
             && l_rn == 31) {
