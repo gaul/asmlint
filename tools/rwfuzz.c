@@ -1255,7 +1255,7 @@ static void plant_mem_shape(unsigned shape);
 // its slots past the first are no landing place for a branch -- unless
 // the plant says otherwise (mem_open), its accesses all through x28.
 // plant_mem_shape's shape 13 is its default.
-#define MEM_SHAPES 22u
+#define MEM_SHAPES 23u
 
 static bool mem_open;
 
@@ -1777,6 +1777,103 @@ static void plant_mem_shape(unsigned shape)
             push_text("%s%u, [x28, #%u]", st[j], t, off);
         }
         mostly_kill(t);
+        break;
+    }
+    case 22: {
+        // VIXL's MacroAssembler past the immediates: an offset of up to
+        // 16 MB either way built by a chain, the base that far from
+        // the buffer the other way. A single access indexes by the
+        // chain; a pair, with no register offset, has it added to the
+        // base first. The fold keeps a shifted ADD or SUB and gives
+        // the access the remainder -- which is now and then nothing,
+        // now and then just below 4096 (a SUB past the address), and
+        // now and then one no offset field holds.
+        unsigned lo = rr(4) == 0 ? rr(4096)
+            : rr(3) == 0 ? 4096u - 8u * (1u + rr(40))
+            : rr(8) == 0 ? 0u : 8u * rr(64);
+        int64_t off = (int64_t)((1u + rr(0xFE0u)) << 12 | lo);
+        if (rr(2) == 0) {
+            off = -off;
+        }
+        // The base: x28 + d - off, d inside the buffer.
+        int64_t q = (int64_t)(8u * rr(256)) - 1024 - off;
+        uint64_t qm = (uint64_t)(q < 0 ? -q : q);
+        const char *qop = q < 0 ? "sub" : "add";
+        unsigned src = 28;
+        if ((qm >> 12) != 0) {
+            push_text("%s x%u, x28, #%u, lsl #12", qop, b,
+                      (unsigned)(qm >> 12));
+            src = b;
+        }
+        if ((qm & 0xFFFu) != 0 || src == 28) {
+            push_text("%s x%u, x%u, #%u", qop, b, src,
+                      (unsigned)(qm & 0xFFFu));
+        }
+        bool pair = rr(2) == 0;
+        // The chain: the offset, or for a pair's SUB its negation; a
+        // single access now and then scales it.
+        static const struct { const char *ld, *st; char reg; unsigned s; }
+            ak[] = {
+            { "ldr", "str", 'x', 3 }, { "ldr", "str", 'w', 2 },
+            { "ldrh", "strh", 'w', 1 }, { "ldrsw", NULL, 'x', 2 },
+            { "ldrb", "strb", 'w', 0 }, { "ldr", "str", 'd', 3 },
+        };
+        unsigned j = rr(6);
+        bool subc = pair && rr(4) == 0;
+        bool scale = !pair && rr(3) == 0 && off % (1 << ak[j].s) == 0;
+        int64_t c = subc ? -off : scale ? off / (1 << ak[j].s) : off;
+        uint64_t u = (uint64_t)c;
+        if (c < 0) {
+            push_text("movn x%u, #0x%x", i, (unsigned)(~u & 0xFFFFu));
+            if (((u >> 16) & 0xFFFFu) != 0xFFFFu) {
+                push_text("movk x%u, #0x%x, lsl #16", i,
+                          (unsigned)((u >> 16) & 0xFFFFu));
+            }
+        } else {
+            push_chain(rr(2) == 0 ? 'x' : 'w', i, u);
+        }
+        if (!pair) {
+            bool st = !load && ak[j].st != NULL;
+            bool fp = ak[j].reg == 'd';
+            unsigned d = fp ? rr(8) : !st && rr(3) == 0 ? i
+                : reg_besides(i, i);
+            if (scale) {
+                push_text("%s %c%u, [x%u, x%u, lsl #%u]",
+                          st ? ak[j].st : ak[j].ld, ak[j].reg, d, b, i,
+                          ak[j].s);
+            } else {
+                push_text("%s %c%u, [x%u, x%u]", st ? ak[j].st : ak[j].ld,
+                          ak[j].reg, d, b, i);
+            }
+        } else {
+            static const struct { const char *ld, *st; char reg; int s; }
+                pk[] = {
+                { "ldp", "stp", 'x', 8 }, { "ldp", "stp", 'w', 4 },
+                { "ldpsw", NULL, 'x', 4 }, { "ldp", "stp", 'd', 8 },
+                { "ldp", "stp", 'q', 16 },
+            };
+            unsigned n = rr(5);
+            bool st = !load && pk[n].st != NULL;
+            bool fp = pk[n].reg == 'd' || pk[n].reg == 'q';
+            if (subc) {
+                push_text("sub x%u, x%u, x%u", i, b, i);
+            } else if (rr(3) == 0) {
+                push_text("add x%u, x%u, x%u", i, i, b);
+            } else {
+                push_text("add x%u, x%u, x%u", i, b, i);
+            }
+            // A store's data now and then the address itself, which
+            // the fold must refuse; a load's now and then its base.
+            unsigned d1 = fp ? rr(8) : rr(st ? 8 : 3) == 0 ? i
+                : reg_besides(i, i);
+            unsigned d2 = fp ? (d1 + 1u + rr(7)) % 8u
+                : reg_besides(i, d1);
+            int imm = rr(3) == 0 ? pk[n].s * ((int)rr(16) - 8) : 0;
+            push_text("%s %c%u, %c%u, [x%u, #%d]",
+                      st ? pk[n].st : pk[n].ld, pk[n].reg, d1,
+                      pk[n].reg, d2, i, imm);
+        }
+        mostly_kill(i);
         break;
     }
     default: {
@@ -4996,17 +5093,17 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 127, 137, 50, 50, 171, 50, 50, 50, 50, 50, 130, 56,
-    // mem 0..21
-    54, 200, 200, 70, 80, 76, 200, 50, 65, 157, 66, 136,
-    200, 87, 50, 50, 54, 71, 62, 200, 68, 58,
+    50, 126, 142, 50, 50, 174, 50, 50, 50, 50, 50, 130, 57,
+    // mem 0..22
+    52, 200, 200, 57, 79, 50, 200, 50, 64, 155, 66, 136,
+    200, 83, 50, 50, 53, 73, 61, 200, 66, 57, 184,
     // arith 0..41
-    200, 200, 124, 124, 200, 177, 151, 59, 85, 200, 200, 200,
-    123, 200, 50, 200, 200, 132, 200, 200, 181, 200, 147, 50,
-    134, 50, 121, 50, 53, 162, 52, 50, 126, 50, 68, 62,
-    65, 50, 50, 55, 138, 50,
+    200, 200, 122, 123, 200, 175, 149, 58, 82, 200, 200, 200,
+    124, 200, 50, 200, 200, 134, 200, 199, 171, 200, 153, 50,
+    137, 50, 101, 50, 53, 160, 51, 50, 126, 50, 66, 62,
+    65, 50, 50, 55, 135, 50,
     // fp 0..11
-    74, 90, 50, 63, 55, 55, 152, 77, 50, 50, 57, 106,
+    76, 90, 50, 59, 55, 55, 151, 76, 50, 50, 57, 109,
     // lse 0..2
     50, 50, 50,
     // frame 0..5

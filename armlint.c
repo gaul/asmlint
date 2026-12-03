@@ -1197,6 +1197,23 @@ struct armlint_state {
     char ixo_shift_disasm[ARMLINT_FINDING_LINE_LEN];
     char ixo_add_disasm[ARMLINT_FINDING_LINE_LEN];
 
+    // A MOV chain added to a base in the chain's own register, awaiting
+    // the LDP/STP through it (check_mov_add_pair_split). map_off is the
+    // signed offset the ADD/SUB applies to map_base (31 is SP);
+    // map_finding holds the window and the chain's and ADD's lines.
+    // map_fb is the two-ADD split of the chain and ADD alone, which
+    // check_mov_add_sub_split leaves here when the pair fold may take
+    // the sequence: the downgrade if the register's death is not proven.
+    bool map_active;
+    size_t map_offset;
+    unsigned map_rd;
+    unsigned map_base;
+    int64_t map_off;
+    armlint_finding map_finding;
+    bool map_fb_valid;
+    size_t map_fb_offset;
+    armlint_finding map_fb;
+
     // Pending unsigned-offset load awaiting an adjacent in-place
     // sign-extend (SXTB/SXTH/SXTW) of the loaded register -- the pair
     // folds to the matching sign-extending load LDRSB/LDRSH/LDRSW.
@@ -2707,6 +2724,8 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     state->ext_pending = false;
     state->sxl_pending = false;
     state->ixo_stage = 0;
+    state->map_active = false;
+    state->map_fb_valid = false;
     state->cpy_active = false;
     state->lfm_active = false;
     state->fst_active = false;
@@ -12630,10 +12649,94 @@ bool check_mov_add_sub_imm_fold(armlint_state *state, const cs_insn *insn,
     return defer_dead_mov(state, out, state->mov_rd);
 }
 
+// check_mov_add_pair_split's arithmetic: an LDP/STP (signed offset, no
+// writeback) through RD, which holds a base plus OFF, as one shifted
+// ADD/SUB immediate and a pair offset. The total offset rounds to a
+// multiple of 4096 either way; the remainder must be a multiple of the
+// pair's scale within its signed seven bits. A GPR store of RD itself
+// stores the address, which the rewrite changes.
+struct pair_split {
+    bool sub;           // SUB #hi, LSL #12 rather than ADD
+    unsigned hi;
+    int lo;             // the pair's new byte offset
+    bool load;
+    bool loads_rd;      // a GPR load into RD: it dies at the pair
+    const char *mnem;
+    char rc;            // w, x, s, d or q
+    unsigned rt, rt2;
+};
+
+static bool mov_add_pair_plan(int64_t off, unsigned rd, uint32_t op,
+                              struct pair_split *ps)
+{
+    if ((op & 0x3B800000u) != 0x29000000u
+            || ((op >> 5) & 0x1Fu) != rd) {
+        return false;
+    }
+    unsigned opc = op >> 30;
+    bool v = ((op >> 26) & 1u) != 0;
+    bool load = ((op >> 22) & 1u) != 0;
+    unsigned rt = op & 0x1Fu;
+    unsigned rt2 = (op >> 10) & 0x1Fu;
+    int scale;
+    ps->mnem = load ? "ldp" : "stp";
+    if (v) {
+        if (opc == 3u) {
+            return false;
+        }
+        scale = 4 << opc;
+        ps->rc = "sdq"[opc];
+        ps->loads_rd = false;
+    } else {
+        if (opc == 3u || (opc == 1u && !load)) {
+            return false;       // unallocated; STGP
+        }
+        scale = opc == 2u ? 8 : 4;
+        ps->rc = opc == 0u ? 'w' : 'x';
+        if (opc == 1u) {
+            ps->mnem = "ldpsw";
+        }
+        if (!load && (rt == rd || rt2 == rd)) {
+            return false;
+        }
+        if (load && rt == rt2) {
+            return false;       // unpredictable
+        }
+        ps->loads_rd = load && (rt == rd || rt2 == rd);
+    }
+    int imm7 = (int)((op >> 15) & 0x7Fu);
+    if (imm7 >= 64) {
+        imm7 -= 128;
+    }
+    if (off <= -0x1000000 || off >= 0x1000000) {
+        return false;
+    }
+    int64_t total = off + (int64_t)imm7 * scale;
+    int64_t fl = total >= 0 ? total >> 12 : -((-total + 4095) >> 12);
+    bool found = false;
+    for (int64_t h = fl; h <= fl + 1; h++) {
+        int64_t lo = total - h * 4096;
+        if (h == 0 || h < -0xFFF || h > 0xFFF || lo % scale != 0
+                || lo < -64 * scale || lo > 63 * scale) {
+            continue;
+        }
+        if (found && (lo < 0 ? -lo : lo) >= (ps->lo < 0 ? -ps->lo : ps->lo)) {
+            continue;
+        }
+        found = true;
+        ps->sub = h < 0;
+        ps->hi = (unsigned)(h < 0 ? -h : h);
+        ps->lo = (int)lo;
+    }
+    ps->load = load;
+    ps->rt = rt;
+    ps->rt2 = rt2;
+    return found;
+}
+
 bool check_mov_add_sub_split(armlint_state *state, const cs_insn *insn,
                              size_t offset, armlint_finding *out)
 {
-    (void)offset;
     if (insn->size != 4 || !state->mov_active
             || state->mov_insn_count < 2) {
         return false;
@@ -12753,6 +12856,22 @@ bool check_mov_add_sub_split(armlint_state *state, const cs_insn *insn,
     // emits now when the ADD/SUB overwrites the constant register, and
     // otherwise once a later instruction proves that register dead.
     if (rd == state->mov_rd) {
+        // An LDP/STP through the sum, next, takes the low part as its
+        // own offset: check_mov_add_pair_split reports the shorter
+        // rewrite, and this one only if that register's death is not
+        // proven.
+        struct pair_split ps;
+        int64_t off = is_sub != crossed ? -(int64_t)mag : (int64_t)mag;
+        if (sf && state->buf != NULL && offset + 8u <= state->buf_len
+                && state->mov_insn_count <= ARMLINT_FINDING_LINES - 2u
+                && mov_add_pair_plan(off, rd,
+                                     buf_word_at(state->buf, offset + 4u),
+                                     &ps)) {
+            state->map_fb = *out;
+            state->map_fb_valid = true;
+            state->map_fb_offset = offset;
+            return false;
+        }
         return true;
     }
     return defer_dead_mov(state, out, state->mov_rd);
@@ -22940,28 +23059,52 @@ bool check_mov_reg_offset_split(armlint_state *state, const cs_insn *insn,
     if (mov_chain_reported(state)) {
         return false;
     }
-    // The byte offset: non-negative (a negative X chain is a MOVN of
-    // one link) and within what one shifted ADD can reach above the
-    // access's own range.
-    uint64_t v = state->mov_value;
+    // The byte offset, within what one shifted ADD or SUB reaches
+    // beyond the access's own range. A W chain's value is
+    // zero-extended, so only an X chain is negative.
+    int64_t v = (int64_t)state->mov_value;
     unsigned shift = s ? size : 0u;
-    if (v >= ((uint64_t)1 << (24u - shift))) {
+    if (v <= -0x1000000 || v >= 0x1000000) {
         return false;
     }
-    uint64_t byte_off = v << shift;
-    unsigned asize = 1u << size;
-    if (byte_off <= 32760u && (byte_off % asize) == 0) {
+    int64_t byte_off = v * (int64_t)(1u << shift);
+    if (byte_off <= -0x1000000 || byte_off >= 0x1000000) {
+        return false;
+    }
+    int64_t asize = (int64_t)1 << size;
+    if (byte_off >= -256
+            && (byte_off <= 255
+                || (byte_off <= 32760 && (byte_off % asize) == 0))) {
         return false;   // the sibling fold's one immediate
     }
-    uint64_t hi = byte_off >> 12;
-    uint64_t lo = byte_off & 0xFFFu;
-    if (hi == 0 || hi > 0xFFFu) {
-        return false;
+    bool sub = byte_off < 0;
+    uint64_t hi;
+    int64_t lo;
+    if (!sub) {
+        hi = (uint64_t)byte_off >> 12;
+        lo = byte_off & 0xFFF;
+        if (hi == 0 || ((lo % asize) != 0 && lo > 255)) {
+            return false;
+        }
+    } else {
+        // Subtract past the address and reach back up with a scaled
+        // offset, or subtract short of it and reach down with an
+        // unscaled one.
+        uint64_t mag = (uint64_t)-byte_off;
+        hi = (mag + 0xFFFu) >> 12;
+        lo = (int64_t)(hi << 12) - (int64_t)mag;
+        if (hi > 0xFFFu || (lo % asize) != 0) {
+            uint64_t hi2 = mag >> 12;
+            int64_t lo2 = -(int64_t)(mag & 0xFFFu);
+            if (hi2 != 0 && lo2 >= -256) {
+                hi = hi2;
+                lo = lo2;
+            } else if (hi > 0xFFFu || lo > 255) {
+                return false;
+            }
+        }
     }
-    bool scaled = (lo % asize) == 0;
-    if (!scaled && lo > 255u) {
-        return false;
-    }
+    bool scaled = lo >= 0 && (lo % asize) == 0;
     const char *new_mnem = scaled ? mnem : unscaled_mnem(mnem);
 
     char base_buf[8];
@@ -22974,19 +23117,23 @@ bool check_mov_reg_offset_split(armlint_state *state, const cs_insn *insn,
     format_reg(rt_buf, sizeof(rt_buf), rt_wx, rt);
     unsigned rc = state->mov_rd;
 
-    out->name = "MOV chain + register-offset LDR/STR foldable to ADD + "
-                "immediate offset";
+    out->name = sub
+        ? "MOV chain + register-offset LDR/STR foldable to SUB + "
+          "immediate offset"
+        : "MOV chain + register-offset LDR/STR foldable to ADD + "
+          "immediate offset";
     out->start_offset = state->mov_start_offset;
     out->insn_count = state->mov_insn_count + 1;
     clear_finding_strings(out);
+    int n = snprintf(out->detail, sizeof(out->detail),
+        "-> %s x%u, %s, #0x%" PRIx64 ", lsl #12 ; %s %s, [x%u",
+        sub ? "sub" : "add", rc, base_buf, hi, new_mnem, rt_buf, rc);
     if (lo == 0) {
-        snprintf(out->detail, sizeof(out->detail),
-            "-> add x%u, %s, #0x%" PRIx64 ", lsl #12 ; %s %s, [x%u]",
-            rc, base_buf, hi, new_mnem, rt_buf, rc);
+        snprintf(out->detail + n, sizeof(out->detail) - (size_t)n, "]");
     } else {
-        snprintf(out->detail, sizeof(out->detail),
-            "-> add x%u, %s, #0x%" PRIx64 ", lsl #12 ; %s %s, [x%u, #0x%"
-            PRIx64 "]", rc, base_buf, hi, new_mnem, rt_buf, rc, lo);
+        snprintf(out->detail + n, sizeof(out->detail) - (size_t)n,
+            ", #%s0x%" PRIx64 "]", lo < 0 ? "-" : "",
+            (uint64_t)(lo < 0 ? -lo : lo));
     }
     finding_rewrite_tail(out);
 
@@ -23019,6 +23166,159 @@ bool check_mov_reg_offset_split(armlint_state *state, const cs_insn *insn,
         return true;
     }
     return defer_dead_mov(state, out, rc);
+}
+
+// === MOV chain + ADD + LDP/STP -> ADD (shifted) + immediate-offset pair ===
+//
+// A pair has no register-offset form, so an offset beyond its signed
+// seven bits is added to the base first -- by VIXL's MacroAssembler in
+// the scratch register that held the constant:
+//   mov  x16, #0x8
+//   movk x16, #0x1, lsl #16     ->  add x16, x2, #0x10, lsl #12
+//   add  x16, x2, x16               ldp x0, x1, [x16, #0x8]
+//   ldp  x0, x1, [x16]
+// The high part stays in an ADD or SUB and the pair takes the rest.
+// The register then holds a different address, so it must be dead
+// after the pair, or a register the pair loads. A constant one ADD/SUB
+// immediate encodes is check_mov_add_sub_imm_fold's, whose rewrite is
+// as short.
+bool check_mov_add_pair_split(armlint_state *state, const cs_insn *insn,
+                              size_t offset, armlint_finding *out)
+{
+    if (insn->size != 4) {
+        state->map_active = false;
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+    bool was_active = state->map_active && state->map_offset + 4u == offset;
+    state->map_active = false;
+    if (was_active) {
+        bool have_fb = state->map_fb_valid
+            && state->map_fb_offset + 4u == offset;
+        state->map_fb_valid = false;
+        struct pair_split ps;
+        unsigned rd = state->map_rd;
+        if (!mov_add_pair_plan(state->map_off, rd, op, &ps)) {
+            // The two-ADD split stood aside on the same plan.
+            if (have_fb) {
+                *out = state->map_fb;
+                return true;
+            }
+            return false;
+        }
+        *out = state->map_finding;
+        out->name = "MOV + ADD + LDP/STP foldable to ADD/SUB + "
+                    "immediate-offset LDP/STP";
+        out->insn_count++;
+        char base_buf[8];
+        if (state->map_base == 31) {
+            snprintf(base_buf, sizeof(base_buf), "sp");
+        } else {
+            snprintf(base_buf, sizeof(base_buf), "x%u", state->map_base);
+        }
+        char r1[8], r2[8];
+        if (ps.rc == 'w' || ps.rc == 'x') {
+            format_reg(r1, sizeof(r1), ps.rc, ps.rt);
+            format_reg(r2, sizeof(r2), ps.rc, ps.rt2);
+        } else {
+            snprintf(r1, sizeof(r1), "%c%u", ps.rc, ps.rt);
+            snprintf(r2, sizeof(r2), "%c%u", ps.rc, ps.rt2);
+        }
+        int n = snprintf(out->detail, sizeof(out->detail),
+            "-> %s x%u, %s, #0x%x, lsl #12 ; %s %s, %s, [x%u",
+            ps.sub ? "sub" : "add", rd, base_buf, ps.hi,
+            ps.mnem, r1, r2, rd);
+        if (ps.lo == 0) {
+            snprintf(out->detail + n, sizeof(out->detail) - (size_t)n, "]");
+        } else {
+            snprintf(out->detail + n, sizeof(out->detail) - (size_t)n,
+                ", #%s0x%x]", ps.lo < 0 ? "-" : "",
+                (unsigned)(ps.lo < 0 ? -ps.lo : ps.lo));
+        }
+        finding_rewrite_tail(out);
+        snprintf(out->lines[out->insn_count - 1u],
+            sizeof(out->lines[0]), "%s %s", insn->mnemonic, insn->op_str);
+        if (ps.loads_rd) {
+            return true;
+        }
+        defer_dead_mov(state, out, rd);
+        if (have_fb) {
+            state->pending_mz[state->pending_mz_last].has_fallback = true;
+            state->pending_mz[state->pending_mz_last].fallback =
+                state->map_fb;
+        }
+        return false;
+    }
+
+    // The ADD/SUB of the chain into the chain's own register: the
+    // 64-bit plain shifted-register form, or the extended form (UXTX,
+    // no shift) that an SP base takes.
+    if (!state->mov_active || state->mov_insn_count < 1
+            || state->mov_insn_count > ARMLINT_FINDING_LINES - 2u
+            || (state->mov_insn_count > 1 && mov_chain_reported(state))) {
+        return false;
+    }
+    unsigned rc = state->mov_rd;
+    unsigned rd = op & 0x1Fu;
+    unsigned rn = (op >> 5) & 0x1Fu;
+    unsigned rm = (op >> 16) & 0x1Fu;
+    bool is_sub = ((op >> 30) & 1u) != 0;
+    unsigned base;
+    if ((op & 0xBFE0FC00u) == 0x8B000000u) {
+        if (rm == rc) {
+            base = rn;
+        } else if (rn == rc && !is_sub) {
+            base = rm;
+        } else {
+            return false;
+        }
+        if (base == 31) {
+            return false;       // ZR: a copy of the constant
+        }
+    } else if ((op & 0xBFE0FC00u) == 0x8B206000u && rn == 31 && rm == rc) {
+        base = 31;
+    } else {
+        return false;
+    }
+    if (rd != rc || base == rc) {
+        return false;
+    }
+    int64_t v = (int64_t)state->mov_value;
+    if (v <= -0x1000000 || v >= 0x1000000) {
+        return false;
+    }
+    int64_t off = is_sub ? -v : v;
+    uint64_t mag = (uint64_t)(off < 0 ? -off : off);
+    if ((mag >> 12) == 0 || (mag & 0xFFFu) == 0) {
+        return false;           // one ADD/SUB immediate
+    }
+    state->map_active = true;
+    state->map_offset = offset;
+    state->map_rd = rd;
+    state->map_base = base;
+    state->map_off = off;
+    armlint_finding *f = &state->map_finding;
+    f->start_offset = state->mov_start_offset;
+    f->insn_count = state->mov_insn_count + 1;
+    clear_finding_strings(f);
+    char w_or_x = state->mov_is_64bit ? 'x' : 'w';
+    for (unsigned i = 0; i < state->mov_insn_count; i++) {
+        const mov_entry *e = &state->mov_entries[i];
+        const char *mov_mnem = e->opc == 2 ? "movz"
+                          : (e->opc == 0 ? "movn" : "movk");
+        unsigned mshift = (unsigned)e->shift_div_16 * 16u;
+        if (mshift == 0) {
+            snprintf(f->lines[i], sizeof(f->lines[i]),
+                "%s %c%u, #0x%x", mov_mnem, w_or_x, rc, e->imm16);
+        } else {
+            snprintf(f->lines[i], sizeof(f->lines[i]),
+                "%s %c%u, #0x%x, lsl #%u",
+                mov_mnem, w_or_x, rc, e->imm16, mshift);
+        }
+    }
+    snprintf(f->lines[state->mov_insn_count], sizeof(f->lines[0]),
+        "%s %s", insn->mnemonic, insn->op_str);
+    return false;
 }
 
 // === Immediate-misfit audit (-a imm) and constant audit (-a const) ===
@@ -27041,6 +27341,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_mov_zero_to_xzr,
     check_mov_reg_offset_fold,
     check_mov_reg_offset_split,
+    check_mov_add_pair_split,
     check_imm_misfit_audit,
     check_const_audit,
     check_movz_movk_bitmask,

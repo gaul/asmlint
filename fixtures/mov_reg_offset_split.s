@@ -71,3 +71,26 @@ _main:
     ldr     x10, [x1, x9]
     mov     x9, #0
     ret
+
+    // The SUB arm (VIXL's MacroAssembler, runtimes/vixl work item 9):
+    // 11) A negative offset a multiple of 4096.
+    mov     x16, #0xffffffffffff1000
+    movk    x16, #0xff00, lsl #16
+    ldr     x0, [x1, x16]       // -> sub x16, x1, #0xfff, lsl #12 ; ldr x0, [x16]
+    mov     x16, #0
+    // 12) Past the address and back up with a scaled offset.
+    mov     x16, #0xfffffffffffffff8
+    movk    x16, #0xfffe, lsl #16
+    str     x0, [x1, x16]       // -> sub x16, x1, #0x11, lsl #12 ; str x0, [x16, #0xff8]
+    mov     x16, #0
+    // 13) Short of it and down with an unscaled one.
+    mov     x16, #0xfffffffffffffffd
+    movk    x16, #0xfffe, lsl #16
+    ldr     x0, [x1, x16]       // -> sub x16, x1, #0x10, lsl #12 ; ldur x0, [x16, #-0x3]
+    mov     x16, #0
+    // 14) Negative: no remainder fits either way.
+    mov     x16, #0xfffffffffffff7ff
+    movk    x16, #0xfffe, lsl #16
+    ldr     x0, [x1, x16]
+    mov     x16, #0
+    ret

@@ -11094,6 +11094,174 @@ static void test_mov_reg_offset_split(void)
     }
 }
 
+// check_mov_reg_offset_split's SUB arm and check_mov_add_pair_split,
+// from VIXL's MacroAssembler (runtimes/vixl work item 9): a negative
+// offset beyond the immediates, and a pair's offset added to the base
+// first. The third table is the two-ADD split that stands aside for
+// the pair fold and returns where it is not proven.
+static void test_mov_offset_split_sub_pair(void)
+{
+    static const struct split_case {
+        uint32_t words[8];
+        unsigned n;
+        int expect;
+        const char *detail;
+    } sub_cases[] = {
+        // movn x16, #0xefff; movk x16, #0xff00, lsl #16; ldr x0, [x1, x16]; mov x16, #0xd1ed; ret
+        { { 0x929DFFF0u, 0xF2BFE010u, 0xF8706820u, 0xD29A3DB0u, 0xD65F03C0u },
+          5, 1, "-> sub x16, x1, #0xfff, lsl #12 ; ldr x0, [x16]" },
+        // Past the address and back up with a scaled offset.
+        // movn x16, #0x7; movk x16, #0xfffe, lsl #16; ldr x0, [x1, x16]; mov x16, #0xd1ed; ret
+        { { 0x928000F0u, 0xF2BFFFD0u, 0xF8706820u, 0xD29A3DB0u, 0xD65F03C0u },
+          5, 1, "-> sub x16, x1, #0x11, lsl #12 ; ldr x0, [x16, #0xff8]" },
+        // A remainder the access size does not divide: short of it, unscaled.
+        // movn x16, #0x2; movk x16, #0xfffe, lsl #16; ldr x0, [x1, x16]; mov x16, #0xd1ed; ret
+        { { 0x92800050u, 0xF2BFFFD0u, 0xF8706820u, 0xD29A3DB0u, 0xD65F03C0u },
+          5, 1, "-> sub x16, x1, #0x10, lsl #12 ; ldur x0, [x16, #-0x3]" },
+        // movn x16, #0xf00; movk x16, #0xfffe, lsl #16; ldrb w0, [x1, x16]; mov x16, #0xd1ed; ret
+        { { 0x9281E010u, 0xF2BFFFD0u, 0x38706820u, 0xD29A3DB0u, 0xD65F03C0u },
+          5, 1, "-> sub x16, x1, #0x11, lsl #12 ; ldrb w0, [x16, #0xff]" },
+        // A store through SP; the load writing the constant register.
+        // movn x16, #0xf; movk x16, #0xfffd, lsl #16; str x1, [sp, x16]; mov x16, #0xd1ed; ret
+        { { 0x928001F0u, 0xF2BFFFB0u, 0xF8306BE1u, 0xD29A3DB0u, 0xD65F03C0u },
+          5, 1, "-> sub x16, sp, #0x21, lsl #12 ; str x1, [x16, #0xff0]" },
+        // movn x16, #0xefff; movk x16, #0xff00, lsl #16; ldr x16, [x1, x16]; ret
+        { { 0x929DFFF0u, 0xF2BFE010u, 0xF8706830u, 0xD65F03C0u },
+          4, 1, "-> sub x16, x1, #0xfff, lsl #12 ; ldr x16, [x16]" },
+        // A scaled index: -0x12001 << 3.
+        // movn x16, #0x2000; movk x16, #0xfffe, lsl #16; ldr x0, [x1, x16, lsl #3]; mov x16, #0xd1ed; ret
+        { { 0x92840010u, 0xF2BFFFD0u, 0xF8707820u, 0xD29A3DB0u, 0xD65F03C0u },
+          5, 1, "-> sub x16, x1, #0x91, lsl #12 ; ldr x0, [x16, #0xff8]" },
+        // The largest SUB, reached only from short of the address.
+        // movn x16, #0xf004; movk x16, #0xff00, lsl #16; ldr x0, [x1, x16]; mov x16, #0xd1ed; ret
+        { { 0x929E0090u, 0xF2BFE010u, 0xF8706820u, 0xD29A3DB0u, 0xD65F03C0u },
+          5, 1, "-> sub x16, x1, #0xfff, lsl #12 ; ldur x0, [x16, #-0x5]" },
+        // Negatives: no remainder fits either way; beyond one SUB (twice); the constant register read afterwards; a W chain is a large positive index.
+        // movn x16, #0x800; movk x16, #0xfffe, lsl #16; ldr x0, [x1, x16]; mov x16, #0xd1ed; ret
+        { { 0x92810010u, 0xF2BFFFD0u, 0xF8706820u, 0xD29A3DB0u, 0xD65F03C0u },
+          5, 0, NULL },
+        // movn x16, #0xf800; movk x16, #0xff00, lsl #16; ldr x0, [x1, x16]; mov x16, #0xd1ed; ret
+        { { 0x929F0010u, 0xF2BFE010u, 0xF8706820u, 0xD29A3DB0u, 0xD65F03C0u },
+          5, 0, NULL },
+        // movn x16, #0x7; movk x16, #0xfeff, lsl #16; ldr x0, [x1, x16]; mov x16, #0xd1ed; ret
+        { { 0x928000F0u, 0xF2BFDFF0u, 0xF8706820u, 0xD29A3DB0u, 0xD65F03C0u },
+          5, 0, NULL },
+        // movn x16, #0xefff; movk x16, #0xff00, lsl #16; ldr x0, [x1, x16]; str x16, [x1]; ret
+        { { 0x929DFFF0u, 0xF2BFE010u, 0xF8706820u, 0xF9000030u, 0xD65F03C0u },
+          5, 0, NULL },
+        // movn w16, #0xefff; movk w16, #0xff00, lsl #16; ldr x0, [x1, x16]; mov x16, #0xd1ed; ret
+        { { 0x129DFFF0u, 0x72BFE010u, 0xF8706820u, 0xD29A3DB0u, 0xD65F03C0u },
+          5, 0, NULL },
+    }, pair_cases[] = {
+        // movz x16, #0x8; movk x16, #0x1, lsl #16; add x16, x2, x16; ldp x0, x1, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2800110u, 0xF2A00030u, 0x8B100050u, 0xA9400600u, 0xD29A3DB0u, 0xD65F03C0u },
+          6, 1, "-> add x16, x2, #0x10, lsl #12 ; ldp x0, x1, [x16, #0x8]" },
+        // One link: three instructions to two.
+        // mov x16, #0x8008; add x16, x2, x16; ldp x0, x1, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2900110u, 0x8B100050u, 0xA9400600u, 0xD29A3DB0u, 0xD65F03C0u },
+          5, 1, "-> add x16, x2, #0x8, lsl #12 ; ldp x0, x1, [x16, #0x8]" },
+        // The pair loads the register: emitted at once.
+        // movz x16, #0x8; movk x16, #0x1, lsl #16; add x16, x2, x16; ldp x16, x17, [x16]; ret
+        { { 0xD2800110u, 0xF2A00030u, 0x8B100050u, 0xA9404610u, 0xD65F03C0u },
+          5, 1, "-> add x16, x2, #0x10, lsl #12 ; ldp x16, x17, [x16, #0x8]" },
+        // An SP base (the extended form), a store, the pair's own offset.
+        // movz x16, #0x10; movk x16, #0x1, lsl #16; add x16, sp, x16; stp x0, x1, [x16, #16]; mov x16, #0xd1ed; ret
+        { { 0xD2800210u, 0xF2A00030u, 0x8B3063F0u, 0xA9010600u, 0xD29A3DB0u, 0xD65F03C0u },
+          6, 1, "-> add x16, sp, #0x10, lsl #12 ; stp x0, x1, [x16, #0x20]" },
+        // A negative constant, and a SUB of a positive one.
+        // movn x16, #0x7; movk x16, #0xfffe, lsl #16; add x16, x2, x16; ldp x0, x1, [x16]; mov x16, #0xd1ed; ret
+        { { 0x928000F0u, 0xF2BFFFD0u, 0x8B100050u, 0xA9400600u, 0xD29A3DB0u, 0xD65F03C0u },
+          6, 1, "-> sub x16, x2, #0x10, lsl #12 ; ldp x0, x1, [x16, #-0x8]" },
+        // movz x16, #0x8; movk x16, #0x1, lsl #16; sub x16, x2, x16; ldp x0, x1, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2800110u, 0xF2A00030u, 0xCB100050u, 0xA9400600u, 0xD29A3DB0u, 0xD65F03C0u },
+          6, 1, "-> sub x16, x2, #0x10, lsl #12 ; ldp x0, x1, [x16, #-0x8]" },
+        // Rounding up: 0xff00 is 0x100 below 0x10000.
+        // mov x16, #0xff00; add x16, x2, x16; ldp x0, x1, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD29FE010u, 0x8B100050u, 0xA9400600u, 0xD29A3DB0u, 0xD65F03C0u },
+          5, 1, "-> add x16, x2, #0x10, lsl #12 ; ldp x0, x1, [x16, #-0x100]" },
+        // The commuted ADD; Q, D, W and LDPSW pairs.
+        // movz x16, #0x20; movk x16, #0x1, lsl #16; add x16, x16, x2; ldp q0, q1, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2800410u, 0xF2A00030u, 0x8B020210u, 0xAD400600u, 0xD29A3DB0u, 0xD65F03C0u },
+          6, 1, "-> add x16, x2, #0x10, lsl #12 ; ldp q0, q1, [x16, #0x20]" },
+        // movz x16, #0x8; movk x16, #0x1, lsl #16; add x16, x2, x16; stp d0, d1, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2800110u, 0xF2A00030u, 0x8B100050u, 0x6D000600u, 0xD29A3DB0u, 0xD65F03C0u },
+          6, 1, "-> add x16, x2, #0x10, lsl #12 ; stp d0, d1, [x16, #0x8]" },
+        // movz x16, #0x4; movk x16, #0x1, lsl #16; add x16, x2, x16; ldp w0, w1, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2800090u, 0xF2A00030u, 0x8B100050u, 0x29400600u, 0xD29A3DB0u, 0xD65F03C0u },
+          6, 1, "-> add x16, x2, #0x10, lsl #12 ; ldp w0, w1, [x16, #0x4]" },
+        // movz x16, #0x4; movk x16, #0x1, lsl #16; add x16, x2, x16; ldpsw x0, x1, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2800090u, 0xF2A00030u, 0x8B100050u, 0x69400600u, 0xD29A3DB0u, 0xD65F03C0u },
+          6, 1, "-> add x16, x2, #0x10, lsl #12 ; ldpsw x0, x1, [x16, #0x4]" },
+        // Negatives: beyond the pair's reach; misaligned; the address stored; the register read afterwards; writeback; another destination; one ADD immediate.
+        // movz x16, #0x400; movk x16, #0x1, lsl #16; add x16, x2, x16; ldp x0, x1, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2808010u, 0xF2A00030u, 0x8B100050u, 0xA9400600u, 0xD29A3DB0u, 0xD65F03C0u },
+          6, 0, NULL },
+        // movz x16, #0x4; movk x16, #0x1, lsl #16; add x16, x2, x16; ldp x0, x1, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2800090u, 0xF2A00030u, 0x8B100050u, 0xA9400600u, 0xD29A3DB0u, 0xD65F03C0u },
+          6, 0, NULL },
+        // movz x16, #0x8; movk x16, #0x1, lsl #16; add x16, x2, x16; stp x0, x16, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2800110u, 0xF2A00030u, 0x8B100050u, 0xA9004200u, 0xD29A3DB0u, 0xD65F03C0u },
+          6, 0, NULL },
+        // movz x16, #0x8; movk x16, #0x1, lsl #16; add x16, x2, x16; ldp x0, x1, [x16]; str x16, [x2]; ret
+        { { 0xD2800110u, 0xF2A00030u, 0x8B100050u, 0xA9400600u, 0xF9000050u, 0xD65F03C0u },
+          6, 0, NULL },
+        // movz x16, #0x8; movk x16, #0x1, lsl #16; add x16, x2, x16; ldp x0, x1, [x16, #16]!; mov x16, #0xd1ed; ret
+        { { 0xD2800110u, 0xF2A00030u, 0x8B100050u, 0xA9C10600u, 0xD29A3DB0u, 0xD65F03C0u },
+          6, 0, NULL },
+        // movz x16, #0x8; movk x16, #0x1, lsl #16; add x17, x2, x16; ldp x0, x1, [x17]; mov x16, #0xd1ed; ret; 
+        { { 0xD2800110u, 0xF2A00030u, 0x8B100051u, 0xA9400620u, 0xD29A3DB0u, 0xD65F03C0u },
+          6, 0, NULL },
+        // mov x16, #0x10000; add x16, x2, x16; ldp x0, x1, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2A00030u, 0x8B100050u, 0xA9400600u, 0xD29A3DB0u, 0xD65F03C0u },
+          5, 0, NULL },
+        // The constant minus the base is no address near it.
+        // movz x16, #0x8; movk x16, #0x1, lsl #16; sub x16, x16, x2; ldp x0, x1, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2800110u, 0xF2A00030u, 0xCB020210u, 0xA9400600u, 0xD29A3DB0u, 0xD65F03C0u },
+          6, 0, NULL },
+    }, fb_cases[] = {
+        // Proven: the pair fold alone. Unproven, or no pair plan: the two ADDs.
+        // movz x16, #0x8; movk x16, #0x1, lsl #16; add x16, x2, x16; ldp x0, x1, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2800110u, 0xF2A00030u, 0x8B100050u, 0xA9400600u, 0xD29A3DB0u, 0xD65F03C0u },
+          6, 0, NULL },
+        // movz x16, #0x8; movk x16, #0x1, lsl #16; add x16, x2, x16; ldp x0, x1, [x16]; str x16, [x2]; ret
+        { { 0xD2800110u, 0xF2A00030u, 0x8B100050u, 0xA9400600u, 0xF9000050u, 0xD65F03C0u },
+          6, 1, "-> add x16, x2, #0x10, lsl #12 ; add x16, x16, #0x8 (a cycle more: x2 passes two dependent adds)" },
+        // movz x16, #0x400; movk x16, #0x1, lsl #16; add x16, x2, x16; ldp x0, x1, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2808010u, 0xF2A00030u, 0x8B100050u, 0xA9400600u, 0xD29A3DB0u, 0xD65F03C0u },
+          6, 1, "-> add x16, x2, #0x10, lsl #12 ; add x16, x16, #0x400 (a cycle more: x2 passes two dependent adds)" },
+    };
+    static const struct {
+        const char *name;
+        const struct split_case *cases;
+        size_t n;
+    } tables[] = {
+        { "MOV chain + register-offset LDR/STR foldable to SUB + "
+          "immediate offset", sub_cases,
+          sizeof(sub_cases) / sizeof(sub_cases[0]) },
+        { "MOV + ADD + LDP/STP foldable to ADD/SUB + immediate-offset "
+          "LDP/STP", pair_cases,
+          sizeof(pair_cases) / sizeof(pair_cases[0]) },
+        { "MOV + ADD/SUB foldable to two immediate ADD/SUBs", fb_cases,
+          sizeof(fb_cases) / sizeof(fb_cases[0]) },
+    };
+    char detail[ARMLINT_FINDING_DETAIL_LEN];
+    for (size_t t = 0; t < sizeof(tables) / sizeof(tables[0]); t++) {
+        for (size_t i = 0; i < tables[t].n; i++) {
+            const struct split_case *c = &tables[t].cases[i];
+            detail[0] = '\0';
+            int got = run_lvn_words(c->words, c->n, tables[t].name, detail,
+                                    sizeof(detail));
+            if (got != c->expect
+                    || (c->detail != NULL
+                        && strcmp(detail, c->detail) != 0)) {
+                fprintf(stderr, "offset split table %zu case %zu: %d "
+                        "findings, detail \"%s\"\n", t, i, got, detail);
+                assert(0);
+            }
+        }
+    }
+}
+
 // The dead-MOV deferral across direct branches: the register must be
 // dead at the target (reg_dead_at_target) and, for a conditional
 // branch, on the fall-through too. The two-ADD fold stands in for
@@ -22623,6 +22791,7 @@ int main(void)
     test_mov_logic_known_bits();
     test_dead_mov_across_branch();
     test_mov_reg_offset_split();
+    test_mov_offset_split_sub_pair();
     test_and_mov_cmp_ubfx();
     test_mov_cage_orr_add();
     test_cheap_const_copy();

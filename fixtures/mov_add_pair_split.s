@@ -1,0 +1,64 @@
+// Integration fixture for check_mov_add_pair_split: a pair's offset
+// beyond its signed seven bits, added to the base in the constant's
+// own register (VIXL's MacroAssembler, runtimes/vixl work item 9).
+
+    .text
+    .globl  _main
+    .p2align 2
+_main:
+    // Positives:
+    // 1) Two links, an ADD and a pair: four instructions to two.
+    mov     x16, #0x8
+    movk    x16, #0x1, lsl #16
+    add     x16, x2, x16
+    ldp     x0, x1, [x16]       // -> add x16, x2, #0x10, lsl #12 ; ldp x0, x1, [x16, #0x8]
+    mov     x16, #0
+    // 2) One link: three to two.
+    mov     x16, #0x8008
+    add     x16, x2, x16
+    stp     x0, x1, [x16]       // -> add x16, x2, #0x8, lsl #12 ; stp x0, x1, [x16, #0x8]
+    mov     x16, #0
+    // 3) The pair loads the register; an SP base.
+    mov     x16, #0x10
+    movk    x16, #0x1, lsl #16
+    add     x16, sp, x16
+    ldp     x16, x17, [x16, #16]  // -> add x16, sp, #0x10, lsl #12 ; ldp x16, x17, [x16, #0x20]
+    // 4) A negative constant.
+    mov     x16, #0xfffffffffffffff8
+    movk    x16, #0xfffe, lsl #16
+    add     x16, x2, x16
+    ldp     x0, x1, [x16]       // -> sub x16, x2, #0x10, lsl #12 ; ldp x0, x1, [x16, #-0x8]
+    mov     x16, #0
+    // 5) A vector pair.
+    mov     x16, #0x20
+    movk    x16, #0x1, lsl #16
+    add     x16, x2, x16
+    ldp     q0, q1, [x16]       // -> add x16, x2, #0x10, lsl #12 ; ldp q0, q1, [x16, #0x20]
+    mov     x16, #0
+    ret
+
+    // Negatives:
+    // 6) The register read afterwards: the two-ADD split of the chain
+    //    and ADD is reported instead.
+    mov     x16, #0x8
+    movk    x16, #0x1, lsl #16
+    add     x16, x2, x16
+    ldp     x0, x1, [x16]
+    str     x16, [x2]
+    // 7) Beyond the pair's reach: the two-ADD split again.
+    mov     x16, #0x400
+    movk    x16, #0x1, lsl #16
+    add     x16, x2, x16
+    ldp     x0, x1, [x16]
+    mov     x16, #0
+    // 8) The address itself stored.
+    mov     x16, #0x8008
+    add     x16, x2, x16
+    stp     x0, x16, [x16]
+    mov     x16, #0
+    // 9) One ADD immediate encodes the constant (the sibling's fold).
+    mov     x16, #0x10000
+    add     x16, x2, x16
+    ldp     x0, x1, [x16]
+    mov     x16, #0
+    ret

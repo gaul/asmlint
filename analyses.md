@@ -5004,8 +5004,73 @@ there, so they would want the pool bit alone.
   of two or more links left 58 functions growing, by up to 35
   instructions, where a longer chain had been shared; the saving was
   92,308 instructions, 0.69%.
-* **Verification.** `test_mov_reg_offset_split` (13 word-level cases)
-  and `fixtures/mov_reg_offset_split.s`.
+* **Negative offsets** split the same way through a SUB, reported as
+  "MOV chain + register-offset LDR/STR foldable to SUB + immediate
+  offset":
+
+  ```
+  mov  x16, #0xffffffffffff1000   ; VIXL: Ldr(x0, MemOperand(x1,
+  movk x16, #0xff00, lsl #16      ; -0xfff000))
+  ldr  x0, [x1, x16]
+                            ->  sub x16, x1, #0xfff, lsl #12
+                                ldr x0, [x16]
+  ```
+
+  The SUB goes past the address and the access reaches back up with a
+  scaled offset (`-0x10008` is `sub #0x11, lsl #12` and `#0xff8`), or,
+  where the access size does not divide that remainder, stops short of
+  it and reaches down with an unscaled one of at most 256 bytes.
+  Found by linting VIXL's MacroAssembler output (runtimes/vixl work
+  item 9). **Corpus, 2026-12-03:** librustc_driver **15** (a table
+  indexed from its end in LLVM's X86 MC layer), clang **1**, Firefox
+  and the JIT corpora none.
+* **Verification.** `test_mov_reg_offset_split` (13 word-level cases),
+  `test_mov_offset_split_sub_pair` (13 for the SUB arm) and
+  `fixtures/mov_reg_offset_split.s`; `tools/rwfuzz` mem shape 22 runs
+  both arms against offsets of up to 16 MB either way.
+
+## MOV + ADD + LDP/STP foldable to ADD/SUB + immediate-offset LDP/STP
+
+* A pair has no register-offset form, so an offset beyond its signed
+  seven bits is added to the base first. VIXL's MacroAssembler builds
+  the constant in a scratch register and adds the base into the same
+  register:
+
+  ```
+  mov  x16, #0x8            ; Ldp(x0, x1, MemOperand(x2, 0x10008))
+  movk x16, #0x1, lsl #16
+  add  x16, x2, x16
+  ldp  x0, x1, [x16]
+                            ->  add x16, x2, #0x10, lsl #12
+                                ldp x0, x1, [x16, #0x8]
+  ```
+
+  Four instructions to two; a one-instruction constant such as
+  `#0x8008` is three to two. The total offset (the pair's own
+  included) is rounded to a multiple of 4096 either way, kept in a
+  shifted ADD or SUB immediate, and the remainder becomes the pair's
+  offset: a multiple of its scale within -64..63 scales.
+* Matched: a chain of at most three links; a 64-bit ADD in either
+  operand order, a SUB of the constant, or the extended-register ADD
+  an SP base takes; the ADD writing the constant's register; an
+  LDP/STP/LDPSW of general or FP/vector registers through it, signed
+  offset, no writeback.
+* Soundness: the register holds a different address after the
+  rewrite, so it must be dead after the pair (the forward liveness
+  scan) or be one of the registers the pair loads. A store of that
+  register stores the address and is refused.
+* A constant one ADD/SUB immediate encodes is left to "MOV + ADD/SUB
+  foldable to immediate form", whose rewrite is as short. Where two
+  would be needed, "MOV + ADD/SUB foldable to two immediate ADD/SUBs"
+  stands aside for this fold and is reported instead only if the
+  register's death is not proven, so a sequence is counted once.
+* **Corpus, 2026-12-03:** none in V8, SpiderMonkey, Firefox,
+  librustc_driver or clang; none of them assembles through VIXL's
+  pair macro. The shape is VIXL's (ART, and the generated
+  MacroAssembler calls the work item was found with).
+* **Verification.** `test_mov_offset_split_sub_pair` (19 pair cases and
+  3 for the two-ADD downgrade), `fixtures/mov_add_pair_split.s`, and
+  `tools/rwfuzz` mem shape 22.
 
 ## MUL + ADD/SUB foldable to MADD/MSUB
 

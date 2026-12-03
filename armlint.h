@@ -2646,8 +2646,31 @@ bool check_mov_reg_offset_fold(armlint_state *state, const cs_insn *insn,
 // the sibling's; a bitmask or over-long chain is check_movz_movk_
 // bitmask's. Reported as "MOV chain + register-offset LDR/STR foldable
 // to ADD + immediate offset".
+//
+// A negative offset splits the same way through a SUB,
+//   mov x16, #-0xf000 ; movk x16, #0xff00, lsl #16 ; ldr x0, [x1, x16]
+//     -> sub x16, x1, #0xfff, lsl #12 ; ldr x0, [x16]
+// subtracting past the address and reaching back up with a scaled
+// offset, or short of it and down with an unscaled one; reported as
+// "... foldable to SUB + immediate offset".
 bool check_mov_reg_offset_split(armlint_state *state, const cs_insn *insn,
                                 size_t offset, armlint_finding *out);
+
+// The pair form. LDP/STP have no register offset, so the constant is
+// added to the base first, in its own register (VIXL's MacroAssembler):
+//   mov x16, #0x8 ; movk x16, #0x1, lsl #16 ; add x16, x2, x16 ;
+//   ldp x0, x1, [x16]
+//     -> add x16, x2, #0x10, lsl #12 ; ldp x0, x1, [x16, #0x8]
+// The high part stays in a shifted ADD/SUB immediate and the pair's
+// own offset takes the rest, a multiple of its scale within the signed
+// seven bits. The register holds a different address afterwards, so it
+// must be dead after the pair or loaded by it. A constant one ADD/SUB
+// immediate encodes is check_mov_add_sub_imm_fold's. Where the proof
+// fails, check_mov_add_sub_split's two-ADD rewrite of the chain and
+// ADD is reported instead. Reported as "MOV + ADD + LDP/STP foldable
+// to ADD/SUB + immediate-offset LDP/STP".
+bool check_mov_add_pair_split(armlint_state *state, const cs_insn *insn,
+                              size_t offset, armlint_finding *out);
 
 // Detect MUL Rt, Ra, Rb immediately followed by an ADD/SUB
 // (shifted-register, LSL #0, non-S-variant) that consumes Rt. The
