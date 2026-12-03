@@ -1197,6 +1197,29 @@ struct armlint_state {
     char ixo_shift_disasm[ARMLINT_FINDING_LINE_LEN];
     char ixo_add_disasm[ARMLINT_FINDING_LINE_LEN];
 
+    // check_mov_reg_offset_shared: a chain that check_mov_reg_offset_
+    // split found under one register-offset access, followed for more
+    // accesses through the same base and index. sh_hi is the shifted
+    // ADD/SUB immediate the first access fixed (sh_sub: a SUB),
+    // sh_value the chain's constant, sh_uses the accesses so far with
+    // sh_last_offset the latest, sh_src_dead set once the base has been
+    // written. sh_chain holds the chain's lines; sh_lines and sh_edits
+    // the first few accesses as they stand and as rewritten.
+    bool sh_active;
+    unsigned sh_rc;
+    unsigned sh_base;
+    bool sh_sub;
+    unsigned sh_hi;
+    int64_t sh_value;
+    size_t sh_start;
+    unsigned sh_chain_n;
+    size_t sh_last_offset;
+    unsigned sh_uses;
+    bool sh_src_dead;
+    char sh_chain[4][ARMLINT_FINDING_LINE_LEN];
+    char sh_lines[ARMLINT_FINDING_LINES][ARMLINT_FINDING_LINE_LEN];
+    armlint_edit sh_edits[ARMLINT_FINDING_EDITS];
+
     // A MOV chain added to a base in the chain's own register, awaiting
     // the LDP/STP through it (check_mov_add_pair_split). map_off is the
     // signed offset the ADD/SUB applies to map_base (31 is SP);
@@ -2729,6 +2752,7 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     state->ext_pending = false;
     state->sxl_pending = false;
     state->ixo_stage = 0;
+    state->sh_active = false;
     state->map_active = false;
     state->map_fb_valid = false;
     state->map_took = false;
@@ -23038,10 +23062,38 @@ bool check_mov_reg_offset_fold(armlint_state *state, const cs_insn *insn,
 // the constant register dead afterwards. rustc's global context has a
 // field at 0x7a3e8 read this way at thousands of sites (LLVM 23 emits
 // the two-instruction form for loads but not for stores).
+// check_mov_reg_offset_shared's bookkeeping: one access as it stands
+// and as rewritten through the constant register, LO from it.
+static void sh_record_use(armlint_state *state, const cs_insn *insn,
+                          size_t offset, const reg_offset_access *a,
+                          const char *new_mnem, int64_t lo)
+{
+    char text[ARMLINT_FINDING_EDIT_LEN];
+    if (lo == 0) {
+        snprintf(text, sizeof(text), "%s %s, [x%u]", new_mnem, a->rt_buf,
+            state->sh_rc);
+    } else {
+        snprintf(text, sizeof(text), "%s %s, [x%u, #%s0x%" PRIx64 "]",
+            new_mnem, a->rt_buf, state->sh_rc, lo < 0 ? "-" : "",
+            (uint64_t)(lo < 0 ? -lo : lo));
+    }
+    if (state->sh_uses < ARMLINT_FINDING_EDITS) {
+        state->sh_edits[state->sh_uses].offset = offset;
+        snprintf(state->sh_edits[state->sh_uses].text,
+            sizeof(state->sh_edits[0].text), "%s", text);
+    }
+    if (state->sh_uses < ARMLINT_FINDING_LINES) {
+        snprintf(state->sh_lines[state->sh_uses],
+            sizeof(state->sh_lines[0]), "%s %s  -> %s",
+            insn->mnemonic, insn->op_str, text);
+    }
+    state->sh_last_offset = offset;
+    state->sh_uses++;
+}
+
 bool check_mov_reg_offset_split(armlint_state *state, const cs_insn *insn,
                                 size_t offset, armlint_finding *out)
 {
-    (void)offset;
     if (insn->size != 4 || !state->mov_active
             || state->mov_insn_count < 2) {
         return false;
@@ -23171,10 +23223,154 @@ bool check_mov_reg_offset_split(armlint_state *state, const cs_insn *insn,
 
     // The constant register becomes the address: a load into it kills
     // it at the consumer, anything else defers on its death.
+    state->sh_active = false;
     if (!is_store && rt == rc) {
         return true;
     }
+    // More accesses through the same base and index may follow:
+    // check_mov_reg_offset_shared takes the chain from here.
+    if (state->mov_insn_count <= 4) {
+        state->sh_active = true;
+        state->sh_rc = rc;
+        state->sh_base = rn;
+        state->sh_sub = sub;
+        state->sh_hi = (unsigned)hi;
+        state->sh_value = v;
+        state->sh_start = state->mov_start_offset;
+        state->sh_chain_n = state->mov_insn_count;
+        state->sh_uses = 0;
+        state->sh_src_dead = false;
+        for (unsigned i = 0; i < state->mov_insn_count; i++) {
+            snprintf(state->sh_chain[i], sizeof(state->sh_chain[0]), "%s",
+                i < chain_n ? out->lines[i] : "");
+        }
+        sh_record_use(state, insn, offset, &a, new_mnem, lo);
+    }
     return defer_dead_mov(state, out, rc);
+}
+
+// === MOV chain + several register-offset accesses -> one ADD/SUB ===
+//
+// The constant kept in its register for more than one access off the
+// same base -- a far field read, changed and written back:
+//   mov  w9, #0xa3e8
+//   movk w9, #7, lsl #16        ->  add x9, x0, #0x7a, lsl #12
+//   ldr  x8, [x0, x9]               ldr x8, [x9, #0x3e8]
+//   add  x8, x8, #1                 add x8, x8, #1
+//   str  x8, [x0, x9]               str x8, [x9, #0x3e8]
+// check_mov_reg_offset_split refuses it, the second access reading the
+// constant; here the register carries the shifted address to every
+// one of them. The group grows while straight-line code neither reads
+// nor writes the register otherwise and the base stands; after each
+// access past the first the finding so far waits on the register's
+// death (the next access ends that wait and starts the longer one).
+// The span runs from the chain to the last access, so a branch into it
+// fails the side-entry gate.
+static void sh_build(const armlint_state *state, armlint_finding *out)
+{
+    char base_buf[8];
+    if (state->sh_base == 31) {
+        snprintf(base_buf, sizeof(base_buf), "sp");
+    } else {
+        snprintf(base_buf, sizeof(base_buf), "x%u", state->sh_base);
+    }
+    out->name = "MOV chain + register-offset accesses foldable to one "
+                "ADD/SUB + immediate offsets";
+    out->start_offset = state->sh_start;
+    out->insn_count = (unsigned)
+        ((state->sh_last_offset - state->sh_start) / 4u + 1u);
+    clear_finding_strings(out);
+    char add[ARMLINT_FINDING_EDIT_LEN];
+    snprintf(add, sizeof(add), "%s x%u, %s, #0x%x, lsl #12",
+        state->sh_sub ? "sub" : "add", state->sh_rc, base_buf,
+        state->sh_hi);
+    snprintf(out->detail, sizeof(out->detail),
+        "-> %s ; %u accesses through x%u", add, state->sh_uses,
+        state->sh_rc);
+    // The chain's last link becomes the ADD/SUB and the others go;
+    // every access moves onto the register -- when they fit the edits.
+    if (state->sh_chain_n + state->sh_uses <= ARMLINT_FINDING_EDITS) {
+        for (unsigned i = 0; i + 1u < state->sh_chain_n; i++) {
+            finding_delete(out, out->start_offset + 4u * i);
+        }
+        finding_replace(out,
+            out->start_offset + 4u * (state->sh_chain_n - 1u), "%s", add);
+        for (unsigned i = 0; i < state->sh_uses; i++) {
+            finding_replace(out, state->sh_edits[i].offset, "%s",
+                            state->sh_edits[i].text);
+        }
+    }
+    // Lines: the chain (its first two links), then the accesses.
+    unsigned n = 0;
+    for (unsigned i = 0; i < state->sh_chain_n && n < 2; i++) {
+        snprintf(out->lines[n++], sizeof(out->lines[0]), "%s",
+            state->sh_chain[i]);
+    }
+    unsigned room = ARMLINT_FINDING_LINES - n;
+    unsigned shown = state->sh_uses <= room ? state->sh_uses : room - 1u;
+    for (unsigned i = 0; i < shown; i++) {
+        snprintf(out->lines[n++], sizeof(out->lines[0]), "%s",
+            state->sh_lines[i]);
+    }
+    if (state->sh_uses > shown) {
+        snprintf(out->lines[n], sizeof(out->lines[0]), "... and %u more",
+            state->sh_uses - shown);
+    }
+}
+
+bool check_mov_reg_offset_shared(armlint_state *state, const cs_insn *insn,
+                                 size_t offset, armlint_finding *out)
+{
+    if (insn->size != 4) {
+        state->sh_active = false;
+        return false;
+    }
+    // The access that opened the group, on which the split's own
+    // one-access finding waits.
+    if (!state->sh_active || offset == state->sh_last_offset) {
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+    unsigned rc = state->sh_rc;
+    reg_offset_access a;
+    if (decode_reg_offset_access(op, &a) && a.rm == rc && a.option == 3u
+            && a.rn == state->sh_base
+            && !(a.is_store && !a.is_fp && a.rt == rc)
+            && !state->sh_src_dead) {
+        // This access's offset over the ADD/SUB the first one fixed.
+        int64_t byte_off = state->sh_value * ((int64_t)1 << (a.s ? a.scale : 0u));
+        int64_t lo = byte_off - (state->sh_sub ? -1 : 1)
+                                * ((int64_t)state->sh_hi << 12);
+        int64_t asize = (int64_t)1 << a.scale;
+        bool scaled = lo >= 0 && lo % asize == 0 && lo / asize <= 4095;
+        if (!scaled && (lo < -256 || lo > 255)) {
+            state->sh_active = false;
+            return false;
+        }
+        sh_record_use(state, insn, offset, &a,
+                      scaled ? a.mnem : unscaled_mnem(a.mnem), lo);
+        sh_build(state, out);
+        if (!a.is_fp && !a.is_store && a.rt == rc) {
+            // A load into the register ends it here.
+            state->sh_active = false;
+            return true;
+        }
+        if (!a.is_fp && !a.is_store && a.rt == state->sh_base) {
+            state->sh_src_dead = true;
+        }
+        return defer_dead_mov(state, out, rc);
+    }
+    // Anything else that reads or writes the register, or leaves
+    // straight-line code, closes the group; what is deferred stands or
+    // falls with the liveness scan. A write of the base rules out
+    // later accesses only.
+    if (classify_reg_liveness(insn, (int)rc) != LIV_UNKNOWN) {
+        state->sh_active = false;
+    } else if (state->sh_base == 31 ? insn_writes_sp(op)
+               : insn_writes_reg(insn, (int)state->sh_base)) {
+        state->sh_src_dead = true;
+    }
+    return false;
 }
 
 // The same for a single load or store through RD, in either immediate
@@ -27411,6 +27607,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_mov_zero_to_xzr,
     check_mov_reg_offset_fold,
     check_mov_reg_offset_split,
+    check_mov_reg_offset_shared,
     check_mov_add_pair_split,
     check_imm_misfit_audit,
     check_const_audit,

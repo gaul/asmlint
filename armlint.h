@@ -2656,6 +2656,23 @@ bool check_mov_reg_offset_fold(armlint_state *state, const cs_insn *insn,
 bool check_mov_reg_offset_split(armlint_state *state, const cs_insn *insn,
                                 size_t offset, armlint_finding *out);
 
+// The chain kept for several accesses off the same base and index --
+// a far field read, changed and written back -- which the split above
+// refuses at the second read of the constant:
+//   mov w9, #0xa3e8 ; movk w9, #7, lsl #16 ; ldr x8, [x0, x9] ;
+//   add x8, x8, #1 ; str x8, [x0, x9]
+//     -> add x9, x0, #0x7a, lsl #12 ; ldr x8, [x9, #0x3e8] ;
+//        add x8, x8, #1 ; str x8, [x9, #0x3e8]
+// One ADD/SUB replaces the chain and every access takes an immediate
+// offset from the register. Between the accesses the code must be
+// straight-line, leave the constant register alone and not write the
+// base; after the last, the register must be dead. The finding spans
+// the chain through the last access. Reported as "MOV chain +
+// register-offset accesses foldable to one ADD/SUB + immediate
+// offsets".
+bool check_mov_reg_offset_shared(armlint_state *state, const cs_insn *insn,
+                                 size_t offset, armlint_finding *out);
+
 // The pair form. LDP/STP have no register offset, so the constant is
 // added to the base first, in its own register (VIXL's MacroAssembler):
 //   mov x16, #0x8 ; movk x16, #0x1, lsl #16 ; add x16, x2, x16 ;

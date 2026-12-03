@@ -1852,6 +1852,40 @@ static void plant_mem_shape(unsigned shape)
                 push_text("%s %c%u, [x%u, x%u]", st ? ak[j].st : ak[j].ld,
                           ak[j].reg, d, b, i);
             }
+            // Now and then the chain serves another access or two
+            // off the same base, something else between them: one
+            // ADD/SUB then carries them all. A load into the index
+            // ends it; a store of the index must keep the chain.
+            unsigned room = (fp || st || (d != b && d != i)) && rr(3) == 0
+                ? 2u : 0u;
+            while (room != 0) {
+                if (room == 2 && rr(2) == 0) {
+                    // Now and then the base itself moves, which the
+                    // next access follows and the group must not.
+                    unsigned g = rr(3) == 0 ? b : reg_besides(b, i);
+                    push_text("add x%u, x%u, #%u", g, g, 8u * (1u + rr(4)));
+                    room--;
+                }
+                unsigned j2 = scale ? j : rr(8);
+                bool st2 = rr(2) == 0 && ak[j2].st != NULL;
+                bool fp2 = ak[j2].reg == 'd' || ak[j2].reg == 's'
+                    || ak[j2].reg == 'q';
+                unsigned d2 = fp2 ? rr(8) : rr(6) == 0 ? i
+                    : reg_besides(b, i);
+                if (scale) {
+                    push_text("%s %c%u, [x%u, x%u, lsl #%u]",
+                              st2 ? ak[j2].st : ak[j2].ld, ak[j2].reg, d2,
+                              b, i, ak[j2].s);
+                } else {
+                    push_text("%s %c%u, [x%u, x%u]",
+                              st2 ? ak[j2].st : ak[j2].ld, ak[j2].reg, d2,
+                              b, i);
+                }
+                room--;
+                if (!fp2 && !st2 && d2 == i) {
+                    break;
+                }
+            }
         } else {
             static const struct { const char *ld, *st; char reg; int s; }
                 pk[] = {
@@ -5122,12 +5156,12 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 126, 143, 50, 50, 174, 50, 50, 50, 50, 50, 129, 57,
+    50, 126, 143, 50, 50, 174, 50, 50, 50, 50, 50, 130, 57,
     // mem 0..22
-    53, 200, 200, 51, 72, 50, 200, 50, 65, 155, 67, 136,
+    52, 200, 200, 51, 72, 50, 200, 50, 65, 155, 67, 136,
     200, 83, 50, 50, 53, 71, 61, 200, 67, 57, 200,
     // arith 0..41
-    200, 200, 123, 123, 200, 175, 149, 58, 83, 200, 200, 200,
+    200, 200, 123, 123, 200, 175, 149, 58, 82, 200, 200, 200,
     124, 200, 50, 200, 200, 135, 200, 200, 171, 200, 153, 50,
     138, 50, 87, 50, 53, 160, 51, 50, 126, 50, 67, 62,
     65, 50, 50, 55, 136, 50,

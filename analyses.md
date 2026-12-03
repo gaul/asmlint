@@ -5036,6 +5036,51 @@ there, so they would want the pool bit alone.
   `fixtures/mov_reg_offset_split.s`; `tools/rwfuzz` mem shape 22 runs
   both arms against offsets of up to 16 MB either way.
 
+## MOV chain + register-offset accesses foldable to one ADD/SUB + immediate offsets
+
+* The split above refuses a chain whose register is read again. Often
+  the second reader is another access to the same place -- a far field
+  read, changed and written back:
+
+  ```
+  movz x11, #0xc5bc         ; V8, a wasm memory cell
+  movk x11, #0xc, lsl #16
+  ldr  w12, [x10, x11]
+  ...
+  str  w12, [x10, x11]
+                            ->  add x11, x10, #0xcc, lsl #12
+                                ldr w12, [x11, #0x5bc]
+                                ...
+                                str w12, [x11, #0x5bc]
+  ```
+
+  One ADD or SUB replaces the chain (two links or more, so at least
+  one instruction is saved) and each access takes an immediate offset
+  from the register. The first access fixes the shifted immediate, by
+  the split's rules; each later one must reach its own offset from
+  there, scaled or unscaled.
+* The group grows while the code is straight-line, nothing else reads
+  or writes the constant register, and the base is not written. A load
+  into the base is taken (it reads the base first) and ends the group;
+  a store of the constant register keeps the chain. After each access
+  past the first the finding so far waits on the register's death in
+  the forward liveness scan; the next access ends that wait and starts
+  the longer one. A load into the register itself reports at once.
+* The finding spans the chain through the last access, so a branch
+  into it -- reaching a rewritten access with another index -- fails
+  the side-entry gate.
+* It moves the ADD in front of every access, as the split does for
+  one. The V8 measurement under the split's entry found splitting
+  shared constants at each access grows code; this rewrite keeps one
+  ADD for the group and so only shrinks it.
+* **Corpus, 2026-12-03:** V8 **144**, librustc_driver **10**, clang
+  **5**; SpiderMonkey (which builds the constant anew for each access)
+  and Firefox none.
+* **Verification.** `test_mov_reg_offset_shared` (16 word-level
+  cases), `fixtures/mov_reg_offset_shared.s`, and `tools/rwfuzz` mem
+  shape 22, which now and then gives the chain more accesses, with
+  the base or another register changed between them.
+
 ## MOV + ADD + LDP/STP foldable to ADD/SUB + immediate-offset LDP/STP
 
 * A pair has no register-offset form, so an offset beyond its signed

@@ -11472,6 +11472,104 @@ static void test_mov_add_single_split(void)
     }
 }
 
+// check_mov_reg_offset_shared: a chain kept for several register-
+// offset accesses off one base.
+static void test_mov_reg_offset_shared(void)
+{
+    static const struct test_mov_reg_offset_shared_case {
+        uint32_t words[8];
+        unsigned n;
+        int expect;
+        const char *detail;
+    } t0_cases[] = {
+        // A far field read, changed and written back.
+        // movz w9, #0xa3e8; movk w9, #0x7, lsl #16; ldr x8, [x0, x9]; add x8, x8, #1; str x8, [x0, x9]; mov x9, #0xd1ed; ret
+        { { 0x52947D09u, 0x72A000E9u, 0xF8696808u, 0x91000508u, 0xF8296808u, 0xD29A3DA9u, 0xD65F03C0u },
+          7, 1, "-> add x9, x0, #0x7a, lsl #12 ; 2 accesses through x9" },
+        // movz w9, #0xa3e8; movk w9, #0x7, lsl #16; ldr x8, [x0, x9]; ldr x10, [x0, x9]; mov x9, #0xd1ed; ret
+        { { 0x52947D09u, 0x72A000E9u, 0xF8696808u, 0xF869680Au, 0xD29A3DA9u, 0xD65F03C0u },
+          6, 1, "-> add x9, x0, #0x7a, lsl #12 ; 2 accesses through x9" },
+        // The last load writes the register: emitted at once. One into
+        // the base reads it first.
+        // movz w9, #0xa3e8; movk w9, #0x7, lsl #16; ldr x8, [x0, x9]; ldr x9, [x0, x9]; ret
+        { { 0x52947D09u, 0x72A000E9u, 0xF8696808u, 0xF8696809u, 0xD65F03C0u },
+          5, 1, "-> add x9, x0, #0x7a, lsl #12 ; 2 accesses through x9" },
+        // movz w9, #0xa3e8; movk w9, #0x7, lsl #16; ldr x8, [x0, x9]; ldr x0, [x0, x9]; mov x9, #0xd1ed; ret
+        { { 0x52947D09u, 0x72A000E9u, 0xF8696808u, 0xF8696800u, 0xD29A3DA9u, 0xD65F03C0u },
+          6, 1, "-> add x9, x0, #0x7a, lsl #12 ; 2 accesses through x9" },
+        // Accesses of other sizes, an FP one, and three of them.
+        // movz w9, #0xa3e8; movk w9, #0x7, lsl #16; ldr x8, [x0, x9]; ldrb w10, [x0, x9]; mov x9, #0xd1ed; ret
+        { { 0x52947D09u, 0x72A000E9u, 0xF8696808u, 0x3869680Au, 0xD29A3DA9u, 0xD65F03C0u },
+          6, 1, "-> add x9, x0, #0x7a, lsl #12 ; 2 accesses through x9" },
+        // movz w9, #0xa3e8; movk w9, #0x7, lsl #16; str d0, [x0, x9]; ldr x8, [x0, x9]; mov x9, #0xd1ed; ret
+        { { 0x52947D09u, 0x72A000E9u, 0xFC296800u, 0xF8696808u, 0xD29A3DA9u, 0xD65F03C0u },
+          6, 1, "-> add x9, x0, #0x7a, lsl #12 ; 2 accesses through x9" },
+        // movz w9, #0xa3e8; movk w9, #0x7, lsl #16; ldr x8, [x0, x9]; ldr x10, [x0, x9]; str x8, [x0, x9]; mov x9, #0xd1ed; ret
+        { { 0x52947D09u, 0x72A000E9u, 0xF8696808u, 0xF869680Au, 0xF8296808u, 0xD29A3DA9u, 0xD65F03C0u },
+          7, 1, "-> add x9, x0, #0x7a, lsl #12 ; 3 accesses through x9" },
+        // The SUB arm.
+        // movn x9, #0x7; movk x9, #0xfffe, lsl #16; ldr x8, [x0, x9]; str x8, [x0, x9]; mov x9, #0xd1ed; ret
+        { { 0x928000E9u, 0xF2BFFFC9u, 0xF8696808u, 0xF8296808u, 0xD29A3DA9u, 0xD65F03C0u },
+          6, 1, "-> sub x9, x0, #0x11, lsl #12 ; 2 accesses through x9" },
+        // Negatives: another base; the base written between, by an
+        // instruction and by a load; the register read afterwards, and
+        // stored; an offset the second access cannot take; a branch
+        // between.
+        // movz w9, #0xa3e8; movk w9, #0x7, lsl #16; ldr x8, [x0, x9]; ldr x10, [x1, x9]; mov x9, #0xd1ed; ret
+        { { 0x52947D09u, 0x72A000E9u, 0xF8696808u, 0xF869682Au, 0xD29A3DA9u, 0xD65F03C0u },
+          6, 0, NULL },
+        // movz w9, #0xa3e8; movk w9, #0x7, lsl #16; ldr x8, [x0, x9]; add x0, x0, #8; str x8, [x0, x9]; mov x9, #0xd1ed; ret
+        { { 0x52947D09u, 0x72A000E9u, 0xF8696808u, 0x91002000u, 0xF8296808u, 0xD29A3DA9u, 0xD65F03C0u },
+          7, 0, NULL },
+        // movz w9, #0xa3e8; movk w9, #0x7, lsl #16; ldr x8, [x0, x9]; ldr x0, [x0, x9]; str x8, [x0, x9]; mov x9, #0xd1ed; ret
+        { { 0x52947D09u, 0x72A000E9u, 0xF8696808u, 0xF8696800u, 0xF8296808u, 0xD29A3DA9u, 0xD65F03C0u },
+          7, 0, NULL },
+        // movz w9, #0xa3e8; movk w9, #0x7, lsl #16; ldr x8, [x0, x9]; str x8, [x0, x9]; str x9, [x0]; ret
+        { { 0x52947D09u, 0x72A000E9u, 0xF8696808u, 0xF8296808u, 0xF9000009u, 0xD65F03C0u },
+          6, 0, NULL },
+        // movz w9, #0xa3e8; movk w9, #0x7, lsl #16; ldr x8, [x0, x9]; str x9, [x0, x9]; mov x9, #0xd1ed; ret
+        { { 0x52947D09u, 0x72A000E9u, 0xF8696808u, 0xF8296809u, 0xD29A3DA9u, 0xD65F03C0u },
+          6, 0, NULL },
+        // movz w9, #0xa3e9; movk w9, #0x7, lsl #16; ldrb w8, [x0, x9]; ldr x10, [x0, x9]; mov x9, #0xd1ed; ret
+        { { 0x52947D29u, 0x72A000E9u, 0x38696808u, 0xF869680Au, 0xD29A3DA9u, 0xD65F03C0u },
+          6, 0, NULL },
+        // movz w9, #0xa3e8; movk w9, #0x7, lsl #16; ldr x8, [x0, x9]; cbz x8, .+8; str x8, [x0, x9]; mov x9, #0xd1ed; ret
+        { { 0x52947D09u, 0x72A000E9u, 0xF8696808u, 0xB4000048u, 0xF8296808u, 0xD29A3DA9u, 0xD65F03C0u },
+          7, 0, NULL },
+    }, t1_cases[] = {
+        // One access is the split's own finding, as before.
+        // movz w9, #0xa3e8; movk w9, #0x7, lsl #16; ldr x8, [x0, x9]; mov x9, #0xd1ed; ret
+        { { 0x52947D09u, 0x72A000E9u, 0xF8696808u, 0xD29A3DA9u, 0xD65F03C0u },
+          5, 0, NULL },
+    };
+    static const struct {
+        const char *name;
+        const struct test_mov_reg_offset_shared_case *cases;
+        size_t n;
+    } tables[] = {
+        { "MOV chain + register-offset accesses foldable to one ADD/SUB + immediate offsets",
+          t0_cases, sizeof(t0_cases) / sizeof(t0_cases[0]) },
+        { "MOV chain + register-offset accesses foldable to one ADD/SUB + immediate offsets",
+          t1_cases, sizeof(t1_cases) / sizeof(t1_cases[0]) },
+    };
+    char detail[ARMLINT_FINDING_DETAIL_LEN];
+    for (size_t t = 0; t < sizeof(tables) / sizeof(tables[0]); t++) {
+        for (size_t i = 0; i < tables[t].n; i++) {
+            const struct test_mov_reg_offset_shared_case *c = &tables[t].cases[i];
+            detail[0] = '\0';
+            int got = run_lvn_words(c->words, c->n, tables[t].name, detail,
+                                    sizeof(detail));
+            if (got != c->expect
+                    || (c->detail != NULL
+                        && strcmp(detail, c->detail) != 0)) {
+                fprintf(stderr, "test_mov_reg_offset_shared table %zu case %zu: %d findings, "
+                        "detail \"%s\"\n", t, i, got, detail);
+                assert(0);
+            }
+        }
+    }
+}
+
 // The dead-MOV deferral across direct branches: the register must be
 // dead at the target (reg_dead_at_target) and, for a conditional
 // branch, on the fall-through too. The two-ADD fold stands in for
@@ -23004,6 +23102,7 @@ int main(void)
     test_mov_offset_split_sub_pair();
     test_mov_reg_offset_fp();
     test_mov_add_single_split();
+    test_mov_reg_offset_shared();
     test_and_mov_cmp_ubfx();
     test_mov_cage_orr_add();
     test_cheap_const_copy();
