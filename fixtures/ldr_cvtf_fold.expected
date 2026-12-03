@@ -28,17 +28,45 @@ load + SCVTF/UCVTF via GPR foldable to FP load + convert at offset: 0x24 <_main+
 
 register write overwritten unread at offset: 0x2c <_main+0x2c>: -> delete; w8 is overwritten before any read (1 instructions)
   mov w8, #1
-  ldr w8, [x1]
+  ldur w8, [x1, #-4]
+
+load + SCVTF/UCVTF via GPR foldable to FP load + convert at offset: 0x30 <_main+0x30>: -> ldur s0, [x1, #-0x4] ; scvtf s0, s0 (2 instructions)
+  ldur w8, [x1, #-4]
+  scvtf s0, w8
 
 register write overwritten unread at offset: 0x38 <_main+0x38>: -> delete; w8 is overwritten before any read (1 instructions)
   mov w8, #1
+  ldr x8, [x1, x2, lsl #3]
+
+load + SCVTF/UCVTF via GPR foldable to FP load + convert at offset: 0x3c <_main+0x3c>: -> ldr d0, [x1, x2, lsl #3] ; ucvtf d0, d0 (2 instructions)
+  ldr x8, [x1, x2, lsl #3]
+  ucvtf d0, x8
+
+register write overwritten unread at offset: 0x44 <_main+0x44>: -> delete; x8 is overwritten before any read (1 instructions)
+  mov x8, #1
+  ldr w8, [x1, w2, uxtw]
+
+load + SCVTF/UCVTF via GPR foldable to FP load + convert at offset: 0x48 <_main+0x48>: -> ldr s0, [x1, w2, uxtw] ; scvtf s0, s0 (2 instructions)
+  ldr w8, [x1, w2, uxtw]
+  scvtf s0, w8
+
+register write overwritten unread at offset: 0x50 <_main+0x50>: -> delete; w8 is overwritten before any read (1 instructions)
+  mov w8, #1
+  ldr w8, [x1]
+
+register write overwritten unread at offset: 0x5c <_main+0x5c>: -> delete; w8 is overwritten before any read (1 instructions)
+  mov w8, #1
   ldrh w8, [x1]
 
+register write overwritten unread at offset: 0x68 <_main+0x68>: -> delete; w8 is overwritten before any read (1 instructions)
+  mov w8, #1
+  ldr x8, [x1], #8
+
 Optimization opportunities by type:
-       5  register write overwritten unread
-       4  load + SCVTF/UCVTF via GPR foldable to FP load + convert
+       9  register write overwritten unread
+       7  load + SCVTF/UCVTF via GPR foldable to FP load + convert
 
 Optimization opportunities by function:
-       9  _main
+      16  _main
 
-9 optimization opportunities in 21 instructions
+16 optimization opportunities in 33 instructions

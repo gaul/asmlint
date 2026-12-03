@@ -2070,9 +2070,10 @@ bool check_fmul_fneg_fold(armlint_state *state, const cs_insn *insn,
 // The rewrite stops writing the GPR entirely, so the loaded register
 // must be dead afterward; the conversion writes only an FP register
 // and can never kill it, so the finding always defers through the
-// forward register-liveness scan (defer_dead_mov). v1 matches the
-// unsigned-offset addressing form only, like the other load-rewriting
-// folds. Reported as "load + SCVTF/UCVTF via GPR foldable to FP load
+// forward register-liveness scan (defer_dead_mov). The load may have
+// an immediate offset in either spelling or a register offset -- the
+// FP load has the same address forms, so the address carries over as
+// written; the writeback forms are left alone. Reported as "load + SCVTF/UCVTF via GPR foldable to FP load
 // + convert".
 bool check_ldr_cvtf_fold(armlint_state *state, const cs_insn *insn,
                          size_t offset, armlint_finding *out);

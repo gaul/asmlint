@@ -1565,16 +1565,16 @@ struct armlint_state {
     size_t fmn_offset;
     char fmn_disasm[ARMLINT_FINDING_LINE_LEN];
 
-    // Pending unsigned-offset LDR W/X awaiting an adjacent
-    // width-matched SCVTF/UCVTF of the loaded register: the pair
+    // Pending LDR W/X (immediate or register offset) awaiting an
+    // adjacent width-matched SCVTF/UCVTF of the loaded register: the pair
     // routes an int-to-FP conversion through a GPR when loading into
     // the FP register and converting in-SIMD performs the identical
     // conversion without the cross-register-file transfer.
     bool lcv_active;
     bool lcv_is_64bit;
     unsigned lcv_rt;
-    unsigned lcv_rn;
-    unsigned lcv_imm12;
+    const char *lcv_mnem;       // ldr, or ldur for the unscaled form
+    char lcv_addr[40];          // the load's address operand, "[...]"
     size_t lcv_offset;
     char lcv_disasm[ARMLINT_FINDING_LINE_LEN];
 };
@@ -18162,10 +18162,6 @@ bool check_ldr_cvtf_fold(armlint_state *state, const cs_insn *insn,
                 && is_double == state->lcv_is_64bit) {
             char sd = is_double ? 'd' : 's';
             const char *cvt = is_unsigned ? "ucvtf" : "scvtf";
-            unsigned scale = state->lcv_is_64bit ? 8u : 4u;
-            unsigned byte_off = state->lcv_imm12 * scale;
-            char base_buf[8];
-            format_base_reg(base_buf, sizeof(base_buf), state->lcv_rn);
 
             out->name = "load + SCVTF/UCVTF via GPR foldable to "
                 "FP load + convert";
@@ -18173,16 +18169,10 @@ bool check_ldr_cvtf_fold(armlint_state *state, const cs_insn *insn,
             out->insn_count = 2;
             clear_finding_strings(out);
 
-            if (byte_off == 0) {
-                snprintf(out->detail, sizeof(out->detail),
-                    "-> ldr %c%u, [%s] ; %s %c%u, %c%u",
-                    sd, c_rd, base_buf, cvt, sd, c_rd, sd, c_rd);
-            } else {
-                snprintf(out->detail, sizeof(out->detail),
-                    "-> ldr %c%u, [%s, #0x%x] ; %s %c%u, %c%u",
-                    sd, c_rd, base_buf, byte_off, cvt, sd, c_rd,
-                    sd, c_rd);
-            }
+            snprintf(out->detail, sizeof(out->detail),
+                "-> %s %c%u, %s ; %s %c%u, %c%u",
+                state->lcv_mnem, sd, c_rd, state->lcv_addr, cvt, sd, c_rd,
+                sd, c_rd);
             finding_rewrite_tail(out);
             snprintf(out->lines[0], sizeof(out->lines[0]),
                 "%s", state->lcv_disasm);
@@ -18201,18 +18191,36 @@ bool check_ldr_cvtf_fold(armlint_state *state, const cs_insn *insn,
         state->lcv_active = false;
     }
 
-    // (2) Open: a plain unsigned-offset LDR W/X? The byte and
-    //     halfword loads have no in-SIMD conversion width, and the
-    //     sign-extending loads change the integer value's width, so
-    //     neither opens. Rt = 31 discards the load.
-    unsigned size, imm12, rn, rt;
-    if (decode_ldr_uimm_any_size(op, &size, &imm12, &rn, &rt)
-            && size >= 2u && rt != 31) {
+    // (2) Open: a plain LDR W/X with an immediate offset, in either
+    //     spelling, or a register offset? The FP load has the same
+    //     address forms at the same sizes, so the address carries
+    //     over as written. The byte and halfword loads have no
+    //     in-SIMD conversion width, and the sign-extending loads
+    //     change the integer value's width, so neither opens. Rt = 31
+    //     discards the load. The writeback forms are left alone.
+    mem_access ld = { 0 };
+    if (decode_mem_access(op, &ld) && !ld.is_pair && !ld.is_fp
+            && !ld.is_store && ((op >> 22) & 0x3u) == 1u
+            && ld.scale >= 2u && ld.rt != 31
+            && (ld.mode == MEM_OFFSET || ld.mode == MEM_REG)) {
+        const char *bracket = strchr(insn->op_str, '[');
+        if (ld.mode == MEM_OFFSET) {
+            char base_buf[8];
+            format_base_reg(base_buf, sizeof(base_buf), ld.rn);
+            format_addr(state->lcv_addr, sizeof(state->lcv_addr), base_buf,
+                        ld.byte_off);
+        } else if (bracket != NULL
+                && strlen(bracket) < sizeof(state->lcv_addr)) {
+            // The index operand as the disassembler spells it.
+            snprintf(state->lcv_addr, sizeof(state->lcv_addr), "%s",
+                     bracket);
+        } else {
+            return false;
+        }
         state->lcv_active = true;
-        state->lcv_is_64bit = (size == 3u);
-        state->lcv_rt = rt;
-        state->lcv_rn = rn;
-        state->lcv_imm12 = imm12;
+        state->lcv_is_64bit = (ld.scale == 3u);
+        state->lcv_rt = ld.rt;
+        state->lcv_mnem = ld.unscaled ? "ldur" : "ldr";
         state->lcv_offset = offset;
         snprintf(state->lcv_disasm, sizeof(state->lcv_disasm),
             "%s %s", insn->mnemonic, insn->op_str);

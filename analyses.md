@@ -3873,8 +3873,15 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
 * The rewrite stops writing the GPR entirely, so the loaded register
   must be dead afterward; the conversion writes only an FP register
   and can never kill it, so the finding always defers through the
-  forward register-liveness scan. v1 matches the unsigned-offset
-  addressing form only, like the other load-rewriting folds.
+  forward register-liveness scan.
+* The load may have an immediate offset in either spelling or a
+  register offset; the FP load has the same address forms at the same
+  sizes, so the address carries over as written
+  (`ldr x8, [x1, x2, lsl #3] ; ucvtf d0, x8` ->
+  `ldr d0, [x1, x2, lsl #3] ; ucvtf d0, d0`, and `ldur` stays
+  `ldur`). The writeback forms are left alone: no corpus has one
+  feeding a conversion. The unscaled and register-offset loads were
+  added 2026-12-03: V8 91 -> 295, SpiderMonkey wasm 1,625 -> 2,511.
 
 ## low-32 zero-extension foldable to MOV Wd, Wn
 

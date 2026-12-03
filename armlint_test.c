@@ -11723,6 +11723,78 @@ static void test_mov_reg_offset_ext(void)
     }
 }
 
+// check_ldr_cvtf_fold beyond the unsigned-offset load: the unscaled
+// spelling and the register offsets.
+static void test_ldr_cvtf_fold_modes(void)
+{
+    static const struct test_ldr_cvtf_fold_modes_case {
+        uint32_t words[8];
+        unsigned n;
+        int expect;
+        const char *detail;
+    } t0_cases[] = {
+        // The unscaled spelling keeps its mnemonic and offset.
+        // ldur w9, [x1, #-4]; scvtf s0, w9; mov x9, #0xd1ed; ret
+        { { 0xB85FC029u, 0x1E220120u, 0xD29A3DA9u, 0xD65F03C0u },
+          4, 1, "-> ldur s0, [x1, #-0x4] ; scvtf s0, s0" },
+        // ldur x9, [sp, #3]; ucvtf d1, x9; mov x9, #0xd1ed; ret
+        { { 0xF84033E9u, 0x9E630121u, 0xD29A3DA9u, 0xD65F03C0u },
+          4, 1, "-> ldur d1, [sp, #0x3] ; ucvtf d1, d1" },
+        // A register offset, plain, scaled and extended; the load into
+        // its own index.
+        // ldr x9, [x1, x2]; ucvtf d3, x9; mov x9, #0xd1ed; ret
+        { { 0xF8626829u, 0x9E630123u, 0xD29A3DA9u, 0xD65F03C0u },
+          4, 1, "-> ldr d3, [x1, x2] ; ucvtf d3, d3" },
+        // ldr w9, [x1, x2, lsl #2]; scvtf s0, w9; mov x9, #0xd1ed; ret
+        { { 0xB8627829u, 0x1E220120u, 0xD29A3DA9u, 0xD65F03C0u },
+          4, 1, "-> ldr s0, [x1, x2, lsl #2] ; scvtf s0, s0" },
+        // ldr x9, [sp, w2, sxtw #3]; scvtf d0, x9; mov x9, #0xd1ed; ret
+        { { 0xF862DBE9u, 0x9E620120u, 0xD29A3DA9u, 0xD65F03C0u },
+          4, 1, "-> ldr d0, [sp, w2, sxtw #3] ; scvtf d0, d0" },
+        // ldr x9, [x1, x9]; scvtf d0, x9; mov x9, #0xd1ed; ret
+        { { 0xF8696829u, 0x9E620120u, 0xD29A3DA9u, 0xD65F03C0u },
+          4, 1, "-> ldr d0, [x1, x9] ; scvtf d0, d0" },
+        // Negatives: the widths differ; the register read afterwards; a
+        // writeback load; a sign-extending load.
+        // ldr w9, [x1, x2]; scvtf d0, w9; mov x9, #0xd1ed; ret
+        { { 0xB8626829u, 0x1E620120u, 0xD29A3DA9u, 0xD65F03C0u },
+          4, 0, NULL },
+        // ldr x9, [x1, x2]; scvtf d0, x9; str x9, [x1]; ret
+        { { 0xF8626829u, 0x9E620120u, 0xF9000029u, 0xD65F03C0u },
+          4, 0, NULL },
+        // ldr x9, [x1, #8]!; scvtf d0, x9; mov x9, #0xd1ed; ret
+        { { 0xF8408C29u, 0x9E620120u, 0xD29A3DA9u, 0xD65F03C0u },
+          4, 0, NULL },
+        // ldrsw x9, [x1, x2]; scvtf d0, x9; mov x9, #0xd1ed; ret
+        { { 0xB8A26829u, 0x9E620120u, 0xD29A3DA9u, 0xD65F03C0u },
+          4, 0, NULL },
+    };
+    static const struct {
+        const char *name;
+        const struct test_ldr_cvtf_fold_modes_case *cases;
+        size_t n;
+    } tables[] = {
+        { "load + SCVTF/UCVTF via GPR foldable to FP load + convert",
+          t0_cases, sizeof(t0_cases) / sizeof(t0_cases[0]) },
+    };
+    char detail[ARMLINT_FINDING_DETAIL_LEN];
+    for (size_t t = 0; t < sizeof(tables) / sizeof(tables[0]); t++) {
+        for (size_t i = 0; i < tables[t].n; i++) {
+            const struct test_ldr_cvtf_fold_modes_case *c = &tables[t].cases[i];
+            detail[0] = '\0';
+            int got = run_lvn_words(c->words, c->n, tables[t].name, detail,
+                                    sizeof(detail));
+            if (got != c->expect
+                    || (c->detail != NULL
+                        && strcmp(detail, c->detail) != 0)) {
+                fprintf(stderr, "test_ldr_cvtf_fold_modes table %zu case %zu: %d findings, "
+                        "detail \"%s\"\n", t, i, got, detail);
+                assert(0);
+            }
+        }
+    }
+}
+
 // The dead-MOV deferral across direct branches: the register must be
 // dead at the target (reg_dead_at_target) and, for a conditional
 // branch, on the fall-through too. The two-ADD fold stands in for
@@ -23260,6 +23332,7 @@ int main(void)
     test_mov_reg_offset_shared();
     test_mov_reg_offset_split_up();
     test_mov_reg_offset_ext();
+    test_ldr_cvtf_fold_modes();
     test_and_mov_cmp_ubfx();
     test_mov_cage_orr_add();
     test_cheap_const_copy();
