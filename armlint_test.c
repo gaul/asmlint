@@ -11366,6 +11366,112 @@ static void test_mov_reg_offset_fp(void)
     }
 }
 
+// check_mov_add_pair_split's single-access arm: a chain added to a
+// base in its own register, then one load or store through the sum.
+static void test_mov_add_single_split(void)
+{
+    static const struct test_mov_add_single_split_case {
+        uint32_t words[8];
+        unsigned n;
+        int expect;
+        const char *detail;
+    } t0_cases[] = {
+        // movz x16, #0x8; movk x16, #0x1, lsl #16; add x16, x1, x16; ldr x0, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2800110u, 0xF2A00030u, 0x8B100030u, 0xF9400200u, 0xD29A3DB0u, 0xD65F03C0u },
+          6, 1, "-> add x16, x1, #0x10, lsl #12 ; ldr x0, [x16, #0x8]" },
+        // One link, and the access's own offset.
+        // mov x16, #0x8008; add x16, x1, x16; ldr w0, [x16, #4]; mov x16, #0xd1ed; ret
+        { { 0xD2900110u, 0x8B100030u, 0xB9400600u, 0xD29A3DB0u, 0xD65F03C0u },
+          5, 1, "-> add x16, x1, #0x8, lsl #12 ; ldr w0, [x16, #0xc]" },
+        // The load writes the register: emitted at once.
+        // movz x16, #0x8; movk x16, #0x1, lsl #16; add x16, x1, x16; ldr x16, [x16]; ret
+        { { 0xD2800110u, 0xF2A00030u, 0x8B100030u, 0xF9400210u, 0xD65F03C0u },
+          5, 1, "-> add x16, x1, #0x10, lsl #12 ; ldr x16, [x16, #0x8]" },
+        // A remainder the size does not divide; one just below 4096; an
+        // unscaled access to begin with.
+        // movz x16, #0x3; movk x16, #0x1, lsl #16; add x16, x1, x16; ldr x0, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2800070u, 0xF2A00030u, 0x8B100030u, 0xF9400200u, 0xD29A3DB0u, 0xD65F03C0u },
+          6, 1, "-> add x16, x1, #0x10, lsl #12 ; ldur x0, [x16, #0x3]" },
+        // movz x16, #0xfffd; movk x16, #0x1, lsl #16; add x16, x1, x16; ldr x0, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD29FFFB0u, 0xF2A00030u, 0x8B100030u, 0xF9400200u, 0xD29A3DB0u, 0xD65F03C0u },
+          6, 1, "-> add x16, x1, #0x20, lsl #12 ; ldur x0, [x16, #-0x3]" },
+        // movz x16, #0x10; movk x16, #0x1, lsl #16; add x16, x1, x16; ldur x0, [x16, #-8]; mov x16, #0xd1ed; ret
+        { { 0xD2800210u, 0xF2A00030u, 0x8B100030u, 0xF85F8200u, 0xD29A3DB0u, 0xD65F03C0u },
+          6, 1, "-> add x16, x1, #0x10, lsl #12 ; ldr x0, [x16, #0x8]" },
+        // FP/SIMD, byte and sign-extending accesses; a store through SP.
+        // movz x16, #0x20; movk x16, #0x1, lsl #16; add x16, x1, x16; str q0, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2800410u, 0xF2A00030u, 0x8B100030u, 0x3D800200u, 0xD29A3DB0u, 0xD65F03C0u },
+          6, 1, "-> add x16, x1, #0x10, lsl #12 ; str q0, [x16, #0x20]" },
+        // movz x16, #0xfff; movk x16, #0x1, lsl #16; add x16, x1, x16; ldrb w0, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD281FFF0u, 0xF2A00030u, 0x8B100030u, 0x39400200u, 0xD29A3DB0u, 0xD65F03C0u },
+          6, 1, "-> add x16, x1, #0x10, lsl #12 ; ldrb w0, [x16, #0xfff]" },
+        // movz x16, #0x4; movk x16, #0x1, lsl #16; add x16, x1, x16; ldrsw x0, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2800090u, 0xF2A00030u, 0x8B100030u, 0xB9800200u, 0xD29A3DB0u, 0xD65F03C0u },
+          6, 1, "-> add x16, x1, #0x10, lsl #12 ; ldrsw x0, [x16, #0x4]" },
+        // movz x16, #0x8; movk x16, #0x1, lsl #16; add x16, sp, x16; str x0, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2800110u, 0xF2A00030u, 0x8B3063F0u, 0xF9000200u, 0xD29A3DB0u, 0xD65F03C0u },
+          6, 1, "-> add x16, sp, #0x10, lsl #12 ; str x0, [x16, #0x8]" },
+        // A negative constant.
+        // movn x16, #0x7; movk x16, #0xfffe, lsl #16; add x16, x1, x16; ldr x0, [x16]; mov x16, #0xd1ed; ret
+        { { 0x928000F0u, 0xF2BFFFD0u, 0x8B100030u, 0xF9400200u, 0xD29A3DB0u, 0xD65F03C0u },
+          6, 1, "-> sub x16, x1, #0x11, lsl #12 ; ldr x0, [x16, #0xff8]" },
+        // Negatives: no remainder fits; the address stored; the register
+        // read afterwards; a prefetch; writeback.
+        // movz x16, #0x801; movk x16, #0x1, lsl #16; add x16, x1, x16; ldr x0, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2810030u, 0xF2A00030u, 0x8B100030u, 0xF9400200u, 0xD29A3DB0u, 0xD65F03C0u },
+          6, 0, NULL },
+        // movz x16, #0x8; movk x16, #0x1, lsl #16; add x16, x1, x16; str x16, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2800110u, 0xF2A00030u, 0x8B100030u, 0xF9000210u, 0xD29A3DB0u, 0xD65F03C0u },
+          6, 0, NULL },
+        // movz x16, #0x8; movk x16, #0x1, lsl #16; add x16, x1, x16; ldr x0, [x16]; str x16, [x1]; ret
+        { { 0xD2800110u, 0xF2A00030u, 0x8B100030u, 0xF9400200u, 0xF9000030u, 0xD65F03C0u },
+          6, 0, NULL },
+        // movz x16, #0x8; movk x16, #0x1, lsl #16; add x16, x1, x16; prfm pldl1keep, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2800110u, 0xF2A00030u, 0x8B100030u, 0xF9800200u, 0xD29A3DB0u, 0xD65F03C0u },
+          6, 0, NULL },
+        // movz x16, #0x8; movk x16, #0x1, lsl #16; add x16, x1, x16; ldr x0, [x16, #8]!; mov x16, #0xd1ed; ret
+        { { 0xD2800110u, 0xF2A00030u, 0x8B100030u, 0xF8408E00u, 0xD29A3DB0u, 0xD65F03C0u },
+          6, 0, NULL },
+    }, t1_cases[] = {
+        // Proven: this fold alone. Unproven, or no plan: the two ADDs.
+        // movz x16, #0x8; movk x16, #0x1, lsl #16; add x16, x1, x16; ldr x0, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2800110u, 0xF2A00030u, 0x8B100030u, 0xF9400200u, 0xD29A3DB0u, 0xD65F03C0u },
+          6, 0, NULL },
+        // movz x16, #0x8; movk x16, #0x1, lsl #16; add x16, x1, x16; ldr x0, [x16]; str x16, [x1]; ret
+        { { 0xD2800110u, 0xF2A00030u, 0x8B100030u, 0xF9400200u, 0xF9000030u, 0xD65F03C0u },
+          6, 1, "-> add x16, x1, #0x10, lsl #12 ; add x16, x16, #0x8 (a cycle more: x1 passes two dependent adds)" },
+        // movz x16, #0x801; movk x16, #0x1, lsl #16; add x16, x1, x16; ldr x0, [x16]; mov x16, #0xd1ed; ret
+        { { 0xD2810030u, 0xF2A00030u, 0x8B100030u, 0xF9400200u, 0xD29A3DB0u, 0xD65F03C0u },
+          6, 1, "-> add x16, x1, #0x10, lsl #12 ; add x16, x16, #0x801 (a cycle more: x1 passes two dependent adds)" },
+    };
+    static const struct {
+        const char *name;
+        const struct test_mov_add_single_split_case *cases;
+        size_t n;
+    } tables[] = {
+        { "MOV + ADD + LDR/STR foldable to ADD/SUB + immediate-offset LDR/STR",
+          t0_cases, sizeof(t0_cases) / sizeof(t0_cases[0]) },
+        { "MOV + ADD/SUB foldable to two immediate ADD/SUBs",
+          t1_cases, sizeof(t1_cases) / sizeof(t1_cases[0]) },
+    };
+    char detail[ARMLINT_FINDING_DETAIL_LEN];
+    for (size_t t = 0; t < sizeof(tables) / sizeof(tables[0]); t++) {
+        for (size_t i = 0; i < tables[t].n; i++) {
+            const struct test_mov_add_single_split_case *c = &tables[t].cases[i];
+            detail[0] = '\0';
+            int got = run_lvn_words(c->words, c->n, tables[t].name, detail,
+                                    sizeof(detail));
+            if (got != c->expect
+                    || (c->detail != NULL
+                        && strcmp(detail, c->detail) != 0)) {
+                fprintf(stderr, "test_mov_add_single_split table %zu case %zu: %d findings, "
+                        "detail \"%s\"\n", t, i, got, detail);
+                assert(0);
+            }
+        }
+    }
+}
+
 // The dead-MOV deferral across direct branches: the register must be
 // dead at the target (reg_dead_at_target) and, for a conditional
 // branch, on the fall-through too. The two-ADD fold stands in for
@@ -22897,6 +23003,7 @@ int main(void)
     test_mov_reg_offset_split();
     test_mov_offset_split_sub_pair();
     test_mov_reg_offset_fp();
+    test_mov_add_single_split();
     test_and_mov_cmp_ubfx();
     test_mov_cage_orr_add();
     test_cheap_const_copy();

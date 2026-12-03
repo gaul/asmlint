@@ -1811,7 +1811,10 @@ static void plant_mem_shape(unsigned shape)
             push_text("%s x%u, x%u, #%u", qop, b, src,
                       (unsigned)(qm & 0xFFFu));
         }
-        bool pair = rr(2) == 0;
+        // Indexed by the chain; or the chain added to the base and a
+        // pair, or a single access, through the sum.
+        unsigned form = rr(3);
+        bool pair = form != 0;
         // The chain: the offset, or for a pair's SUB its negation; a
         // single access now and then scales it.
         static const struct { const char *ld, *st; char reg; unsigned s; }
@@ -1865,6 +1868,28 @@ static void plant_mem_shape(unsigned shape)
                 push_text("add x%u, x%u, x%u", i, i, b);
             } else {
                 push_text("add x%u, x%u, x%u", i, b, i);
+            }
+            if (form == 2) {
+                bool st1 = !load && ak[j].st != NULL;
+                bool fp1 = ak[j].reg == 'd' || ak[j].reg == 's'
+                    || ak[j].reg == 'q';
+                unsigned d = fp1 ? rr(8) : rr(st1 ? 8 : 3) == 0 ? i
+                    : reg_besides(i, i);
+                const char *m = st1 ? ak[j].st : ak[j].ld;
+                unsigned how = rr(4);
+                if (how == 0) {
+                    push_text("%s %c%u, [x%u, #%u]", m, ak[j].reg, d, i,
+                              rr(16) << ak[j].s);
+                } else if (how == 1) {
+                    // The unscaled spelling.
+                    push_text("%s%s %c%u, [x%u, #%d]",
+                              st1 ? "stur" : "ldur", m + 3, ak[j].reg, d, i,
+                              (int)rr(64) - 32);
+                } else {
+                    push_text("%s %c%u, [x%u]", m, ak[j].reg, d, i);
+                }
+                mostly_kill(i);
+                break;
             }
             // A store's data now and then the address itself, which
             // the fold must refuse; a load's now and then its base.
@@ -5099,15 +5124,15 @@ static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
     50, 126, 143, 50, 50, 174, 50, 50, 50, 50, 50, 129, 57,
     // mem 0..22
-    53, 200, 200, 57, 71, 50, 200, 50, 65, 155, 66, 136,
-    200, 83, 50, 50, 53, 71, 61, 200, 66, 57, 192,
+    53, 200, 200, 51, 72, 50, 200, 50, 65, 155, 67, 136,
+    200, 83, 50, 50, 53, 71, 61, 200, 67, 57, 200,
     // arith 0..41
-    200, 200, 122, 123, 200, 175, 149, 58, 82, 200, 200, 200,
-    124, 200, 50, 200, 200, 134, 200, 199, 172, 200, 152, 50,
-    137, 50, 96, 50, 53, 160, 51, 50, 126, 50, 66, 62,
+    200, 200, 123, 123, 200, 175, 149, 58, 83, 200, 200, 200,
+    124, 200, 50, 200, 200, 135, 200, 200, 171, 200, 153, 50,
+    138, 50, 87, 50, 53, 160, 51, 50, 126, 50, 67, 62,
     65, 50, 50, 55, 136, 50,
     // fp 0..11
-    76, 91, 50, 59, 55, 55, 151, 76, 50, 50, 58, 109,
+    76, 91, 50, 59, 55, 55, 151, 76, 50, 50, 58, 110,
     // lse 0..2
     50, 50, 50,
     // frame 0..5

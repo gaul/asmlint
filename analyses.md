@@ -5071,12 +5071,34 @@ there, so they would want the pool bit alone.
   would be needed, "MOV + ADD/SUB foldable to two immediate ADD/SUBs"
   stands aside for this fold and is reported instead only if the
   register's death is not proven, so a sequence is counted once.
+* **A single load or store through the sum** folds the same way,
+  reported as "MOV + ADD + LDR/STR foldable to ADD/SUB +
+  immediate-offset LDR/STR":
+
+  ```
+  mov  x16, #0x8
+  movk x16, #0x1, lsl #16
+  add  x16, x1, x16
+  ldr  x0, [x16]
+                            ->  add x16, x1, #0x10, lsl #12
+                                ldr x0, [x16, #0x8]
+  ```
+
+  Either immediate spelling of the access is read, integer or
+  FP/SIMD. The remainder is a scaled offset where the access size
+  divides it, else an unscaled one within -256..255, rounding the
+  shifted part up when that is what fits (`0x1fffd` is
+  `add #0x20, lsl #12` and `ldur #-0x3`). "ADD + LDR/STR foldable to
+  register-offset LDR/STR" would rewrite the same ADD and access and
+  keep the chain; it leaves the sequence to this fold. librustc_driver
+  5, clang 8, the other corpora none (2026-12-03).
 * **Corpus, 2026-12-03:** none in V8, SpiderMonkey, Firefox,
   librustc_driver or clang; none of them assembles through VIXL's
   pair macro. The shape is VIXL's (ART, and the generated
   MacroAssembler calls the work item was found with).
-* **Verification.** `test_mov_offset_split_sub_pair` (19 pair cases and
-  3 for the two-ADD downgrade), `fixtures/mov_add_pair_split.s`, and
+* **Verification.** `test_mov_offset_split_sub_pair` (20 pair cases and
+  3 for the two-ADD downgrade), `test_mov_add_single_split` (16 and
+  3), `fixtures/mov_add_pair_split.s`, and
   `tools/rwfuzz` mem shape 22.
 
 ## MUL + ADD/SUB foldable to MADD/MSUB

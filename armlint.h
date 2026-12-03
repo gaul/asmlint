@@ -2669,6 +2669,12 @@ bool check_mov_reg_offset_split(armlint_state *state, const cs_insn *insn,
 // fails, check_mov_add_sub_split's two-ADD rewrite of the chain and
 // ADD is reported instead. Reported as "MOV + ADD + LDP/STP foldable
 // to ADD/SUB + immediate-offset LDP/STP".
+//
+// A single LDR/STR through the sum, in either immediate spelling,
+// folds the same way -- the remainder a scaled offset where the access
+// size divides it, else an unscaled one -- as "MOV + ADD + LDR/STR
+// foldable to ADD/SUB + immediate-offset LDR/STR";
+// check_add_ldr_register_offset leaves that sequence to it.
 bool check_mov_add_pair_split(armlint_state *state, const cs_insn *insn,
                               size_t offset, armlint_finding *out);
 

@@ -37,6 +37,28 @@ _main:
     mov     x16, #0
     ret
 
+    // A single access through the sum:
+    // 5a) A load, and a one-link store with its own offset.
+    mov     x16, #0x8
+    movk    x16, #0x1, lsl #16
+    add     x16, x1, x16
+    ldr     x0, [x16]           // -> add x16, x1, #0x10, lsl #12 ; ldr x0, [x16, #0x8]
+    mov     x16, #0x8008
+    add     x16, x1, x16
+    str     w0, [x16, #4]       // -> add x16, x1, #0x8, lsl #12 ; str w0, [x16, #0xc]
+    // 5b) A remainder just below 4096 rounds up to an unscaled load;
+    //     a vector load into nothing the register file shares.
+    mov     x16, #0xfffd
+    movk    x16, #0x1, lsl #16
+    add     x16, x1, x16
+    ldr     x0, [x16]           // -> add x16, x1, #0x20, lsl #12 ; ldur x0, [x16, #-0x3]
+    mov     x16, #0x20
+    movk    x16, #0x1, lsl #16
+    add     x16, x1, x16
+    ldr     q16, [x16]          // -> add x16, x1, #0x10, lsl #12 ; ldr q16, [x16, #0x20]
+    mov     x16, #0
+    ret
+
     // Negatives:
     // 6) The register read afterwards: the two-ADD split of the chain
     //    and ADD is reported instead.
@@ -60,5 +82,12 @@ _main:
     mov     x16, #0x10000
     add     x16, x2, x16
     ldp     x0, x1, [x16]
+    mov     x16, #0
+    // 10) A single access whose remainder no offset holds: the
+    //     two-ADD split.
+    mov     x16, #0x801
+    movk    x16, #0x1, lsl #16
+    add     x16, x1, x16
+    ldr     x0, [x16]
     mov     x16, #0
     ret

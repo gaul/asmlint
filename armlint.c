@@ -1213,6 +1213,11 @@ struct armlint_state {
     bool map_fb_valid;
     size_t map_fb_offset;
     armlint_finding map_fb;
+    // The access at map_took_offset closed this fold:
+    // check_add_ldr_register_offset, whose rewrite of the ADD and the
+    // access keeps the chain, leaves the sequence to it.
+    bool map_took;
+    size_t map_took_offset;
 
     // Pending unsigned-offset load awaiting an adjacent in-place
     // sign-extend (SXTB/SXTH/SXTW) of the loaded register -- the pair
@@ -2726,6 +2731,7 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     state->ixo_stage = 0;
     state->map_active = false;
     state->map_fb_valid = false;
+    state->map_took = false;
     state->cpy_active = false;
     state->lfm_active = false;
     state->fst_active = false;
@@ -12659,12 +12665,13 @@ struct pair_split {
     bool sub;           // SUB #hi, LSL #12 rather than ADD
     unsigned hi;
     int lo;             // the pair's new byte offset
-    bool load;
-    bool loads_rd;      // a GPR load into RD: it dies at the pair
-    const char *mnem;
-    char rc;            // w, x, s, d or q
-    unsigned rt, rt2;
+    bool pair;
+    bool loads_rd;      // a GPR load into RD: it dies at the access
+    char head[32];      // "ldp x0, x1", "ldur d0": all but the address
 };
+
+static bool mov_add_access_plan(int64_t off, unsigned rd, uint32_t op,
+                                struct pair_split *ps);
 
 static bool mov_add_pair_plan(int64_t off, unsigned rd, uint32_t op,
                               struct pair_split *ps)
@@ -12679,22 +12686,24 @@ static bool mov_add_pair_plan(int64_t off, unsigned rd, uint32_t op,
     unsigned rt = op & 0x1Fu;
     unsigned rt2 = (op >> 10) & 0x1Fu;
     int scale;
-    ps->mnem = load ? "ldp" : "stp";
+    const char *mnem = load ? "ldp" : "stp";
+    char rc;
+    ps->pair = true;
     if (v) {
         if (opc == 3u) {
             return false;
         }
         scale = 4 << opc;
-        ps->rc = "sdq"[opc];
+        rc = "sdq"[opc];
         ps->loads_rd = false;
     } else {
         if (opc == 3u || (opc == 1u && !load)) {
             return false;       // unallocated; STGP
         }
         scale = opc == 2u ? 8 : 4;
-        ps->rc = opc == 0u ? 'w' : 'x';
+        rc = opc == 0u ? 'w' : 'x';
         if (opc == 1u) {
-            ps->mnem = "ldpsw";
+            mnem = "ldpsw";
         }
         if (!load && (rt == rd || rt2 == rd)) {
             return false;
@@ -12728,9 +12737,15 @@ static bool mov_add_pair_plan(int64_t off, unsigned rd, uint32_t op,
         ps->hi = (unsigned)(h < 0 ? -h : h);
         ps->lo = (int)lo;
     }
-    ps->load = load;
-    ps->rt = rt;
-    ps->rt2 = rt2;
+    char r1[8], r2[8];
+    if (v) {
+        snprintf(r1, sizeof(r1), "%c%u", rc, rt);
+        snprintf(r2, sizeof(r2), "%c%u", rc, rt2);
+    } else {
+        format_reg(r1, sizeof(r1), rc, rt);
+        format_reg(r2, sizeof(r2), rc, rt2);
+    }
+    snprintf(ps->head, sizeof(ps->head), "%s %s, %s", mnem, r1, r2);
     return found;
 }
 
@@ -12856,7 +12871,7 @@ bool check_mov_add_sub_split(armlint_state *state, const cs_insn *insn,
     // emits now when the ADD/SUB overwrites the constant register, and
     // otherwise once a later instruction proves that register dead.
     if (rd == state->mov_rd) {
-        // An LDP/STP through the sum, next, takes the low part as its
+        // An access through the sum, next, takes the low part as its
         // own offset: check_mov_add_pair_split reports the shorter
         // rewrite, and this one only if that register's death is not
         // proven.
@@ -12864,9 +12879,9 @@ bool check_mov_add_sub_split(armlint_state *state, const cs_insn *insn,
         int64_t off = is_sub != crossed ? -(int64_t)mag : (int64_t)mag;
         if (sf && state->buf != NULL && offset + 8u <= state->buf_len
                 && state->mov_insn_count <= ARMLINT_FINDING_LINES - 2u
-                && mov_add_pair_plan(off, rd,
-                                     buf_word_at(state->buf, offset + 4u),
-                                     &ps)) {
+                && mov_add_access_plan(off, rd,
+                                       buf_word_at(state->buf, offset + 4u),
+                                       &ps)) {
             state->map_fb = *out;
             state->map_fb_valid = true;
             state->map_fb_offset = offset;
@@ -22324,6 +22339,12 @@ bool check_add_ldr_register_offset(armlint_state *state,
 
     bool produced = false;
 
+    // check_mov_add_pair_split closed on this access: its rewrite
+    // folds the chain behind the ADD as well.
+    if (state->map_took && state->map_took_offset == offset) {
+        state->add_pending = false;
+    }
+
     // (1) Try to close: is this an unsigned-offset, zero-imm12 integer
     //     load or store consuming the pending ADD as its base? A
     //     sign-extending load folds identically to a plain one: it too
@@ -23156,6 +23177,71 @@ bool check_mov_reg_offset_split(armlint_state *state, const cs_insn *insn,
     return defer_dead_mov(state, out, rc);
 }
 
+// The same for a single load or store through RD, in either immediate
+// spelling: the remainder is a scaled unsigned offset where the access
+// size divides it, else an unscaled one within [-256, 255].
+static bool mov_add_single_plan(int64_t off, unsigned rd, uint32_t op,
+                                struct pair_split *ps)
+{
+    int64_t imm;
+    bool uimm = (op & 0x3B000000u) == 0x39000000u;
+    if (!uimm && (op & 0x3B200C00u) != 0x38000000u) {
+        return false;
+    }
+    if (((op >> 5) & 0x1Fu) != rd) {
+        return false;
+    }
+    // Size, V and opc mean what they do in the register-offset class:
+    // classify through its decoder.
+    reg_offset_access a;
+    if (!decode_reg_offset_access((op & 0xC4C0001Fu) | 0x38200800u, &a)) {
+        return false;       // a prefetch, or unallocated
+    }
+    if (uimm) {
+        imm = (int64_t)((op >> 10) & 0xFFFu) << a.scale;
+    } else {
+        imm = (int64_t)((op >> 12) & 0x1FFu);
+        if (imm >= 256) {
+            imm -= 512;
+        }
+    }
+    if (!a.is_fp && a.is_store && a.rt == rd) {
+        return false;
+    }
+    if (off <= -0x1000000 || off >= 0x1000000) {
+        return false;
+    }
+    int64_t asize = (int64_t)1 << a.scale;
+    int64_t total = off + imm;
+    int64_t fl = total >= 0 ? total >> 12 : -((-total + 4095) >> 12);
+    bool found = false;
+    bool scaled = false;
+    for (int64_t h = fl; h <= fl + 1 && !found; h++) {
+        int64_t lo = total - h * 4096;
+        scaled = lo >= 0 && lo % asize == 0;
+        if (h == 0 || h < -0xFFF || h > 0xFFF
+                || (!scaled && (lo < -256 || lo > 255))) {
+            continue;
+        }
+        found = true;
+        ps->sub = h < 0;
+        ps->hi = (unsigned)(h < 0 ? -h : h);
+        ps->lo = (int)lo;
+    }
+    ps->pair = false;
+    ps->loads_rd = !a.is_fp && !a.is_store && a.rt == rd;
+    snprintf(ps->head, sizeof(ps->head), "%s %s",
+             scaled ? a.mnem : unscaled_mnem(a.mnem), a.rt_buf);
+    return found;
+}
+
+static bool mov_add_access_plan(int64_t off, unsigned rd, uint32_t op,
+                                struct pair_split *ps)
+{
+    return mov_add_pair_plan(off, rd, op, ps)
+        || mov_add_single_plan(off, rd, op, ps);
+}
+
 // === MOV chain + ADD + LDP/STP -> ADD (shifted) + immediate-offset pair ===
 //
 // A pair has no register-offset form, so an offset beyond its signed
@@ -23186,7 +23272,7 @@ bool check_mov_add_pair_split(armlint_state *state, const cs_insn *insn,
         state->map_fb_valid = false;
         struct pair_split ps;
         unsigned rd = state->map_rd;
-        if (!mov_add_pair_plan(state->map_off, rd, op, &ps)) {
+        if (!mov_add_access_plan(state->map_off, rd, op, &ps)) {
             // The two-ADD split stood aside on the same plan.
             if (have_fb) {
                 *out = state->map_fb;
@@ -23195,8 +23281,11 @@ bool check_mov_add_pair_split(armlint_state *state, const cs_insn *insn,
             return false;
         }
         *out = state->map_finding;
-        out->name = "MOV + ADD + LDP/STP foldable to ADD/SUB + "
-                    "immediate-offset LDP/STP";
+        out->name = ps.pair
+            ? "MOV + ADD + LDP/STP foldable to ADD/SUB + "
+              "immediate-offset LDP/STP"
+            : "MOV + ADD + LDR/STR foldable to ADD/SUB + "
+              "immediate-offset LDR/STR";
         out->insn_count++;
         char base_buf[8];
         if (state->map_base == 31) {
@@ -23204,18 +23293,9 @@ bool check_mov_add_pair_split(armlint_state *state, const cs_insn *insn,
         } else {
             snprintf(base_buf, sizeof(base_buf), "x%u", state->map_base);
         }
-        char r1[8], r2[8];
-        if (ps.rc == 'w' || ps.rc == 'x') {
-            format_reg(r1, sizeof(r1), ps.rc, ps.rt);
-            format_reg(r2, sizeof(r2), ps.rc, ps.rt2);
-        } else {
-            snprintf(r1, sizeof(r1), "%c%u", ps.rc, ps.rt);
-            snprintf(r2, sizeof(r2), "%c%u", ps.rc, ps.rt2);
-        }
         int n = snprintf(out->detail, sizeof(out->detail),
-            "-> %s x%u, %s, #0x%x, lsl #12 ; %s %s, %s, [x%u",
-            ps.sub ? "sub" : "add", rd, base_buf, ps.hi,
-            ps.mnem, r1, r2, rd);
+            "-> %s x%u, %s, #0x%x, lsl #12 ; %s, [x%u",
+            ps.sub ? "sub" : "add", rd, base_buf, ps.hi, ps.head, rd);
         if (ps.lo == 0) {
             snprintf(out->detail + n, sizeof(out->detail) - (size_t)n, "]");
         } else {
@@ -23226,6 +23306,8 @@ bool check_mov_add_pair_split(armlint_state *state, const cs_insn *insn,
         finding_rewrite_tail(out);
         snprintf(out->lines[out->insn_count - 1u],
             sizeof(out->lines[0]), "%s %s", insn->mnemonic, insn->op_str);
+        state->map_took = true;
+        state->map_took_offset = offset;
         if (ps.loads_rd) {
             return true;
         }
