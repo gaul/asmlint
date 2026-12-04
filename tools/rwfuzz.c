@@ -72,7 +72,8 @@
 //          registers, FCSEL, UMOV of lane 0, vector self-ops, compares
 //          with zero, EOR3 and BCAX, extends and loads before a
 //          conversion, lanes moved out and sign-extended, a vector
-//          NOT and its AND or ORR, a vector shift right and its ADD
+//          NOT and its AND or ORR, a vector shift right and its ADD,
+//          a widening shift left and its SHL
 //   lse    exclusive-access loops: fetch-and-op, swap, compare-and-swap
 //   frame  leaf functions left by BR x30 or signed and authenticated
 //          with PAC, and SP moved and put back
@@ -3040,8 +3041,8 @@ static void plant_arith(void)
     plant_arith_at(rr(ARITH_SHAPES));
 }
 
-// fp's shapes: cases 0..8, its default (9), and 10..15.
-#define FP_SHAPES 16u
+// fp's shapes: cases 0..8, its default (9), and 10..16.
+#define FP_SHAPES 17u
 
 static void plant_fp_at(unsigned shape)
 {
@@ -3352,6 +3353,40 @@ static void plant_fp_at(unsigned shape)
         if (to != a && rr(5) != 0) {
             if (rr(4) == 0) {
                 push_text("eor v%u.16b, v%u.16b, v%u.16b", b, b, a);
+            }
+            push_text("movi v%u.2d, #0", a);
+        }
+        break;
+    }
+    case 16: {
+        // A widening shift left and an SHL of the wide lanes: one
+        // widening shift by the sum, or SHLL when the sum is the
+        // narrow lane's size. Sums past that do not fold, nor does an
+        // SHL of other lanes or of 64 bits. The widened value's
+        // register, where the SHL writes another, is then mostly
+        // overwritten, and now and then read first.
+        static const char *const wd[] = { "8h", "4s", "2d" };
+        static const char *const nl[] = { "8b", "4h", "2s" };
+        static const char *const nh[] = { "16b", "8h", "4s" };
+        static const char *const sl[] = { "4h", "2s", "4s", "8h", "2d" };
+        unsigned j = rr(3);
+        unsigned bits = 8u << j;
+        bool up = rr(4) == 0;
+        unsigned m = rr(3) == 0 ? rr(bits) : 0;
+        unsigned n = rr(8) == 0 ? rr(2u * bits)
+                                : rr(bits - m + 1u + (rr(4) == 0 ? 1u : 0u));
+        push_text("%sshll%s v%u.%s, v%u.%s, #%u", rr(2) == 0 ? "u" : "s",
+                  up ? "2" : "", a, wd[j], rr(6) == 0 ? a : b,
+                  up ? nh[j] : nl[j], m);
+        if (rr(10) == 0) {
+            unsigned k = rr(5);
+            push_text("shl v%u.%s, v%u.%s, #%u", d, sl[k], a, sl[k], rr(8));
+        } else {
+            push_text("shl v%u.%s, v%u.%s, #%u", d, wd[j], a, wd[j], n);
+        }
+        if (d != a && rr(5) != 0) {
+            if (rr(4) == 0) {
+                push_text("eor v%u.16b, v%u.16b, v%u.16b", c, c, a);
             }
             push_text("movi v%u.2d, #0", a);
         }
@@ -5314,18 +5349,18 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 131, 144, 50, 50, 179, 50, 50, 50, 50, 50, 133, 59,
+    50, 130, 140, 50, 50, 185, 50, 50, 50, 50, 50, 133, 59,
     // mem 0..22
-    76, 200, 200, 61, 51, 50, 200, 50, 71, 160, 67, 139,
-    200, 91, 51, 51, 55, 72, 61, 200, 68, 59, 200,
+    53, 200, 200, 78, 51, 50, 200, 50, 74, 160, 68, 139,
+    200, 93, 51, 51, 55, 75, 64, 200, 69, 59, 200,
     // arith 0..41
-    200, 200, 126, 126, 200, 182, 154, 60, 79, 200, 200, 200,
-    125, 200, 50, 200, 200, 134, 200, 200, 181, 200, 156, 50,
-    140, 50, 98, 50, 54, 159, 52, 50, 128, 50, 68, 64,
-    66, 50, 50, 56, 135, 50,
-    // fp 0..15
-    77, 90, 51, 57, 56, 56, 155, 78, 50, 50, 59, 107,
-    64, 62, 77, 80,
+    200, 200, 126, 127, 200, 182, 156, 60, 81, 200, 200, 200,
+    125, 200, 50, 200, 200, 136, 200, 200, 187, 200, 153, 50,
+    139, 50, 91, 50, 55, 163, 53, 50, 130, 50, 69, 64,
+    67, 50, 50, 57, 136, 50,
+    // fp 0..16
+    78, 93, 51, 56, 57, 56, 155, 78, 50, 50, 59, 109,
+    65, 63, 79, 84, 64,
     // lse 0..2
     50, 50, 50,
     // frame 0..5

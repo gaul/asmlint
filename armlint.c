@@ -1344,6 +1344,21 @@ struct armlint_state {
     size_t vsr_offset;
     char vsr_disasm[ARMLINT_FINDING_LINE_LEN];
 
+    // Pending USHLL/SSHLL (UXTL/SXTL when the shift is 0) awaiting an
+    // adjacent SHL of its result (check_vector_shll_fold). vwl_size
+    // is the narrow lane size (0 = B .. 2 = S), vwl_shift the
+    // widening shift, vwl_unsigned and vwl_upper its U bit and
+    // whether it reads the top half (USHLL2).
+    bool vwl_active;
+    bool vwl_unsigned;
+    bool vwl_upper;
+    unsigned vwl_size;
+    unsigned vwl_shift;
+    unsigned vwl_rt;
+    unsigned vwl_rx;
+    size_t vwl_offset;
+    char vwl_disasm[ARMLINT_FINDING_LINE_LEN];
+
     bool lsx_active;
     bool lsx_signed;
     unsigned lsx_size;
@@ -2862,6 +2877,7 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     state->nrl_active = false;
     state->vsr_active = false;
     state->lcf_active = false;
+    state->vwl_active = false;
     state->add_pending = false;
     state->addi_pending = false;
     state->mf_active = false;
@@ -27430,6 +27446,92 @@ bool check_vector_sra_fold(armlint_state *state, const cs_insn *insn,
     return false;
 }
 
+// === USHLL/SSHLL (UXTL/SXTL) + SHL of the result -> one shift ===
+//
+//   uxtl v1.8h, v2.8b ; shl v1.8h, v1.8h, #3   -> ushll v1.8h, v2.8b, #3
+//   ushll v1.8h, v2.8b, #7 ; shl v1.8h, v1.8h, #1
+//                                              -> shll v1.8h, v2.8b, #8
+// Widening and then shifting left by m and by n is widening and
+// shifting by m + n. USHLL and SSHLL take a shift below the narrow
+// lane's size; at exactly that size the extension is shifted out
+// whole, and SHLL, which takes no other shift, is the instruction.
+// Past it the narrow lane's own top bits are lost and no one
+// instruction says so.
+bool check_vector_shll_fold(armlint_state *state, const cs_insn *insn,
+                            size_t offset, armlint_finding *out)
+{
+    if (insn->size != 4) {
+        state->vwl_active = false;
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+    bool produced = false;
+
+    if (state->vwl_active) {
+        // Strict adjacency.
+        state->vwl_active = false;
+        unsigned t = state->vwl_rt;
+        unsigned esize = 8u << state->vwl_size;
+        unsigned immhb = (op >> 16) & 0x7Fu;
+        // SHL, 128-bit, on the wide lanes: immh:immb is the wide lane
+        // size plus the shift.
+        if ((op & 0xFF80FC00u) == 0x4F005400u
+                && immhb >= 2u * esize && immhb < 4u * esize
+                && ((op >> 5) & 0x1Fu) == t
+                && state->vwl_shift + (immhb - 2u * esize) <= esize) {
+            static const char *const wide[3] = { "8h", "4s", "2d" };
+            static const char *const narrow[3][2] = {
+                { "8b", "16b" }, { "4h", "8h" }, { "2s", "4s" },
+            };
+            unsigned total = state->vwl_shift + (immhb - 2u * esize);
+            unsigned rd = op & 0x1Fu;
+            out->name = "vector USHLL/SSHLL + SHL foldable to one "
+                        "widening shift";
+            out->start_offset = state->vwl_offset;
+            out->insn_count = 2;
+            clear_finding_strings(out);
+            snprintf(out->detail, sizeof(out->detail),
+                "-> %sshll%s v%u.%s, v%u.%s, #%u",
+                total == esize ? "" : state->vwl_unsigned ? "u" : "s",
+                state->vwl_upper ? "2" : "", rd, wide[state->vwl_size],
+                state->vwl_rx,
+                narrow[state->vwl_size][state->vwl_upper ? 1 : 0], total);
+            finding_rewrite_tail(out);
+            snprintf(out->lines[0], sizeof(out->lines[0]), "%s",
+                state->vwl_disasm);
+            snprintf(out->lines[1], sizeof(out->lines[1]), "%s %s",
+                insn->mnemonic, insn->op_str);
+            // The widened value is no longer computed: the SHL
+            // overwrites its register, or it must be dead.
+            if (rd == t) {
+                produced = true;
+            } else {
+                defer_dead_fpreg(state, out, t);
+            }
+        }
+    }
+
+    // Open: SSHLL/USHLL(2). immh is one-hot at the narrow lane's
+    // size, and immh:immb that size plus the shift.
+    if ((op & 0x9F80FC00u) == 0x0F00A400u) {
+        unsigned immh = (op >> 19) & 0xFu;
+        unsigned size = immh >= 4u ? 2u : immh >= 2u ? 1u : 0u;
+        if (immh != 0 && immh < 8u) {
+            state->vwl_active = true;
+            state->vwl_unsigned = ((op >> 29) & 1u) != 0;
+            state->vwl_upper = ((op >> 30) & 1u) != 0;
+            state->vwl_size = size;
+            state->vwl_shift = ((op >> 16) & 0x7Fu) - (8u << size);
+            state->vwl_rt = op & 0x1Fu;
+            state->vwl_rx = (op >> 5) & 0x1Fu;
+            state->vwl_offset = offset;
+            snprintf(state->vwl_disasm, sizeof(state->vwl_disasm), "%s %s",
+                insn->mnemonic, insn->op_str);
+        }
+    }
+    return produced;
+}
+
 const armlint_check_fn armlint_check_registry[] = {
     armlint_advance_pending,
     armlint_advance_pending_dc,
@@ -27562,6 +27664,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_lane_sext_fold,
     check_vector_not_fold,
     check_vector_sra_fold,
+    check_vector_shll_fold,
     check_add_ldr_imm_offset,
     check_add_ldr_str_multi_fold,
     check_add_stlr_fold,

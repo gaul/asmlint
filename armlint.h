@@ -3257,6 +3257,28 @@ bool check_vector_not_fold(armlint_state *state, const cs_insn *insn,
 bool check_vector_sra_fold(armlint_state *state, const cs_insn *insn,
                            size_t offset, armlint_finding *out);
 
+// Detect a widening vector shift left (USHLL or SSHLL, UXTL or SXTL
+// when it shifts by 0, and their upper-half forms) whose result the
+// next instruction shifts left again; the pair is one widening
+// shift by the sum:
+//   uxtl v1.8h, v2.8b ; shl v1.8h, v1.8h, #3   -> ushll v1.8h, v2.8b, #3
+//   ushll v1.8h, v2.8b, #7 ; shl v1.8h, v1.8h, #1
+//                                              -> shll v1.8h, v2.8b, #8
+// The SHL is the 128-bit form on the wide lanes and reads the
+// widened value. With m the widening shift and n the SHL's, a sum
+// below the narrow lane's size is USHLL or SSHLL by m + n. A sum of
+// exactly that size shifts the whole extension out of the wide lane,
+// so the signed and unsigned forms agree and SHLL, whose only shift
+// is that size, is the instruction. A larger sum loses the narrow
+// lane's own top bits and does not fold. The widening shift is
+// deleted, so its source is intact at the SHL. The widened value's
+// register is no longer written: the SHL overwrites it, or it must
+// be dead afterwards by the FP/vector register liveness scan.
+// Reported as "vector USHLL/SSHLL + SHL foldable to one widening
+// shift".
+bool check_vector_shll_fold(armlint_state *state, const cs_insn *insn,
+                            size_t offset, armlint_finding *out);
+
 // Detect an X-form ADD-immediate (non-S-variant) immediately followed
 // by an unsigned-offset LDR or STR whose base register equals Rd of
 // the ADD. The pair folds to a single immediate-offset access,

@@ -4080,6 +4080,31 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   the accumulate forms themselves when the shifted value has one
   use; the pairs that remain are mostly those where it has more.
 
+## vector USHLL/SSHLL + SHL foldable to one widening shift
+
+* `uxtl v1.8h, v2.8b ; shl v1.8h, v1.8h, #3` instead of
+  `ushll v1.8h, v2.8b, #3`: `UXTL` and `SXTL` are `USHLL` and `SSHLL`
+  by 0, and a widening shift by `m` followed by a left shift of the
+  wide lanes by `n` is a widening shift by `m + n`.
+* Which instruction depends on the sum against the narrow lane's
+  size. Below it, `USHLL` or `SSHLL` (the producer's) by the sum.
+  At exactly that size the whole extension is shifted out of the
+  wide lane, so the signed and unsigned forms give the same result
+  and `SHLL`, which shifts by that size and no other, is the
+  instruction: `ushll v1.8h, v2.8b, #7 ; shl v1.8h, v1.8h, #1` is
+  `shll v1.8h, v2.8b, #8`. Above it the narrow lane's own top bits
+  are lost, which no single instruction does, and nothing folds.
+* The `SHL` is the 128-bit form on the wide lanes and reads the
+  widened value. A 64-bit `SHL` would zero the top half, which a
+  widening shift cannot. The upper-half producers (`USHLL2`,
+  `SSHLL2`, `UXTL2`, `SXTL2`) fold to the upper-half form.
+* Soundness: the widening shift is deleted, so its source is intact
+  where the `SHL` stood, a widening in place included. The widened
+  value's register is no longer written, so an `SHL` that overwrites
+  it reports immediately and any other defers through the
+  FP/vector-register liveness scan.
+* What it saves: one instruction and a shift's latency.
+
 ## CSSC synthesis (feature-gated: `-m cssc`)
 
 * Armv8.9/9.4 Common Short Sequence Compression gives single

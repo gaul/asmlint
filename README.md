@@ -101,6 +101,7 @@ not yet implemented live in [TODO.md](TODO.md).
 | [`umov`/`mov` of a lane, or `fmov w`/`x` from FP, + `sxtb`/`sxth`/`sxtw` of it](analyses.md#lane-move--sign-extension-foldable-to-smov) | `smov` of the lane |
 | [vector `mvn` + `and`/`orr` of the complement](analyses.md#vector-mvn--andorr-foldable-to-bicorn) | `bic`/`orn` |
 | [vector `ushr`/`sshr`/`urshr`/`srshr` + `add` onto the sum's register](analyses.md#vector-shift-right--add-foldable-to-shift-right-accumulate) | `usra`/`ssra`/`ursra`/`srsra` |
+| [vector `ushll`/`sshll` (or `uxtl`/`sxtl`) + `shl` of the result](analyses.md#vector-ushllsshll--shl-foldable-to-one-widening-shift) | `ushll`/`sshll` by the sum, or `shll` |
 | [`and Xd, Xn, #0xffffffff` / `ubfx Xd, Xn, #0, #32`](analyses.md#low-32-zero-extension-foldable-to-mov-wd-wn) | `mov Wd, Wn` (a rename on Neoverse rather than an ALU op) |
 | [`cmp` + `csel` (max/min shape, incl. against a constant a register holds)](analyses.md#cssc-synthesis-feature-gated--m-cssc) | `smax`/`smin`/`umax`/`umin`, register or `#imm` (`-m cssc`) |
 | [`cmp #0` + `cneg`](analyses.md#cssc-synthesis-feature-gated--m-cssc) | `abs` (`-m cssc`) |

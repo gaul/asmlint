@@ -16513,6 +16513,69 @@ static void test_vector_sra_fold(void)
     }
 }
 
+static void test_vector_shll_fold(void)
+{
+    static const char *const F =
+        "vector USHLL/SSHLL + SHL foldable to one widening shift";
+    // movi v1.2d, #0, which ends v1
+    const uint32_t K = 0x6F00E401u;
+    const struct {
+        uint32_t words[4];
+        size_t n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // uxtl v1.8h, v2.8b ; shl v1.8h, v1.8h, #3
+        { { 0x2F08A441u, 0x4F135421u }, 2, 1, "-> ushll v1.8h, v2.8b, #3" },
+        // sxtl v1.4s, v2.4h ; shl v0.4s, v1.4s, #15 ; movi v1.2d, #0
+        { { 0x0F10A441u, 0x4F2F5420u, K }, 3, 1,
+          "-> sshll v0.4s, v2.4h, #15" },
+        // ushll v1.8h, v2.8b, #7 ; shl v1.8h, v1.8h, #1: the whole
+        // extension shifted out
+        { { 0x2F0FA441u, 0x4F115421u }, 2, 1, "-> shll v1.8h, v2.8b, #8" },
+        // sshll v1.8h, v2.8b, #7 ; shl v1.8h, v1.8h, #1
+        { { 0x0F0FA441u, 0x4F115421u }, 2, 1, "-> shll v1.8h, v2.8b, #8" },
+        // uxtl2 v1.2d, v2.4s ; shl v1.2d, v1.2d, #5: the top half
+        { { 0x6F20A441u, 0x4F455421u }, 2, 1,
+          "-> ushll2 v1.2d, v2.4s, #5" },
+        // ushll v1.8h, v2.8b, #2 ; shl v1.8h, v1.8h, #3
+        { { 0x2F0AA441u, 0x4F135421u }, 2, 1, "-> ushll v1.8h, v2.8b, #5" },
+        // uxtl v1.8h, v1.8b ; shl v1.8h, v1.8h, #3: widened in place,
+        // which the rewrite deletes
+        { { 0x2F08A421u, 0x4F135421u }, 2, 1, "-> ushll v1.8h, v1.8b, #3" },
+        // uxtl v1.2d, v2.2s ; shl v1.2d, v1.2d, #32
+        { { 0x2F20A441u, 0x4F605421u }, 2, 1, "-> shll v1.2d, v2.2s, #32" },
+        // uxtl v1.8h, v2.8b ; shl v1.8h, v1.8h, #9: bit 7 of the byte
+        // is lost
+        { { 0x2F08A441u, 0x4F195421u }, 2, 0, NULL },
+        // ushll v1.8h, v2.8b, #7 ; shl v1.8h, v1.8h, #2
+        { { 0x2F0FA441u, 0x4F125421u }, 2, 0, NULL },
+        // uxtl v1.8h, v2.8b ; shl v1.4h, v1.4h, #3: a 64-bit SHL
+        // zeroes the top half
+        { { 0x2F08A441u, 0x0F135421u }, 2, 0, NULL },
+        // uxtl v1.8h, v2.8b ; shl v1.4s, v1.4s, #3: other lanes
+        { { 0x2F08A441u, 0x4F235421u }, 2, 0, NULL },
+        // uxtl v1.8h, v2.8b ; shl v1.8h, v3.8h, #3: the widened value
+        // is not read
+        { { 0x2F08A441u, 0x4F135461u }, 2, 0, NULL },
+        // uxtl v1.8h, v2.8b ; shl v0.8h, v1.8h, #3: nothing proves v1
+        // dead
+        { { 0x2F08A441u, 0x4F135420u }, 2, 0, NULL },
+        // uxtl v1.8h, v2.8b ; shl v0.8h, v1.8h, #3 ; mov v4.16b,
+        // v1.16b ; movi v1.2d, #0: the widened value is read again
+        { { 0x2F08A441u, 0x4F135420u, 0x4EA11C24u, K }, 4, 0, NULL },
+        // uxtl v1.8h, v2.8b ; add x5, x6, x7 ; shl v1.8h, v1.8h, #3:
+        // not adjacent
+        { { 0x2F08A441u, 0x8B0700C5u, 0x4F135421u }, 3, 0, NULL },
+        // uxtl v1.8h, v2.8b ; ushr v1.8h, v1.8h, #3
+        { { 0x2F08A441u, 0x6F1D0421u }, 2, 0, NULL },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        check_word_case("vector_shll_fold", i, F, cases[i].words, cases[i].n,
+                        cases[i].expect, cases[i].detail);
+    }
+}
+
 static void test_index_offset_fold(void)
 {
     const char *name = "index shift + ADD + register-offset LDR/STR "
@@ -23754,6 +23817,7 @@ int main(void)
     test_lane_sext_fold();
     test_vector_not_fold();
     test_vector_sra_fold();
+    test_vector_shll_fold();
     test_simd_cmp_zero_deferred();
     test_deferral_slots();
     test_vreg_overwrite_forms();
