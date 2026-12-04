@@ -1573,6 +1573,18 @@ struct armlint_state {
     size_t fmn_offset;
     char fmn_disasm[ARMLINT_FINDING_LINE_LEN];
 
+    // Pending scalar FSUB (S or D) awaiting an adjacent FABS of its
+    // destination (check_fsub_fabs_fold): the pair is FABD, whose
+    // pseudocode applies FPAbs to the FPSub result. fab_type is the
+    // ftype field (0 = S, 1 = D).
+    bool fab_active;
+    unsigned fab_type;
+    unsigned fab_rd;
+    unsigned fab_rn;
+    unsigned fab_rm;
+    size_t fab_offset;
+    char fab_disasm[ARMLINT_FINDING_LINE_LEN];
+
     // Pending LDR W/X (immediate or register offset) awaiting an
     // adjacent width-matched SCVTF/UCVTF of the loaded register: the pair
     // routes an int-to-FP conversion through a GPR when loading into
@@ -2821,6 +2833,7 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     state->rem_active = false;
     state->fmn_active = false;
     state->s3_active = false;
+    state->fab_active = false;
     state->asc_active = false;
     state->lcv_active = false;
     state->adf_active = false;
@@ -27029,6 +27042,66 @@ bool check_fmov_str_fold(armlint_state *state, const cs_insn *insn,
     return false;
 }
 
+// === FSUB + FABS of the difference -> FABD ===
+//
+//   fsub d0, d1, d2 ; fabs d0, d0 -> fabd d0, d1, d2
+// FABD's pseudocode is FPSub followed by FPAbs of its result, the two
+// operations the pair performs in the same order, so the fold is
+// bit-exact in every rounding mode, NaNs and FPSR flags included. The
+// FABS must read the difference; a destination other than the
+// difference's register defers until that register is dead.
+bool check_fsub_fabs_fold(armlint_state *state, const cs_insn *insn,
+                          size_t offset, armlint_finding *out)
+{
+    if (insn->size != 4) {
+        state->fab_active = false;
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+    bool produced = false;
+
+    if (state->fab_active) {
+        // Strict adjacency.
+        state->fab_active = false;
+        unsigned type = (op >> 22) & 0x3u;
+        unsigned rd = op & 0x1Fu;
+        if ((op & 0xFF3FFC00u) == 0x1E20C000u && type == state->fab_type
+                && ((op >> 5) & 0x1Fu) == state->fab_rd) {
+            char sd = type ? 'd' : 's';
+            out->name = "FSUB + FABS foldable to FABD";
+            out->start_offset = state->fab_offset;
+            out->insn_count = 2;
+            clear_finding_strings(out);
+            snprintf(out->detail, sizeof(out->detail),
+                "-> fabd %c%u, %c%u, %c%u", sd, rd, sd, state->fab_rn,
+                sd, state->fab_rm);
+            finding_rewrite_tail(out);
+            snprintf(out->lines[0], sizeof(out->lines[0]), "%s",
+                state->fab_disasm);
+            snprintf(out->lines[1], sizeof(out->lines[1]), "%s %s",
+                insn->mnemonic, insn->op_str);
+            if (rd == state->fab_rd) {
+                produced = true;
+            } else {
+                defer_dead_fpreg(state, out, state->fab_rd);
+            }
+        }
+    }
+
+    // Open: a scalar FSUB, single or double precision.
+    if ((op & 0xFF20FC00u) == 0x1E203800u && ((op >> 22) & 0x3u) <= 1u) {
+        state->fab_active = true;
+        state->fab_type = (op >> 22) & 0x3u;
+        state->fab_rd = op & 0x1Fu;
+        state->fab_rn = (op >> 5) & 0x1Fu;
+        state->fab_rm = (op >> 16) & 0x1Fu;
+        state->fab_offset = offset;
+        snprintf(state->fab_disasm, sizeof(state->fab_disasm), "%s %s",
+            insn->mnemonic, insn->op_str);
+    }
+    return produced;
+}
+
 const armlint_check_fn armlint_check_registry[] = {
     armlint_advance_pending,
     armlint_advance_pending_dc,
@@ -27071,6 +27144,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_mov_madd_fold,
     check_udiv_msub_remainder,
     check_fmul_fneg_fold,
+    check_fsub_fabs_fold,
     check_sha3_fold,
     check_ldr_cvtf_fold,
     check_ldr_literal_const,

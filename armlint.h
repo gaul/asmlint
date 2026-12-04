@@ -2043,6 +2043,20 @@ bool check_udiv_msub_remainder(armlint_state *state, const cs_insn *insn,
 bool check_fmul_fneg_fold(armlint_state *state, const cs_insn *insn,
                           size_t offset, armlint_finding *out);
 
+// Detect a scalar FSUB (S or D) immediately followed by an FABS of
+// its destination; the pair is a single FABD:
+//   fsub d0, d1, d2 ; fabs d0, d0 -> fabd d0, d1, d2
+// FABD's pseudocode is FPSub followed by FPAbs of its result, which
+// is what the pair computes, in that order: the same rounding, the
+// same NaN and the same FPSR flags. All three write the whole vector
+// register, zero above the lane. An FABS in place ends the
+// difference's register on the spot; one into another register defers
+// through the FP/vector register liveness scan until the difference's
+// register is dead. Half precision is not matched. Reported as
+// "FSUB + FABS foldable to FABD".
+bool check_fsub_fabs_fold(armlint_state *state, const cs_insn *insn,
+                          size_t offset, armlint_finding *out);
+
 // Detect an int-to-FP conversion routed through a GPR: a plain
 // unsigned-offset LDR W/X immediately followed by a width-matched
 // SCVTF/UCVTF of the loaded register. Loading into the FP register

@@ -4844,6 +4844,30 @@ there, so they would want the pool bit alone.
   the critical path -- `FNMUL` costs the same as `FMUL` on current
   cores, so the negation is free.
 
+## FSUB + FABS foldable to FABD
+
+* `fsub d0, d1, d2 ; fabs d0, d0` instead of `fabd d0, d1, d2`, the
+  scalar absolute difference. `FABD`'s pseudocode is `FPSub` followed
+  by `FPAbs` of its result, the two operations the pair performs, in
+  the same order: the subtraction rounds and raises its exceptions
+  once in both spellings, and the absolute value clears the sign of
+  the same result, a NaN's included. All three instructions write the
+  whole vector register, zero above the lane.
+* Soundness: the `FABS` must read the `FSUB`'s destination, at the
+  same precision. An `FABS` in place overwrites the difference and
+  reports immediately; one into another register defers through the
+  FP/vector-register liveness scan until the difference's register
+  provably dies, as for
+  [`FMUL` + `FNEG`](#fmul--fneg-foldable-to-fnmul). The rewrite reads
+  the subtraction's own sources where the subtraction read them, so
+  a difference written over one of them needs no exclusion.
+* Single and double precision fold; half precision (FEAT_FP16) is not
+  matched.
+* What it saves: one instruction, and the `FABS` leaves the
+  dependency chain. Compilers already select `FABD` for
+  `fabs(a - b)`; the pairs that remain come from JITs, whose
+  absolute-value and subtraction nodes are emitted one by one.
+
 ## MOV #0 + use foldable to ZR
 
 * `mov xd, #0 ; <use xd>` instead of `<use xzr>`. Five consumer

@@ -1,0 +1,23 @@
+FSUB + FABS foldable to FABD at offset: 0x0 <_main>: -> fabd d0, d1, d2 (2 instructions)
+  fsub d0, d1, d2
+  fabs d0, d0
+
+FSUB + FABS foldable to FABD at offset: 0x8 <_main+0x8>: -> fabd s0, s1, s2 (2 instructions)
+  fsub s0, s1, s2
+  fabs s0, s0
+
+FSUB + FABS foldable to FABD at offset: 0x10 <_main+0x10>: -> fabd d0, d0, d2 (2 instructions)
+  fsub d0, d0, d2
+  fabs d0, d0
+
+FSUB + FABS foldable to FABD at offset: 0x18 <_main+0x18>: -> fabd d5, d1, d2 (2 instructions)
+  fsub d0, d1, d2
+  fabs d5, d0
+
+Optimization opportunities by type:
+       4  FSUB + FABS foldable to FABD
+
+Optimization opportunities by function:
+       4  _main
+
+4 optimization opportunities in 20 instructions

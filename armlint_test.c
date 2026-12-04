@@ -13579,6 +13579,51 @@ static void test_fmul_fneg_fold(void)
     assert(run_helper_check(code, 12) == 0);
 }
 
+static void test_fsub_fabs_fold(void)
+{
+    static const char *const F = "FSUB + FABS foldable to FABD";
+    const struct {
+        uint32_t words[4];
+        size_t n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // fsub d0, d1, d2 ; fabs d0, d0
+        { { 0x1E623820u, 0x1E60C000u }, 2, 1, "-> fabd d0, d1, d2" },
+        // fsub s3, s4, s5 ; fabs s3, s3
+        { { 0x1E253883u, 0x1E20C063u }, 2, 1, "-> fabd s3, s4, s5" },
+        // fsub d0, d0, d2 ; fabs d0, d0: the difference's register is a
+        // source, read before it is written either way
+        { { 0x1E623800u, 0x1E60C000u }, 2, 1, "-> fabd d0, d0, d2" },
+        // fsub d0, d1, d2 ; fabs d5, d0 ; fmov d0, d3: the difference is
+        // dead at the FMOV
+        { { 0x1E623820u, 0x1E60C005u, 0x1E604060u }, 3, 1,
+          "-> fabd d5, d1, d2" },
+        // fsub d0, d1, d2 ; fabs d5, d0: nothing proves d0 dead
+        { { 0x1E623820u, 0x1E60C005u }, 2, 0, NULL },
+        // fsub d0, d1, d2 ; fabs d5, d0 ; fadd d6, d0, d0 ; fmov d0, d3:
+        // the difference is read again
+        { { 0x1E623820u, 0x1E60C005u, 0x1E602806u, 0x1E604060u }, 4, 0,
+          NULL },
+        // fsub d0, d1, d2 ; fabs s0, s0: another precision
+        { { 0x1E623820u, 0x1E20C000u }, 2, 0, NULL },
+        // fsub d0, d1, d2 ; fabs d0, d1: not the difference
+        { { 0x1E623820u, 0x1E60C020u }, 2, 0, NULL },
+        // fsub d0, d1, d2 ; fneg d0, d0
+        { { 0x1E623820u, 0x1E614000u }, 2, 0, NULL },
+        // fsub d0, d1, d2 ; add x5, x6, x7 ; fabs d0, d0: not adjacent
+        { { 0x1E623820u, 0x8B0700C5u, 0x1E60C000u }, 3, 0, NULL },
+        // fsub h0, h1, h2 ; fabs h0, h0: half precision
+        { { 0x1EE23820u, 0x1EE0C000u }, 2, 0, NULL },
+        // fadd d0, d1, d2 ; fabs d0, d0
+        { { 0x1E622820u, 0x1E60C000u }, 2, 0, NULL },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        check_word_case("fsub_fabs_fold", i, F, cases[i].words, cases[i].n,
+                        cases[i].expect, cases[i].detail);
+    }
+}
+
 static void test_ldr_cvtf_fold(void)
 {
     uint8_t code[16];
@@ -23384,6 +23429,7 @@ int main(void)
     test_mov_madd_fold();
     test_udiv_msub_remainder();
     test_fmul_fneg_fold();
+    test_fsub_fabs_fold();
     test_ldr_cvtf_fold();
     test_mov_fmov_imm_fold();
     test_fp_zero_to_movi();

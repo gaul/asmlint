@@ -68,9 +68,10 @@
 //          compares, identities, copy chains, extensions a widening
 //          multiply or a shifted logical op makes redundant, copies of
 //          a live zero
-//   fp     FMUL + FNEG, constants through general registers, FCSEL,
-//          UMOV of lane 0, vector self-ops, compares with zero, EOR3 and
-//          BCAX, extends and loads before a conversion
+//   fp     FMUL + FNEG, FSUB + FABS, constants through general
+//          registers, FCSEL, UMOV of lane 0, vector self-ops, compares
+//          with zero, EOR3 and BCAX, extends and loads before a
+//          conversion
 //   lse    exclusive-access loops: fetch-and-op, swap, compare-and-swap
 //   frame  leaf functions left by BR x30 or signed and authenticated
 //          with PAC, and SP moved and put back
@@ -3038,8 +3039,8 @@ static void plant_arith(void)
     plant_arith_at(rr(ARITH_SHAPES));
 }
 
-// fp's shapes: cases 0..8, its default (9), and 10..11.
-#define FP_SHAPES 12u
+// fp's shapes: cases 0..8, its default (9), and 10..12.
+#define FP_SHAPES 13u
 
 static void plant_fp_at(unsigned shape)
 {
@@ -3260,6 +3261,19 @@ static void plant_fp_at(unsigned shape)
         mostly_kill(a);
         break;
     }
+    case 12:
+        // FSUB and an FABS of the difference: FABD. An FABS into
+        // another register leaves the difference's, which is then
+        // often overwritten, and now and then read first.
+        push_text("fsub %c%u, %c%u, %c%u", f, a, f, b, f, c);
+        push_text("fabs %c%u, %c%u", f, d, f, a);
+        if (d != a && rr(2) == 0) {
+            if (rr(4) == 0) {
+                push_text("fadd %c%u, %c%u, %c%u", f, c, f, a, f, b);
+            }
+            push_text("fmov %c%u, %c%u", f, a, f, b);
+        }
+        break;
     default: {
         // Zero broadcast or converted from ZR.
         bool dup = rr(2) == 0;
@@ -5217,21 +5231,22 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 126, 144, 50, 50, 176, 50, 50, 50, 50, 50, 130, 57,
+    50, 130, 142, 50, 50, 179, 50, 50, 50, 50, 50, 135, 56,
     // mem 0..22
-    54, 200, 200, 50, 50, 50, 200, 50, 71, 155, 67, 136,
-    200, 88, 50, 50, 53, 72, 61, 200, 67, 57, 200,
+    51, 200, 200, 54, 50, 50, 200, 50, 69, 156, 66, 138,
+    200, 92, 50, 50, 54, 71, 62, 200, 68, 57, 200,
     // arith 0..41
-    200, 200, 123, 124, 200, 175, 150, 58, 83, 200, 200, 200,
-    124, 200, 50, 200, 200, 135, 200, 199, 173, 200, 153, 50,
-    138, 50, 88, 50, 53, 159, 51, 50, 126, 50, 67, 62,
-    65, 50, 50, 55, 135, 50,
-    // fp 0..11
-    77, 90, 50, 60, 55, 55, 151, 76, 50, 50, 58, 109,
+    200, 200, 122, 122, 200, 178, 151, 59, 86, 200, 200, 200,
+    122, 200, 50, 200, 200, 129, 200, 200, 180, 200, 148, 50,
+    138, 50, 93, 50, 54, 163, 52, 50, 126, 50, 68, 63,
+    66, 50, 50, 55, 140, 50,
+    // fp 0..12
+    75, 92, 50, 61, 56, 56, 151, 77, 50, 50, 58, 108,
+    63,
     // lse 0..2
     50, 50, 50,
     // frame 0..5
-    50, 50, 50, 57, 50, 50,
+    50, 50, 50, 58, 50, 50,
 };
 
 // The weights all draws its shapes by, as running totals: shape_weights,
