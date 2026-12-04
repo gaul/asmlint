@@ -73,7 +73,7 @@
 //          with zero, EOR3 and BCAX, extends and loads before a
 //          conversion, lanes moved out and sign-extended, a vector
 //          NOT and its AND or ORR, a vector shift right and its ADD,
-//          a widening shift left and its SHL
+//          a widening shift left and its SHL, two vector folds at once
 //   lse    exclusive-access loops: fetch-and-op, swap, compare-and-swap
 //   frame  leaf functions left by BR x30 or signed and authenticated
 //          with PAC, and SP moved and put back
@@ -3224,8 +3224,8 @@ static void vector_end(unsigned a, unsigned b)
     }
 }
 
-// fp's shapes: cases 0..8, its default (9), and 10..16.
-#define FP_SHAPES 17u
+// fp's shapes: cases 0..8, its default (9), and 10..17.
+#define FP_SHAPES 18u
 
 static void plant_fp_at(unsigned shape)
 {
@@ -3576,6 +3576,34 @@ static void plant_fp_at(unsigned shape)
                 push_text("eor v%u.16b, v%u.16b, v%u.16b", c, c, a);
             }
             vector_end(a, b);
+        }
+        break;
+    }
+    case 17: {
+        // Two vector folds whose temporaries await their deaths at
+        // once: a complement ANDed into one register, a difference's
+        // absolute value into another. Either temporary is read again
+        // or ended after, in either order, so each proof has to follow
+        // its own register and neither may ride on the other's end.
+        unsigned e = reg_besides(a, b);
+        if (e == c) {
+            e = reg_besides(a, c);
+        }
+        push_text("mvn v%u.16b, v%u.16b", a, c);
+        push_text("and v%u.16b, v%u.16b, v%u.16b", c, c, a);
+        push_text("fsub d%u, d%u, d%u", b, c, e);
+        push_text("fabs d%u, d%u", e, b);
+        unsigned first = rr(2) == 0 ? a : b;
+        unsigned second = first == a ? b : a;
+        if (rr(3) == 0) {
+            push_text("eor v%u.16b, v%u.16b, v%u.16b", c, c, first);
+        } else if (rr(3) != 0) {
+            vector_end(first, c);
+        }
+        if (rr(3) == 0) {
+            push_text("eor v%u.16b, v%u.16b, v%u.16b", c, c, second);
+        } else if (rr(3) != 0) {
+            vector_end(second, c);
         }
         break;
     }
@@ -5536,22 +5564,22 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 130, 146, 50, 50, 169, 50, 50, 50, 50, 50, 146, 59,
+    50, 134, 149, 50, 50, 188, 50, 50, 50, 50, 50, 134, 61,
     // mem 0..22
-    52, 200, 200, 73, 51, 50, 200, 50, 74, 165, 68, 143,
-    200, 92, 51, 51, 56, 76, 63, 200, 70, 59, 200,
+    54, 200, 200, 71, 52, 50, 200, 50, 75, 164, 69, 142,
+    200, 95, 52, 52, 56, 77, 64, 200, 70, 60, 200,
     // arith 0..42
-    200, 200, 126, 126, 200, 182, 154, 60, 84, 200, 200, 200,
-    125, 200, 50, 200, 200, 137, 200, 199, 180, 200, 158, 50,
-    142, 50, 97, 50, 56, 163, 53, 50, 129, 50, 69, 65,
-    67, 50, 50, 57, 142, 50, 50,
-    // fp 0..16
-    77, 94, 51, 52, 50, 56, 155, 80, 50, 50, 59, 113,
-    66, 61, 85, 105, 71,
+    200, 200, 129, 127, 200, 185, 159, 61, 85, 200, 200, 200,
+    128, 200, 50, 200, 200, 139, 200, 200, 192, 200, 159, 50,
+    144, 50, 93, 50, 56, 165, 54, 50, 133, 50, 70, 66,
+    68, 50, 50, 58, 143, 50, 50,
+    // fp 0..17
+    81, 97, 52, 56, 50, 58, 140, 79, 50, 50, 60, 111,
+    50, 64, 50, 108, 73, 81,
     // lse 0..2
     50, 50, 50,
     // frame 0..5
-    50, 50, 50, 59, 50, 50,
+    50, 50, 50, 61, 50, 50,
 };
 
 // The weights all draws its shapes by, as running totals: shape_weights,

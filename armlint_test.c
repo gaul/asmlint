@@ -16280,6 +16280,57 @@ static void test_deferral_slots(void)
     }
 }
 
+// The vector twin of test_deferral_slots: two folds whose temporaries
+// await their deaths at once, each fsub + fabs into another register.
+static void test_fp_deferral_slots(void)
+{
+    static const char *const F = "FSUB + FABS foldable to FABD";
+    const struct {
+        uint32_t words[9];
+        size_t n;
+        int expect;
+    } cases[] = {
+        // fsub d0, d1, d2 ; fabs d5, d0 ; fsub d3, d1, d2 ; fabs d6, d3 ;
+        // fmov d0, d7 ; fmov d3, d7: both temporaries overwritten
+        { { 0x1E623820u, 0x1E60C005u, 0x1E623823u, 0x1E60C066u,
+            0x1E6040E0u, 0x1E6040E3u }, 6, 2 },
+        // ... fmov d3, d7 ; fmov d0, d7: in the other order
+        { { 0x1E623820u, 0x1E60C005u, 0x1E623823u, 0x1E60C066u,
+            0x1E6040E3u, 0x1E6040E0u }, 6, 2 },
+        // ... ldp d0, d3, [x1]: one instruction settles both
+        { { 0x1E623820u, 0x1E60C005u, 0x1E623823u, 0x1E60C066u,
+            0x6D400C20u }, 5, 2 },
+        // ... fadd d16, d0, d0 ; fmov d3, d7 ; fmov d0, d7: the first
+        // temporary is read again
+        { { 0x1E623820u, 0x1E60C005u, 0x1E623823u, 0x1E60C066u,
+            0x1E602810u, 0x1E6040E3u, 0x1E6040E0u }, 7, 1 },
+        // ... fadd d16, d3, d3 ; fmov d0, d7 ; fmov d3, d7: the second
+        { { 0x1E623820u, 0x1E60C005u, 0x1E623823u, 0x1E60C066u,
+            0x1E632870u, 0x1E6040E0u, 0x1E6040E3u }, 7, 1 },
+        // ... fadd d16, d0, d3 ; fmov d0, d7 ; fmov d3, d7: both
+        { { 0x1E623820u, 0x1E60C005u, 0x1E623823u, 0x1E60C066u,
+            0x1E632810u, 0x1E6040E0u, 0x1E6040E3u }, 7, 0 },
+        // ... fmov d0, d7: the second is never overwritten
+        { { 0x1E623820u, 0x1E60C005u, 0x1E623823u, 0x1E60C066u,
+            0x1E6040E0u }, 5, 1 },
+        // ... fsub d4, d1, d2 ; fabs d17, d4 ; fmov d0, d7 ; fmov d3,
+        // d7 ; fmov d4, d7: three at once: the one that has waited
+        // longest gives way
+        { { 0x1E623820u, 0x1E60C005u, 0x1E623823u, 0x1E60C066u,
+            0x1E623824u, 0x1E60C091u, 0x1E6040E0u, 0x1E6040E3u,
+            0x1E6040E4u }, 9, 2 },
+        // fsub d0, d1, d2 ; fabs d5, d0 ; fsub d0, d1, d2 ; fabs d6, d0 ;
+        // fmov d0, d7: one register twice: the second FSUB settles the
+        // first fold
+        { { 0x1E623820u, 0x1E60C005u, 0x1E623820u, 0x1E60C006u,
+            0x1E6040E0u }, 5, 2 },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        check_word_case("fp_deferral_slots", i, F, cases[i].words,
+                        cases[i].n, cases[i].expect, NULL);
+    }
+}
+
 static void test_vreg_overwrite_forms(void)
 {
     static const char *const V =
@@ -24156,6 +24207,7 @@ int main(void)
     test_vector_shll_fold();
     test_simd_cmp_zero_deferred();
     test_deferral_slots();
+    test_fp_deferral_slots();
     test_vreg_overwrite_forms();
     test_vreg_liveness_branches();
     test_aapcs64_liveness();

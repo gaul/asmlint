@@ -2506,6 +2506,11 @@ bool armlint_advance_pending_fp(armlint_state *state,
                                 const cs_insn *insn,
                                 size_t offset, armlint_finding *out);
 
+// The same scan over the second deferral slot: two findings can wait
+// on a vector register's death at once, each on its own register.
+bool armlint_advance_pending_fp2(armlint_state *state, const cs_insn *insn,
+                                 size_t offset, armlint_finding *out);
+
 // Detect a MOV chain materialising an FP bit pattern or a small
 // integer, immediately followed by the GPR -> FP transfer or
 // conversion that consumes it, when FMOV (scalar, immediate) could

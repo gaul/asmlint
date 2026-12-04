@@ -173,8 +173,10 @@ typedef struct {
     char text[ARMLINT_FINDING_LINE_LEN];
 } kv_pend;
 
-// Findings that can await a register's death at once (defer_dead_mov).
+// Findings that can await a register's death at once (defer_dead_mov),
+// and a vector register's (defer_dead_fpreg).
 #define PENDING_MZ_SLOTS 2
+#define PENDING_FP_SLOTS 2
 
 struct armlint_state {
     // MOV chain (MOVZ/MOVN, or an ORR of a bitmask immediate into ZR,
@@ -943,14 +945,17 @@ struct armlint_state {
     int pending_lse_watch[2];
     armlint_finding pending_lse_finding;
 
-    // Deferred finding gated on an FP/vector register's death,
-    // advanced by armlint_advance_pending_fp -- the FP twin of the
-    // pending_mz slots, but one slot: a second deferral replaces a
-    // finding still waiting.
-    bool pending_fp_active;
-    unsigned pending_fp_window;
-    int pending_fp_reg;
-    armlint_finding pending_fp_finding;
+    // Deferred findings gated on an FP/vector register's death, each
+    // advanced by its own registry entry (armlint_advance_pending_fp,
+    // armlint_advance_pending_fp2) -- the FP twin of the pending_mz
+    // slots: PENDING_FP_SLOTS findings wait at once, each on its own
+    // register.
+    struct pending_fp_slot {
+        bool active;
+        unsigned window;
+        int reg;
+        armlint_finding finding;
+    } pending_fp[PENDING_FP_SLOTS];
 
     // Pending halves of the SUB + identical-operand CMP pair (either
     // order): a non-S SUB awaiting the CMP, and a CMP awaiting the
@@ -2910,7 +2915,9 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     state->jt_stage = 0;
     state->lse_stage = 0;
     state->pending_lse_active = false;
-    state->pending_fp_active = false;
+    for (unsigned i = 0; i < PENDING_FP_SLOTS; i++) {
+        state->pending_fp[i].active = false;
+    }
     // The adjacency pairs: each takes the previous decoded instruction
     // for the one before, so a region boundary has to end them too, or
     // a masked word between two instructions vanishes. Four of them --
@@ -6287,14 +6294,16 @@ static liveness_t classify_fpreg_liveness(const cs_insn *insn, int reg)
 // Forward vector-register liveness scan for a deferred finding whose
 // rewrite deletes the producer of an FP/vector temporary, parallel to
 // armlint_advance_pending_mz.
-bool armlint_advance_pending_fp(armlint_state *state, const cs_insn *insn,
-                                size_t offset, armlint_finding *out)
+static bool advance_pending_fp_slot(armlint_state *state, unsigned slot,
+                                    const cs_insn *insn, size_t offset,
+                                    armlint_finding *out)
 {
-    if (!state->pending_fp_active) {
+    struct pending_fp_slot *s = &state->pending_fp[slot];
+    if (!s->active) {
         return false;
     }
     if (insn->size != 4) {
-        state->pending_fp_active = false;
+        s->active = false;
         return false;
     }
     // A direct branch is followed, as the general-register scan
@@ -6306,50 +6315,88 @@ bool armlint_advance_pending_fp(armlint_state *state, const cs_insn *insn,
     bool conditional;
     if (direct_branch_target(insn_word(insn), offset, &target,
                              &conditional)) {
-        if (!vreg_dead_at_target(state, target,
-                                 (unsigned)state->pending_fp_reg)) {
-            state->pending_fp_active = false;
+        if (!vreg_dead_at_target(state, target, (unsigned)s->reg)) {
+            s->active = false;
             return false;
         }
         if (!conditional) {
-            *out = state->pending_fp_finding;
-            state->pending_fp_active = false;
+            *out = s->finding;
+            s->active = false;
             return true;
         }
-        if (state->pending_fp_window == 0 || --state->pending_fp_window == 0) {
-            state->pending_fp_active = false;
+        if (s->window == 0 || --s->window == 0) {
+            s->active = false;
         }
         return false;
     }
-    switch (classify_fpreg_liveness(insn, state->pending_fp_reg)) {
+    switch (classify_fpreg_liveness(insn, s->reg)) {
     case LIV_OVERWRITE:
-        *out = state->pending_fp_finding;
-        state->pending_fp_active = false;
+        *out = s->finding;
+        s->active = false;
         return true;
     case LIV_READ:
     case LIV_TERM_SAFE:
     case LIV_TERM_UNSAFE:
-        state->pending_fp_active = false;
+        s->active = false;
         return false;
     case LIV_UNKNOWN:
-        if (state->pending_fp_window == 0 || --state->pending_fp_window == 0) {
-            state->pending_fp_active = false;
+        if (s->window == 0 || --s->window == 0) {
+            s->active = false;
         }
         return false;
     }
     return false;
 }
 
+// One registry entry per slot: a check function yields one finding a
+// call, and two slots can settle on the same instruction.
+bool armlint_advance_pending_fp(armlint_state *state, const cs_insn *insn,
+                                size_t offset, armlint_finding *out)
+{
+    return advance_pending_fp_slot(state, 0, insn, offset, out);
+}
+
+bool armlint_advance_pending_fp2(armlint_state *state, const cs_insn *insn,
+                                 size_t offset, armlint_finding *out)
+{
+    return advance_pending_fp_slot(state, 1, insn, offset, out);
+}
+
 // Stash *out as a deferred finding gated on vector register `reg`
-// being dead afterward -- the FP twin of defer_dead_mov, with one
-// slot: a deferral arriving while a finding waits replaces it.
+// being dead afterward -- the FP twin of defer_dead_mov, by the same
+// rule: a finding already waiting on `reg` waits on the same write of
+// it, so the later one, which saw more of the sequence, takes its
+// slot; otherwise a free slot; otherwise the one that has waited
+// longest gives way.
 static bool defer_dead_fpreg(armlint_state *state,
                              const armlint_finding *out, unsigned reg)
 {
-    state->pending_fp_finding = *out;
-    state->pending_fp_active = true;
-    state->pending_fp_window = LIVENESS_WINDOW;
-    state->pending_fp_reg = (int)reg;
+    unsigned k = PENDING_FP_SLOTS;
+    for (unsigned i = 0; i < PENDING_FP_SLOTS; i++) {
+        const struct pending_fp_slot *s = &state->pending_fp[i];
+        if (s->active && s->reg == (int)reg) {
+            k = i;
+            break;
+        }
+    }
+    for (unsigned i = 0; k == PENDING_FP_SLOTS && i < PENDING_FP_SLOTS; i++) {
+        if (!state->pending_fp[i].active) {
+            k = i;
+        }
+    }
+    if (k == PENDING_FP_SLOTS) {
+        k = 0;
+        for (unsigned i = 1; i < PENDING_FP_SLOTS; i++) {
+            if (state->pending_fp[i].window < state->pending_fp[k].window) {
+                k = i;
+            }
+        }
+    }
+    struct pending_fp_slot *s = &state->pending_fp[k];
+    s->finding = *out;
+    s->active = true;
+    s->window = LIVENESS_WINDOW;
+    s->reg = (int)reg;
     return false;
 }
 
@@ -27996,6 +28043,7 @@ const armlint_check_fn armlint_check_registry[] = {
     armlint_advance_pending_ccc,
     armlint_advance_pending_cwc,
     armlint_advance_pending_fp,
+    armlint_advance_pending_fp2,
     armlint_advance_pending_mz,
     armlint_advance_pending_mz2,
     armlint_advance_pending_bvs,

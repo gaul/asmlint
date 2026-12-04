@@ -5031,10 +5031,13 @@ there, so they would want the pool bit alone.
   destination, any other SIMD&FP word reads the register if one of
   its register-sized fields holds that number, and `TBL`/`TBX`, the
   structure loads (`LD1`..`LD4`), SVE, SME, system instructions,
-  calls and returns end the path unproven. An operand Capstone
-  leaves without an access flag counts as read: Capstone 5 gives UMOV's B and H forms (`umov w5,
-  v7.h[0]`) none on either operand, and `tools/rwfuzz fp` ran the fold
-  past such a read of the product. No aliasing exclusions are needed:
+  calls and returns end the path unproven. Two findings can wait on
+  two registers at once, as two wait in the general-register scan;
+  a third takes the place of the one that has waited longest. An
+  operand Capstone leaves without an access flag counts as read:
+  Capstone 5 gives UMOV's B and H forms (`umov w5, v7.h[0]`) none on
+  either operand, and `tools/rwfuzz fp` ran the fold past such a read
+  of the product. No aliasing exclusions are needed:
   the rewrite reads the multiply's own sources at its position, and
   even in-place multiplies read before writing in both spellings.
 * Single and double precision fold; half precision (FEAT_FP16) is
