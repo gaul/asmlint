@@ -1,0 +1,27 @@
+vector MVN + AND/ORR foldable to BIC/ORN at offset: 0x0 <_main>: -> bic v1.16b, v3.16b, v2.16b (2 instructions)
+  mvn v1.16b, v2.16b
+  and v1.16b, v3.16b, v1.16b
+
+vector MVN + AND/ORR foldable to BIC/ORN at offset: 0x8 <_main+0x8>: -> orn v4.8b, v3.8b, v2.8b (2 instructions)
+  mvn v4.8b, v2.8b
+  orr v4.8b, v4.8b, v3.8b
+
+vector MVN + AND/ORR foldable to BIC/ORN at offset: 0x10 <_main+0x10>: -> bic v5.8b, v3.8b, v2.8b (2 instructions)
+  mvn v5.16b, v2.16b
+  and v5.8b, v3.8b, v5.8b
+
+vector MVN + AND/ORR foldable to BIC/ORN at offset: 0x18 <_main+0x18>: -> bic v0.16b, v3.16b, v2.16b (2 instructions)
+  mvn v6.16b, v2.16b
+  and v0.16b, v3.16b, v6.16b
+
+vector MVN + AND/ORR foldable to BIC/ORN at offset: 0x24 <_main+0x24>: -> bic v16.16b, v3.16b, v16.16b (2 instructions)
+  mvn v16.16b, v16.16b
+  and v16.16b, v3.16b, v16.16b
+
+Optimization opportunities by type:
+       5  vector MVN + AND/ORR foldable to BIC/ORN
+
+Optimization opportunities by function:
+       5  _main
+
+5 optimization opportunities in 20 instructions

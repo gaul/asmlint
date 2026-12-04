@@ -4029,6 +4029,31 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   is not matched.
 * What it saves: one instruction; `SMOV` costs what `UMOV` does.
 
+## vector MVN + AND/ORR foldable to BIC/ORN
+
+* `mvn v1.16b, v2.16b ; and v0.16b, v3.16b, v1.16b` instead of
+  `bic v0.16b, v3.16b, v2.16b`: `BIC` is `Vn AND NOT Vm` and `ORN` is
+  `Vn OR NOT Vm`, so a complement that only feeds an `AND` or an
+  `ORR` moves into it. The vector twin of
+  [`MVN` + `AND`/`ORR`/`EOR`](#mvn--andorreor-foldable-to-bicorneon);
+  NEON has no `EON`, so an `EOR` consumer does not fold.
+* The complement is exactly one of the consumer's sources, either
+  one, since `AND` and `ORR` commute; the other becomes `Vn`. A
+  consumer that reads the complement twice is a copy of it.
+* Soundness: the `MVN` is deleted, so the rewrite finds its source
+  intact where the consumer stood, even when the `MVN` was in place
+  (`mvn v1.16b, v1.16b ; and v1.16b, v3.16b, v1.16b` is
+  `bic v1.16b, v3.16b, v1.16b`). The consumer may be the `MVN`'s
+  width or narrower: a 64-bit `AND` reads the low halves and zeroes the top,
+  as the 64-bit `BIC` does. It may not be wider: a 64-bit `MVN`
+  leaves zeros in the top half of its register, where a 128-bit `BIC`
+  of the source would see the complement. The complement's register
+  is no longer written, so a consumer that overwrites it reports
+  immediately and any other defers through the FP/vector-register
+  liveness scan.
+* What it saves: one instruction, and the `MVN` leaves the
+  dependency chain; `BIC` and `ORN` cost what `AND` and `ORR` do.
+
 ## CSSC synthesis (feature-gated: `-m cssc`)
 
 * Armv8.9/9.4 Common Short Sequence Compression gives single

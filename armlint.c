@@ -1323,6 +1323,15 @@ struct armlint_state {
     size_t smv_offset;
     char smv_disasm[ARMLINT_FINDING_LINE_LEN];
 
+    // Pending vector NOT (MVN Vt, Vx) awaiting an adjacent vector AND
+    // or ORR of its result (check_vector_not_fold): BIC, ORN.
+    bool vbn_active;
+    bool vbn_q;
+    unsigned vbn_rt;
+    unsigned vbn_rx;
+    size_t vbn_offset;
+    char vbn_disasm[ARMLINT_FINDING_LINE_LEN];
+
     bool lsx_active;
     bool lsx_signed;
     unsigned lsx_size;
@@ -2837,6 +2846,7 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     state->fst_active = false;
     state->smv_active = false;
     state->lsx_active = false;
+    state->vbn_active = false;
     state->nrl_active = false;
     state->lcf_active = false;
     state->add_pending = false;
@@ -27257,6 +27267,73 @@ bool check_lane_sext_fold(armlint_state *state, const cs_insn *insn,
     return false;
 }
 
+// === Vector MVN + AND/ORR of the complement -> BIC/ORN ===
+//
+//   mvn v1.16b, v2.16b ; and v0.16b, v3.16b, v1.16b
+//     -> bic v0.16b, v3.16b, v2.16b
+// BIC is Vn AND NOT Vm and ORN is Vn OR NOT Vm, so the complement
+// moves into the consumer. The MVN is deleted, so its source is
+// intact where the consumer stood, an MVN in place included. The
+// consumer may not be wider than the MVN, whose 64-bit form leaves
+// zeros, not a complement, in the top half.
+bool check_vector_not_fold(armlint_state *state, const cs_insn *insn,
+                           size_t offset, armlint_finding *out)
+{
+    if (insn->size != 4) {
+        state->vbn_active = false;
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+    bool produced = false;
+
+    if (state->vbn_active) {
+        // Strict adjacency.
+        state->vbn_active = false;
+        bool is_and = (op & 0xBFE0FC00u) == 0x0E201C00u;
+        bool is_orr = (op & 0xBFE0FC00u) == 0x0EA01C00u;
+        unsigned rd = op & 0x1Fu;
+        unsigned rn = (op >> 5) & 0x1Fu;
+        unsigned rm = (op >> 16) & 0x1Fu;
+        unsigned t = state->vbn_rt;
+        bool q = ((op >> 30) & 1u) != 0;
+        if ((is_and || is_orr) && (rn == t) != (rm == t)
+                && (!q || state->vbn_q)) {
+            const char *ar = q ? "16b" : "8b";
+            out->name = "vector MVN + AND/ORR foldable to BIC/ORN";
+            out->start_offset = state->vbn_offset;
+            out->insn_count = 2;
+            clear_finding_strings(out);
+            snprintf(out->detail, sizeof(out->detail),
+                "-> %s v%u.%s, v%u.%s, v%u.%s", is_and ? "bic" : "orn", rd,
+                ar, rn == t ? rm : rn, ar, state->vbn_rx, ar);
+            finding_rewrite_tail(out);
+            snprintf(out->lines[0], sizeof(out->lines[0]), "%s",
+                state->vbn_disasm);
+            snprintf(out->lines[1], sizeof(out->lines[1]), "%s %s",
+                insn->mnemonic, insn->op_str);
+            // The complement is no longer computed: the consumer
+            // overwrites its register, or it must be dead.
+            if (rd == t) {
+                produced = true;
+            } else {
+                defer_dead_fpreg(state, out, t);
+            }
+        }
+    }
+
+    // Open: NOT Vt.8B/16B, Vx.
+    if ((op & 0xBFFFFC00u) == 0x2E205800u) {
+        state->vbn_active = true;
+        state->vbn_q = ((op >> 30) & 1u) != 0;
+        state->vbn_rt = op & 0x1Fu;
+        state->vbn_rx = (op >> 5) & 0x1Fu;
+        state->vbn_offset = offset;
+        snprintf(state->vbn_disasm, sizeof(state->vbn_disasm), "%s %s",
+            insn->mnemonic, insn->op_str);
+    }
+    return produced;
+}
+
 const armlint_check_fn armlint_check_registry[] = {
     armlint_advance_pending,
     armlint_advance_pending_dc,
@@ -27387,6 +27464,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_ldr_fmov_fold,
     check_fmov_str_fold,
     check_lane_sext_fold,
+    check_vector_not_fold,
     check_add_ldr_imm_offset,
     check_add_ldr_str_multi_fold,
     check_add_stlr_fold,

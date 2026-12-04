@@ -16374,6 +16374,68 @@ static void test_lane_sext_fold(void)
     }
 }
 
+static void test_vector_not_fold(void)
+{
+    static const char *const F = "vector MVN + AND/ORR foldable to BIC/ORN";
+    const struct {
+        uint32_t words[4];
+        size_t n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // mvn v1.16b, v2.16b ; and v1.16b, v3.16b, v1.16b
+        { { 0x6E205841u, 0x4E211C61u }, 2, 1,
+          "-> bic v1.16b, v3.16b, v2.16b" },
+        // mvn v1.16b, v2.16b ; orr v0.16b, v1.16b, v3.16b ; movi v1.2d,
+        // #0: the complement first, and dead at the MOVI
+        { { 0x6E205841u, 0x4EA31C20u, 0x6F00E401u }, 3, 1,
+          "-> orn v0.16b, v3.16b, v2.16b" },
+        // mvn v1.8b, v2.8b ; and v1.8b, v1.8b, v3.8b
+        { { 0x2E205841u, 0x0E231C21u }, 2, 1, "-> bic v1.8b, v3.8b, v2.8b" },
+        // mvn v1.16b, v2.16b ; and v1.8b, v3.8b, v1.8b: a narrower
+        // consumer
+        { { 0x6E205841u, 0x0E211C61u }, 2, 1, "-> bic v1.8b, v3.8b, v2.8b" },
+        // mvn v1.16b, v2.16b ; and v2.16b, v2.16b, v1.16b ; movi v1.2d,
+        // #0: the consumer writes the NOT's source, which it read first
+        { { 0x6E205841u, 0x4E211C42u, 0x6F00E401u }, 3, 1,
+          "-> bic v2.16b, v2.16b, v2.16b" },
+        // mvn v1.8b, v2.8b ; and v1.16b, v3.16b, v1.16b: the top half
+        // of v1 is zero, not a complement
+        { { 0x2E205841u, 0x4E211C61u }, 2, 0, NULL },
+        // mvn v1.16b, v1.16b ; and v1.16b, v3.16b, v1.16b: a NOT in
+        // place, which the rewrite deletes
+        { { 0x6E205821u, 0x4E211C61u }, 2, 1,
+          "-> bic v1.16b, v3.16b, v1.16b" },
+        // mvn v1.16b, v1.16b ; and v0.16b, v3.16b, v1.16b: and then v1
+        // would keep its old value, which nothing proves dead
+        { { 0x6E205821u, 0x4E211C60u }, 2, 0, NULL },
+        // mvn v1.16b, v2.16b ; and v0.16b, v1.16b, v1.16b ; movi v1.2d,
+        // #0: a copy of the complement
+        { { 0x6E205841u, 0x4E211C20u, 0x6F00E401u }, 3, 0, NULL },
+        // mvn v1.16b, v2.16b ; eor v1.16b, v3.16b, v1.16b: no EON
+        { { 0x6E205841u, 0x6E211C61u }, 2, 0, NULL },
+        // mvn v1.16b, v2.16b ; bic v1.16b, v3.16b, v1.16b
+        { { 0x6E205841u, 0x4E611C61u }, 2, 0, NULL },
+        // mvn v1.16b, v2.16b ; and v0.16b, v3.16b, v1.16b: nothing
+        // proves v1 dead
+        { { 0x6E205841u, 0x4E211C60u }, 2, 0, NULL },
+        // mvn v1.16b, v2.16b ; and v0.16b, v3.16b, v1.16b ; add v4.16b,
+        // v1.16b, v1.16b ; movi v1.2d, #0: the complement is read again
+        { { 0x6E205841u, 0x4E211C60u, 0x4E218424u, 0x6F00E401u }, 4, 0,
+          NULL },
+        // mvn v1.16b, v2.16b ; add x5, x6, x7 ; and v1.16b, v3.16b,
+        // v1.16b: not adjacent
+        { { 0x6E205841u, 0x8B0700C5u, 0x4E211C61u }, 3, 0, NULL },
+        // mvn v1.16b, v2.16b ; and v1.16b, v3.16b, v4.16b: the
+        // complement is not read
+        { { 0x6E205841u, 0x4E241C61u }, 2, 0, NULL },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        check_word_case("vector_not_fold", i, F, cases[i].words, cases[i].n,
+                        cases[i].expect, cases[i].detail);
+    }
+}
+
 static void test_index_offset_fold(void)
 {
     const char *name = "index shift + ADD + register-offset LDR/STR "
@@ -23613,6 +23675,7 @@ int main(void)
     test_ldr_fmov_fold();
     test_fmov_str_fold();
     test_lane_sext_fold();
+    test_vector_not_fold();
     test_simd_cmp_zero_deferred();
     test_deferral_slots();
     test_vreg_overwrite_forms();

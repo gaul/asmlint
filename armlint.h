@@ -3215,6 +3215,27 @@ bool check_fmov_str_fold(armlint_state *state, const cs_insn *insn,
 bool check_lane_sext_fold(armlint_state *state, const cs_insn *insn,
                           size_t offset, armlint_finding *out);
 
+// Detect a vector NOT whose result the next instruction ANDs or ORs
+// with another register; the pair is BIC or ORN, which complement
+// their second operand themselves:
+//   mvn v1.16b, v2.16b ; and v0.16b, v3.16b, v1.16b
+//     -> bic v0.16b, v3.16b, v2.16b
+//   mvn v1.16b, v2.16b ; orr v1.16b, v1.16b, v3.16b
+//     -> orn v1.16b, v3.16b, v2.16b
+// The complement is exactly one of the consumer's two sources (AND
+// and ORR commute; with both it is a copy of the complement). The
+// NOT is deleted, so the rewrite finds its source intact at the
+// consumer, a NOT in place included. The consumer may be the NOT's
+// width or narrower -- a 64-bit consumer reads and writes the low
+// half alone, as BIC or ORN of that width does -- but not wider: a
+// 64-bit NOT leaves zeros in the top half, where a 128-bit BIC would
+// see the complement. The complement's register is no longer
+// written: the consumer overwrites it, or it must be dead afterwards
+// by the FP/vector register liveness scan. Reported as "vector MVN +
+// AND/ORR foldable to BIC/ORN".
+bool check_vector_not_fold(armlint_state *state, const cs_insn *insn,
+                           size_t offset, armlint_finding *out);
+
 // Detect an X-form ADD-immediate (non-S-variant) immediately followed
 // by an unsigned-offset LDR or STR whose base register equals Rd of
 // the ADD. The pair folds to a single immediate-offset access,

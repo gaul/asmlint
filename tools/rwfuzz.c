@@ -71,7 +71,8 @@
 //   fp     FMUL + FNEG, FSUB + FABS, constants through general
 //          registers, FCSEL, UMOV of lane 0, vector self-ops, compares
 //          with zero, EOR3 and BCAX, extends and loads before a
-//          conversion, lanes moved out and sign-extended
+//          conversion, lanes moved out and sign-extended, a vector
+//          NOT and its AND or ORR
 //   lse    exclusive-access loops: fetch-and-op, swap, compare-and-swap
 //   frame  leaf functions left by BR x30 or signed and authenticated
 //          with PAC, and SP moved and put back
@@ -3039,8 +3040,8 @@ static void plant_arith(void)
     plant_arith_at(rr(ARITH_SHAPES));
 }
 
-// fp's shapes: cases 0..8, its default (9), and 10..13.
-#define FP_SHAPES 14u
+// fp's shapes: cases 0..8, its default (9), and 10..14.
+#define FP_SHAPES 15u
 
 static void plant_fp_at(unsigned shape)
 {
@@ -3294,6 +3295,31 @@ static void plant_fp_at(unsigned shape)
         push_text("%s%u, w%u", sx[rr(5)], d, a);
         if (d != a) {
             mostly_kill(a);
+        }
+        break;
+    }
+    case 14: {
+        // A vector NOT and an AND or ORR of the complement: BIC, ORN.
+        // Now and then the NOT is in place; or narrower than its
+        // consumer, or the consumer an EOR, and neither folds. A
+        // consumer that writes another register leaves the
+        // complement's, which is then mostly overwritten, and now and
+        // then read first.
+        static const char *const lg[] = { "and", "orr", "and", "orr",
+                                          "eor" };
+        const char *o = lg[rr(5)];
+        const char *an = arr[rr(2)];
+        push_text("mvn v%u.%s, v%u.%s", a, an, rr(8) == 0 ? a : b, an);
+        if (rr(2) == 0) {
+            push_text("%s v%u.%s, v%u.%s, v%u.%s", o, d, ar, c, ar, a, ar);
+        } else {
+            push_text("%s v%u.%s, v%u.%s, v%u.%s", o, d, ar, a, ar, c, ar);
+        }
+        if (d != a && rr(4) != 0) {
+            if (rr(4) == 0) {
+                push_text("add v%u.16b, v%u.16b, v%u.16b", c, c, a);
+            }
+            push_text("movi v%u.2d, #0", a);
         }
         break;
     }
@@ -5254,22 +5280,22 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 129, 140, 50, 50, 181, 50, 50, 50, 50, 50, 134, 60,
+    50, 131, 139, 50, 50, 177, 50, 50, 50, 50, 50, 141, 59,
     // mem 0..22
-    50, 200, 200, 72, 51, 50, 200, 50, 71, 157, 67, 139,
-    200, 93, 51, 51, 54, 72, 62, 200, 68, 58, 200,
+    62, 200, 200, 55, 51, 50, 200, 50, 73, 157, 68, 140,
+    200, 90, 51, 51, 55, 74, 63, 200, 69, 58, 200,
     // arith 0..41
-    200, 200, 125, 122, 200, 179, 153, 59, 76, 200, 200, 200,
-    125, 200, 50, 200, 200, 139, 200, 200, 188, 200, 152, 50,
-    137, 50, 93, 50, 54, 155, 52, 50, 128, 50, 67, 63,
-    66, 50, 50, 56, 135, 50,
-    // fp 0..13
-    78, 92, 51, 53, 56, 56, 155, 76, 50, 50, 59, 109,
-    65, 62,
+    200, 200, 125, 125, 200, 182, 152, 60, 80, 200, 200, 200,
+    126, 200, 50, 200, 200, 135, 200, 200, 184, 200, 155, 50,
+    136, 50, 90, 50, 55, 163, 52, 50, 128, 50, 69, 64,
+    67, 50, 50, 56, 139, 50,
+    // fp 0..14
+    77, 92, 51, 51, 57, 56, 153, 77, 50, 50, 59, 112,
+    64, 62, 76,
     // lse 0..2
     50, 50, 50,
     // frame 0..5
-    50, 50, 50, 58, 50, 50,
+    50, 50, 50, 59, 50, 50,
 };
 
 // The weights all draws its shapes by, as running totals: shape_weights,
