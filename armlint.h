@@ -2163,9 +2163,16 @@ bool check_adr_fold(armlint_state *state, const cs_insn *insn,
 //   cmp x1, x2 ; csel x0, x1, x2, gt -> smax x0, x1, x2
 //     (GE/GT pick the larger -- the equal case selects equal values,
 //     so both work -- LT/LE the smaller, HS/HI and LO/LS the
-//     unsigned twins; swapped CSEL operands flip the direction. Only
-//     the plain shifted-register LSL #0 compare with distinct
-//     operands opens.)
+//     unsigned twins; swapped CSEL operands flip the direction. Of
+//     the register compares only the plain shifted-register LSL #0
+//     one with distinct operands opens.)
+//   cmp w1, #10 ; csel w0, w1, w9, lo -> umin w0, w1, #10
+//     (a compare against an immediate, where the CSEL's other
+//     register is known to hold that immediate, by the known-value
+//     engine, or is ZR and the immediate 0. The immediate must fit
+//     the CSSC form: -128..127 signed, 0..255 unsigned. CMN #n
+//     compares against -n, for the signed forms. The register that
+//     holds the constant is left as it is.)
 //   cmp x1, #0 ; cneg x0, x1, mi -> abs x0, x1
 //     (raw CSNEG with both sources the compared register and cond in
 //     {PL, GE, GT}: the condition holds exactly for r >= 0, or r > 0

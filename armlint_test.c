@@ -17324,6 +17324,80 @@ static void test_cssc_minmax(void)
     assert(run_helper_check(code, 12) == 0);
 }
 
+static void test_cssc_minmax_imm(void)
+{
+    static const char *const F = "CMP + CSEL foldable to MAX/MIN (CSSC)";
+    // cmp x9, #0, which ends the flags
+    const uint32_t K = 0xF100013Fu;
+    const struct {
+        uint32_t words[4];
+        size_t n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // mov w9, #10 ; cmp w1, #10 ; csel w0, w1, w9, lo
+        { { 0x52800149u, 0x7100283Fu, 0x1A893020u, K }, 4, 1,
+          "-> umin w0, w1, #10" },
+        // cmp x1, #0 ; csel x0, x1, xzr, gt: ZR holds 0
+        { { 0xF100003Fu, 0x9A9FC020u, K }, 3, 1, "-> smax x0, x1, #0" },
+        // mov w9, #-5 ; cmn w1, #5 ; csel w0, w1, w9, gt: CMN compares
+        // against -5
+        { { 0x12800089u, 0x3100143Fu, 0x1A89C020u, K }, 4, 1,
+          "-> smax w0, w1, #-5" },
+        // mov w9, #10 ; cmp w1, #10 ; csel w0, w9, w1, lo: the constant
+        // where w1 is below it
+        { { 0x52800149u, 0x7100283Fu, 0x1A813120u, K }, 4, 1,
+          "-> umax w0, w1, #10" },
+        // mov x9, #10 ; cmp x1, #10 ; csel x0, x1, x9, le
+        { { 0xD2800149u, 0xF100283Fu, 0x9A89D020u, K }, 4, 1,
+          "-> smin x0, x1, #10" },
+        // mov w9, #200 ; cmp w1, #200 ; csel w0, w1, w9, lo: 200 fits
+        // the unsigned form
+        { { 0x52801909u, 0x7103203Fu, 0x1A893020u, K }, 4, 1,
+          "-> umin w0, w1, #200" },
+        // mov w9, #200 ; cmp w1, #200 ; csel w0, w1, w9, lt: and not
+        // the signed one
+        { { 0x52801909u, 0x7103203Fu, 0x1A89B020u, K }, 4, 0, NULL },
+        // mov w9, #300 ; cmp w1, #300 ; csel w0, w1, w9, lo
+        { { 0x52802589u, 0x7104B03Fu, 0x1A893020u, K }, 4, 0, NULL },
+        // mov w9, #11 ; cmp w1, #10 ; csel w0, w1, w9, lo: another
+        // constant
+        { { 0x52800169u, 0x7100283Fu, 0x1A893020u, K }, 4, 0, NULL },
+        // cmp w1, #10 ; csel w0, w1, w9, lo: w9 is not known
+        { { 0x7100283Fu, 0x1A893020u, K }, 3, 0, NULL },
+        // mov w9, #10 ; cmp w1, #10 ; csel w0, w1, w9, eq
+        { { 0x52800149u, 0x7100283Fu, 0x1A890020u, K }, 4, 0, NULL },
+        // mov w9, #10 ; cmp w1, #10 ; csel x0, x1, x9, lo: the select
+        // is wider than the compare
+        { { 0x52800149u, 0x7100283Fu, 0x9A893020u, K }, 4, 0, NULL },
+        // mov w9, #-5 ; cmn w1, #5 ; csel w0, w1, w9, hi: no unsigned
+        // form takes 0xfffffffb
+        { { 0x12800089u, 0x3100143Fu, 0x1A898020u, K }, 4, 0, NULL },
+        // mov w9, #10 ; cmp w1, #10 ; csel w0, w1, w9, lo: the flags
+        // are not known dead
+        { { 0x52800149u, 0x7100283Fu, 0x1A893020u }, 3, 0, NULL },
+        // cmp w1, #10 ; csel w0, w1, w1, lo
+        { { 0x7100283Fu, 0x1A813020u, K }, 3, 0, NULL },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint8_t code[16];
+        for (size_t k = 0; k < cases[i].n; k++) {
+            write_le32(&code[4 * k], cases[i].words[k]);
+        }
+        char detail[ARMLINT_FINDING_DETAIL_LEN] = "";
+        int got = run_named_buffer_features(code, cases[i].n * 4u,
+                                            ARMLINT_FEATURE_CSSC, F, detail,
+                                            sizeof(detail));
+        if (got != cases[i].expect
+                || (cases[i].detail != NULL
+                    && strcmp(detail, cases[i].detail) != 0)) {
+            fprintf(stderr, "test_cssc_minmax_imm case %zu: %d findings, "
+                    "detail \"%s\"\n", i, got, detail);
+            assert(0);
+        }
+    }
+}
+
 // Raw CSNEG: sf 1 0 11010100 Rm cond 0 1 Rn Rd.
 static void csneg_raw(uint8_t out[4], unsigned sf, unsigned rd,
                       unsigned rn, unsigned rm, unsigned cond)
@@ -23516,6 +23590,7 @@ int main(void)
     test_smpatch_placeholder();
     test_adr_fold();
     test_cssc_minmax();
+    test_cssc_minmax_imm();
     test_cssc_abs();
     test_cssc_ctz();
     test_cssc_popcount();

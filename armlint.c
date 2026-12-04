@@ -763,6 +763,10 @@ struct armlint_state {
     bool cmx_is_64bit;
     unsigned cmx_rn;
     unsigned cmx_rm;
+    // The compare was against an immediate, cmx_k (CMP #k, or CMN
+    // #-k), and cmx_rm is unused.
+    bool cmx_imm;
+    int64_t cmx_k;
     size_t cmx_offset;
     char cmx_disasm[ARMLINT_FINDING_LINE_LEN];
 
@@ -18781,6 +18785,35 @@ bool check_cssc_minmax(armlint_state *state, const cs_insn *insn,
             unsigned cond = (op >> 12) & 0xFu;
             bool direct = c_rn == state->cmx_rn && c_rm == state->cmx_rm;
             bool swapped = c_rn == state->cmx_rm && c_rm == state->cmx_rn;
+            if (state->cmx_imm) {
+                // A compare against #k: the other selected register
+                // must hold k, which makes it the compare's second
+                // operand in all but name. ZR holds 0.
+                //   cmp w1, #10 ; csel w0, w1, w9, lo   (w9 == 10)
+                //     -> umin w0, w1, #10
+                // CSSC's signed forms take -128..127 and its unsigned
+                // forms 0..255. CMN #n sets the flags of a compare
+                // against -n for n != 0 -- the same sum, x + (n - 1)
+                // + 1 against x + n -- which only the signed forms
+                // can name.
+                direct = c_rn == state->cmx_rn;
+                swapped = !direct && c_rm == state->cmx_rn;
+                unsigned other = direct ? c_rm : c_rn;
+                uint64_t v = 0;
+                uint64_t mask = c_sf ? UINT64_MAX : 0xFFFFFFFFu;
+                bool is_signed = cond >= 10u && cond <= 13u;
+                kv_sync(state, insn, offset);
+                if (!(direct || swapped)
+                        || !kv_value(state, other, false, &v)
+                        || (v & mask) != ((uint64_t)state->cmx_k & mask)
+                        || (is_signed ? state->cmx_k < -128
+                                        || state->cmx_k > 127
+                                      : state->cmx_k < 0
+                                        || state->cmx_k > 255)) {
+                    direct = false;
+                    swapped = false;
+                }
+            }
             const char *mnem = NULL;
             if (((c_sf != 0) == state->cmx_is_64bit)
                     && c_rd != 31 && (direct || swapped)) {
@@ -18817,9 +18850,15 @@ bool check_cssc_minmax(armlint_state *state, const cs_insn *insn,
                 out->start_offset = state->cmx_offset;
                 out->insn_count = 2;
                 clear_finding_strings(out);
-                snprintf(out->detail, sizeof(out->detail),
-                    "-> %s %c%u, %s, %s",
-                    mnem, w_or_x, c_rd, rn_buf, rm_buf);
+                if (state->cmx_imm) {
+                    snprintf(out->detail, sizeof(out->detail),
+                        "-> %s %c%u, %s, #%" PRId64,
+                        mnem, w_or_x, c_rd, rn_buf, state->cmx_k);
+                } else {
+                    snprintf(out->detail, sizeof(out->detail),
+                        "-> %s %c%u, %s, %s",
+                        mnem, w_or_x, c_rd, rn_buf, rm_buf);
+                }
                 finding_rewrite_tail(out);
                 snprintf(out->lines[0], sizeof(out->lines[0]),
                     "%s", state->cmx_disasm);
@@ -18846,6 +18885,26 @@ bool check_cssc_minmax(armlint_state *state, const cs_insn *insn,
             state->cmx_is_64bit = ((op >> 31) & 1u) != 0;
             state->cmx_rn = rn;
             state->cmx_rm = rm;
+            state->cmx_imm = false;
+            state->cmx_offset = offset;
+            snprintf(state->cmx_disasm, sizeof(state->cmx_disasm),
+                "%s %s", insn->mnemonic, insn->op_str);
+        }
+    } else if ((op & 0x3F80001Fu) == 0x3100001Fu
+            && ((op >> 5) & 0x1Fu) != 31u) {
+        // Or a compare against an immediate: CMP Rn, #k (SUBS) or
+        // CMN Rn, #n (ADDS), n not 0, which compares against -n. The
+        // immediate forms read 31 as SP.
+        int64_t k = (int64_t)((op >> 10) & 0xFFFu)
+                    << (((op >> 22) & 1u) != 0 ? 12 : 0);
+        bool cmn = ((op >> 30) & 1u) == 0;
+        if (!(cmn && k == 0)) {
+            state->cmx_active = true;
+            state->cmx_is_64bit = ((op >> 31) & 1u) != 0;
+            state->cmx_rn = (op >> 5) & 0x1Fu;
+            state->cmx_rm = 32u;
+            state->cmx_imm = true;
+            state->cmx_k = cmn ? -k : k;
             state->cmx_offset = offset;
             snprintf(state->cmx_disasm, sizeof(state->cmx_disasm),
                 "%s %s", insn->mnemonic, insn->op_str);

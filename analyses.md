@@ -4039,8 +4039,24 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
     ("CMP + CSEL foldable to MAX/MIN (CSSC)"). GE/GT pick the larger
     -- the equal case selects equal values, so both conditions work
     -- LT/LE the smaller, HS/HI and LO/LS the unsigned twins, and
-    swapped CSEL operands flip the direction. Only the plain
-    shifted-register LSL #0 compare with distinct operands opens.
+    swapped CSEL operands flip the direction. Of the register
+    compares only the plain shifted-register LSL #0 one with distinct
+    operands opens.
+  * `cmp w1, #10 ; csel w0, w1, w9, lo` -> `umin w0, w1, #10`, where
+    `w9` holds 10 (the same finding name). A compiler clamps against
+    a constant by comparing with the immediate and selecting a
+    register it loaded the same constant into, because `CSEL` takes
+    no immediate; the CSSC forms do. The compare is `CMP Rn, #k`, or
+    `CMN Rn, #n` for a negative constant -- for `n` not 0 it leaves
+    the flags of a compare against `-n`, the sum `x + (n - 1) + 1`
+    being the sum `x + n`. The `CSEL` selects between the compared
+    register and one the [known-value
+    engine](#conditional-branch-decided-by-known-values) says holds
+    `k` at that point (ZR holds 0), at the compare's width. `k` must
+    fit the form the condition picks: -128..127 for `SMAX`/`SMIN`,
+    0..255 for `UMAX`/`UMIN`. The rewrite deletes the compare only;
+    the instruction that loaded the constant stays, and becomes a
+    dead write if nothing else reads it.
   * `cmp x1, #0 ; cneg x0, x1, mi` -> `abs x0, x1`
     ("CMP #0 + CNEG foldable to ABS (CSSC)"). The raw match is a
     CSNEG with both sources the compared register and a condition in

@@ -46,22 +46,66 @@ NEON popcount foldable to CNT (CSSC) at offset: 0x2c <_main+0x2c>: -> cnt x0, x1
   addv b0, v0.8b
   fmov w0, s0
 
-compare whose flags are overwritten unread at offset: 0x20 <_main+0x20>: -> delete; NZCV overwritten unread by cmp x1, x2 (1 instructions)
+compare whose flags are overwritten unread at offset: 0x20 <_main+0x20>: -> delete; NZCV overwritten unread by cmp w1, #0xa (1 instructions)
   cmp x9, #0
 
-branch to the next instruction is a no-op at offset: 0x48 <_main+0x48>: -> delete: control falls through either way (1 instructions)
-  b.eq #0x4c
+CMP + CSEL foldable to MAX/MIN (CSSC) at offset: 0x44 <_main+0x44>: -> umin w0, w1, #10 (2 instructions)
+  cmp w1, #0xa
+  csel w0, w1, w10, lo
+
+compare whose flags are overwritten unread at offset: 0x4c <_main+0x4c>: -> delete; NZCV overwritten unread by cmn x1, #5 (1 instructions)
+  cmp w9, #0
+
+register write overwritten unread at offset: 0x48 <_main+0x48>: -> delete; w0 is overwritten before any read (1 instructions)
+  csel w0, w1, w10, lo
+  ... 3 instructions ...
+  csel x0, x1, x10, gt
+
+CMP + CSEL foldable to MAX/MIN (CSSC) at offset: 0x54 <_main+0x54>: -> smax x0, x1, #-5 (2 instructions)
+  cmn x1, #5
+  csel x0, x1, x10, gt
+
+compare whose flags are overwritten unread at offset: 0x5c <_main+0x5c>: -> delete; NZCV overwritten unread by cmp x1, #0 (1 instructions)
+  cmp x9, #0
+
+register write overwritten unread at offset: 0x58 <_main+0x58>: -> delete; x0 is overwritten before any read (1 instructions)
+  csel x0, x1, x10, gt
+  ... 2 instructions ...
+  csel x0, x1, xzr, gt
+
+CMP + CSEL foldable to MAX/MIN (CSSC) at offset: 0x60 <_main+0x60>: -> smax x0, x1, #0 (2 instructions)
+  cmp x1, #0
+  csel x0, x1, xzr, gt
+
+compare whose flags are overwritten unread at offset: 0x68 <_main+0x68>: -> delete; NZCV overwritten unread by cmp w1, #0xa (1 instructions)
+  cmp x9, #0
+
+register write overwritten unread at offset: 0x64 <_main+0x64>: -> delete; x0 is overwritten before any read (1 instructions)
+  csel x0, x1, xzr, gt
+  ... 3 instructions ...
+  csel w0, w1, w10, lo
+
+compare whose flags are overwritten unread at offset: 0x78 <_main+0x78>: -> delete; NZCV overwritten unread by cmp x1, x2 (1 instructions)
+  cmp w9, #0
+
+register write overwritten unread at offset: 0x74 <_main+0x74>: -> delete; w0 is overwritten before any read (1 instructions)
+  csel w0, w1, w10, lo
+  ... 2 instructions ...
+  csel x0, x1, x2, gt
+
+branch to the next instruction is a no-op at offset: 0x84 <_main+0x84>: -> delete: control falls through either way (1 instructions)
+  b.eq #0x88
 
 Optimization opportunities by type:
-       4  register write overwritten unread
-       3  compare whose flags are overwritten unread
-       2  CMP + CSEL foldable to MAX/MIN (CSSC)
+       8  register write overwritten unread
+       7  compare whose flags are overwritten unread
+       5  CMP + CSEL foldable to MAX/MIN (CSSC)
        1  CMP #0 + CNEG foldable to ABS (CSSC)
        1  NEON popcount foldable to CNT (CSSC)
        1  RBIT + CLZ foldable to CTZ (CSSC)
        1  branch to the next instruction is a no-op
 
 Optimization opportunities by function:
-      13  _main
+      24  _main
 
-13 optimization opportunities in 23 instructions
+24 optimization opportunities in 38 instructions

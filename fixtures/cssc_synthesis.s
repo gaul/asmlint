@@ -35,7 +35,31 @@ _main:
     fmov    w0, s0                  // -> cnt x0, x1
     fmov    d0, x9
 
+    // 6) A clamp against a constant: the compare takes the
+    //    immediate and the select a register that holds it.
+    mov     w10, #10
+    cmp     w1, #10
+    csel    w0, w1, w10, lo         // -> umin w0, w1, #10
+    cmp     w9, #0
+
+    // 7) A negative constant, compared by CMN.
+    mov     x10, #-5
+    cmn     x1, #5
+    csel    x0, x1, x10, gt         // -> smax x0, x1, #-5
+    cmp     x9, #0
+
+    // 8) ZR holds 0.
+    cmp     x1, #0
+    csel    x0, x1, xzr, gt         // -> smax x0, x1, #0
+    cmp     x9, #0
+
     // Negatives:
+    // N0) The register holds another constant.
+    mov     w10, #11
+    cmp     w1, #10
+    csel    w0, w1, w10, lo
+    cmp     w9, #0
+
     // N1) A later flag reader keeps the compare alive: no fold.
     cmp     x1, x2
     csel    x0, x1, x2, gt
