@@ -26,6 +26,14 @@ _main:
     sxtb    w5, w9                  // -> smov w5, v0.b[3]
     mov     x9, #0xd1ed
 
+    // 6) FMOV moves lane 0 of its size.
+    fmov    w16, s3
+    sxtw    x16, w16                // -> smov x16, v3.s[0]
+
+    // 7) The low halfword of the D register.
+    fmov    x17, d3
+    sxth    w17, w17                // -> smov w17, v3.h[0]
+
     // Negatives:
     // N1) An extension wider than the lane copies the zero extension.
     umov    w6, v0.b[3]

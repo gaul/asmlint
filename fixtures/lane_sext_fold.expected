@@ -18,10 +18,18 @@ lane move + sign extension foldable to SMOV at offset: 0x20 <_main+0x20>: -> smo
   umov w9, v0.b[3]
   sxtb w5, w9
 
+lane move + sign extension foldable to SMOV at offset: 0x2c <_main+0x2c>: -> smov x16, v3.s[0] (2 instructions)
+  fmov w16, s3
+  sxtw x16, w16
+
+lane move + sign extension foldable to SMOV at offset: 0x34 <_main+0x34>: -> smov w17, v3.h[0] (2 instructions)
+  fmov x17, d3
+  sxth w17, w17
+
 Optimization opportunities by type:
-       5  lane move + sign extension foldable to SMOV
+       7  lane move + sign extension foldable to SMOV
 
 Optimization opportunities by function:
-       5  _main
+       7  _main
 
-5 optimization opportunities in 22 instructions
+7 optimization opportunities in 26 instructions

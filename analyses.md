@@ -4005,7 +4005,12 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   sign-extended from its own width, is the lane moved out
   sign-extended, which `SMOV` does in one instruction.
 * Producers: `UMOV Wt, Vn.B[i]` / `.H[i]` / `.S[i]` (the last
-  disassembles as `mov`) and `MOV Xt, Vn.D[i]`. The consumer is the
+  disassembles as `mov`) and `MOV Xt, Vn.D[i]`; and `FMOV Wt, Sn`
+  and `FMOV Xt, Dn`, which move lane 0 of their size, so that
+  `fmov w9, s0 ; sxtw x9, w9` is `smov x9, v0.s[0]` -- how a JIT
+  widens an `int32` it kept in an FP register. `FMOV` of a
+  register's top half (`fmov x9, v0.d[1]`) is not matched. The
+  consumer is the
   next instruction: `SXTB` or `SXTH` to W or X, or `SXTW`, of the
   register the lane went to.
 * The extension may be narrower than the lane. It then reads the

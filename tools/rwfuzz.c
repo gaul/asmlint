@@ -3285,7 +3285,12 @@ static void plant_fp_at(unsigned shape)
         static const char *const sx[] = { "sxtb w", "sxtb x", "sxth w",
                                           "sxth x", "sxtw x" };
         unsigned j = rr(4);
-        push_text(mv[j], a, rr(8), rr(16u >> j));
+        if (rr(3) == 0) {
+            // FMOV moves lane 0.
+            push_text(dbl ? "fmov x%u, d%u" : "fmov w%u, s%u", a, rr(8));
+        } else {
+            push_text(mv[j], a, rr(8), rr(16u >> j));
+        }
         push_text("%s%u, w%u", sx[rr(5)], d, a);
         if (d != a) {
             mostly_kill(a);
@@ -5249,18 +5254,18 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 129, 140, 50, 50, 180, 50, 50, 50, 50, 50, 133, 60,
+    50, 129, 140, 50, 50, 181, 50, 50, 50, 50, 50, 134, 60,
     // mem 0..22
-    50, 200, 200, 71, 51, 50, 200, 50, 71, 157, 66, 139,
+    50, 200, 200, 72, 51, 50, 200, 50, 71, 157, 67, 139,
     200, 93, 51, 51, 54, 72, 62, 200, 68, 58, 200,
     // arith 0..41
     200, 200, 125, 122, 200, 179, 153, 59, 76, 200, 200, 200,
-    125, 200, 50, 200, 200, 138, 200, 200, 188, 200, 153, 50,
-    137, 50, 92, 50, 54, 155, 52, 50, 128, 50, 67, 64,
+    125, 200, 50, 200, 200, 139, 200, 200, 188, 200, 152, 50,
+    137, 50, 93, 50, 54, 155, 52, 50, 128, 50, 67, 63,
     66, 50, 50, 56, 135, 50,
     // fp 0..13
-    78, 92, 51, 51, 56, 56, 155, 76, 50, 50, 59, 107,
-    65, 67,
+    78, 92, 51, 53, 56, 56, 155, 76, 50, 50, 59, 109,
+    65, 62,
     // lse 0..2
     50, 50, 50,
     // frame 0..5

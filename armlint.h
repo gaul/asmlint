@@ -3191,7 +3191,9 @@ bool check_fmov_str_fold(armlint_state *state, const cs_insn *insn,
 //   umov w9, v0.b[3] ; sxtb w10, w9    -> smov w10, v0.b[3]
 //   mov  w9, v0.s[1] ; sxtw x10, w9    -> smov x10, v0.s[1]
 //   mov  x9, v0.d[1] ; sxtw x9, w9     -> smov x9, v0.s[2]
-// Producers: UMOV Wt, Vn.B[i] / .H[i] / .S[i] and MOV Xt, Vn.D[i].
+//   fmov w9, s0 ; sxtw x9, w9          -> smov x9, v0.s[0]
+// Producers: UMOV Wt, Vn.B[i] / .H[i] / .S[i] and MOV Xt, Vn.D[i];
+// and FMOV Wt, Sn and FMOV Xt, Dn, which move lane 0 of their size.
 // The consumer is SXTB or SXTH to W or X, or SXTW, of the register
 // the lane went to, extending no more bits than the lane has. An
 // extension of fewer reads the lane's low bytes, which are a

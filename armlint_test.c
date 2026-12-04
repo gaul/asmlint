@@ -16334,6 +16334,20 @@ static void test_lane_sext_fold(void)
         // byte of halfword 3 is byte 6
         { { 0x0E0E3C09u, 0x13001D2Au, 0xD29A3DA9u }, 3, 1,
           "-> smov w10, v0.b[6]" },
+        // fmov w9, s3 ; sxtw x9, w9: V8's and SpiderMonkey's
+        { { 0x1E260069u, 0x93407D29u }, 2, 1, "-> smov x9, v3.s[0]" },
+        // fmov w9, s3 ; sxtw x10, w9 ; mov x9, #0xd1ed
+        { { 0x1E260069u, 0x93407D2Au, 0xD29A3DA9u }, 3, 1,
+          "-> smov x10, v3.s[0]" },
+        // fmov w9, s3 ; sxth x9, w9: the register's low halfword
+        { { 0x1E260069u, 0x93403D29u }, 2, 1, "-> smov x9, v3.h[0]" },
+        // fmov x9, d3 ; sxtw x9, w9
+        { { 0x9E660069u, 0x93407D29u }, 2, 1, "-> smov x9, v3.s[0]" },
+        // fmov w9, s3 ; sxtw x10, w9: nothing proves x9 dead
+        { { 0x1E260069u, 0x93407D2Au }, 2, 0, NULL },
+        // fmov x9, v3.d[1] ; sxtw x9, w9: FMOV of the top half is not
+        // matched
+        { { 0x9EAE0069u, 0x93407D29u }, 2, 0, NULL },
         // umov w9, v0.b[3] ; sxtb w10, w9: nothing proves x9 dead
         { { 0x0E073C09u, 0x13001D2Au }, 2, 0, NULL },
         // umov w9, v0.b[3] ; sxth w10, w9 ; mov x9, #0xd1ed: the

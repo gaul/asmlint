@@ -1307,8 +1307,8 @@ struct armlint_state {
     size_t fst_offset;
     char fst_disasm[ARMLINT_FINDING_LINE_LEN];
 
-    // A lane moved to a general register, zero-extended (UMOV, or MOV
-    // of an S or D lane), awaiting the adjacent sign extension of it
+    // A lane moved to a general register, zero-extended (UMOV, MOV of
+    // an S or D lane, or FMOV from an S or D register), awaiting the adjacent sign extension of it
     // (check_lane_sext_fold). smv_size is the lane's size (0 = B ..
     // 3 = D) and smv_index its number.
     bool smv_active;
@@ -27120,6 +27120,7 @@ bool check_fsub_fabs_fold(armlint_state *state, const cs_insn *insn,
 //   umov w9, v0.b[3] ; sxtb w10, w9    -> smov w10, v0.b[3]
 //   mov  w9, v0.s[1] ; sxtw x10, w9    -> smov x10, v0.s[1]
 //   mov  x9, v0.d[1] ; sxtw x9, w9     -> smov x9, v0.s[2]
+//   fmov w9, s0 ; sxtw x9, w9          -> smov x9, v0.s[0]
 // SMOV moves a lane out sign-extended. The extension may be narrower
 // than the lane moved: it then reads the lane's low bytes, which are
 // a lane of that size themselves -- lane i of size s holds lanes
@@ -27171,9 +27172,20 @@ bool check_lane_sext_fold(armlint_state *state, const cs_insn *insn,
         }
     }
 
-    // Open: UMOV Wt, Vn.B[i] / .H[i] / .S[i], or MOV Xt, Vn.D[i].
+    // Open: UMOV Wt, Vn.B[i] / .H[i] / .S[i], or MOV Xt, Vn.D[i]; or
+    // FMOV Wt, Sn or FMOV Xt, Dn, which move lane 0 of their size --
+    // word 0 at least, and no extension reads more.
     unsigned size, index, rn, rt;
-    if (decode_umov(op, &size, &index, &rn, &rt) && rt != 31u) {
+    bool lane = decode_umov(op, &size, &index, &rn, &rt);
+    if (!lane && ((op & 0xFFFFFC00u) == 0x1E260000u
+                  || (op & 0xFFFFFC00u) == 0x9E660000u)) {
+        lane = true;
+        size = 2u;
+        index = 0;
+        rn = (op >> 5) & 0x1Fu;
+        rt = op & 0x1Fu;
+    }
+    if (lane && rt != 31u) {
         state->smv_active = true;
         state->smv_size = size;
         state->smv_index = index;
