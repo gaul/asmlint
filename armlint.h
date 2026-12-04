@@ -449,6 +449,19 @@ bool check_cmp_zero_branch(armlint_state *state, const cs_insn *insn,
 bool check_tst_branch(armlint_state *state, const cs_insn *insn,
                       size_t offset, armlint_finding *out);
 
+// Detect CMP or CMN of the zero register against a shifted register
+// (`cmp xzr, x0, lsr #47`) immediately followed by B.EQ or B.NE. The
+// pair asks whether Rm is zero in the bits the shift keeps, which TST
+// with a logical immediate asks too:
+//   cmp xzr, x0, lsr #47 ; b.ne L  -> tst x0, #0xffff800000000000 ; b.ne L
+// The count stays at two. A shifted-register compare costs a cycle
+// more than a TST on most cores and is not among the compares that
+// fuse with the branch. The mask is a run of ones at one end of the
+// register, so it always encodes. Only Z survives the rewrite, so the
+// flags must be dead on both edges, as for check_tst_branch.
+bool check_zero_shift_cmp(armlint_state *state, const cs_insn *insn,
+                          size_t offset, armlint_finding *out);
+
 // Detect TST Rn, #(1<<k) immediately followed by CSET or CSETM of a
 // condition the masked bit fully determines; the pair is a flag-free
 // single-instruction bit extract:

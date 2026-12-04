@@ -352,6 +352,16 @@ struct armlint_state {
     size_t cbr_offset;
     char cbr_disasm[ARMLINT_FINDING_LINE_LEN];
 
+    // CMP/CMN ZR, Rm, <shift> #k pending a B.EQ/B.NE consumer
+    // (check_zero_shift_cmp). zsc_mask holds the bits of Rm the shift
+    // keeps.
+    bool zsc_active;
+    bool zsc_is_64bit;
+    unsigned zsc_rm;
+    uint64_t zsc_mask;
+    size_t zsc_offset;
+    char zsc_disasm[ARMLINT_FINDING_LINE_LEN];
+
     // TST Rn, #(1<<k) pending a B.EQ/B.NE consumer.
     bool tst_active;
     bool tst_is_64bit;
@@ -2832,6 +2842,7 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     state->aul_active = false;
     state->cmp_active = false;
     state->tst_active = false;
+    state->zsc_active = false;
     state->bvs_active = false;
     state->bvs_ccmp_active = false;
     state->pending_bvs_active = false;
@@ -7320,6 +7331,98 @@ bool check_tst_branch(armlint_state *state, const cs_insn *insn,
         state->tst_rn = rn;
         state->tst_bit = bit;
         state->tst_offset = offset;
+    }
+
+    return false;
+}
+
+// CMP or CMN of the zero register against a shifted register:
+//   sf | op | 1 | 01011 | shift(2) | 0 | Rm | imm6 | 11111 | 11111
+// Z says whether the shifted value is zero, which is whether Rm is zero
+// in the bits the shift keeps: the low ones for LSL, the high ones for
+// LSR and for ASR, whose sign fill is zero exactly when they are. An
+// unshifted Rm is a plain zero test and is not matched; shift 11 is
+// unallocated.
+static bool decode_zero_shift_cmp(uint32_t op, unsigned *out_sf,
+                                  unsigned *out_rm, uint64_t *out_mask)
+{
+    if ((op & 0x3F2003FFu) != 0x2B0003FFu) {
+        return false;
+    }
+    unsigned sf = (op >> 31) & 1u;
+    unsigned shift = (op >> 22) & 3u;
+    unsigned rm = (op >> 16) & 0x1Fu;
+    unsigned k = (op >> 10) & 0x3Fu;
+    unsigned width = sf ? 64u : 32u;
+    if (shift == 3 || rm == 31 || k == 0 || k >= width) {
+        return false;
+    }
+    uint64_t all = sf ? ~(uint64_t)0 : 0xFFFFFFFFu;
+    *out_mask = shift == 0 ? all >> k : (all << k) & all;
+    *out_sf = sf;
+    *out_rm = rm;
+    return true;
+}
+
+bool check_zero_shift_cmp(armlint_state *state, const cs_insn *insn,
+                          size_t offset, armlint_finding *out)
+{
+    (void)out;  // emission goes through armlint_advance_pending
+
+    if (insn->size != 4) {
+        state->zsc_active = false;
+        return false;
+    }
+
+    uint32_t op = insn_word(insn);
+
+    // (1) Close: a B.EQ/B.NE reads only Z, which the TST computes too.
+    //     N, C and V come out different, so the flags must die unread
+    //     at the branch target and on the fall-through.
+    if (state->zsc_active) {
+        bool is_eq;
+        int32_t imm19;
+        if (decode_b_eq_or_ne(op, &is_eq, &imm19)
+                && nzcv_dead_at_target(state, (int64_t)offset
+                                              + (int64_t)imm19 * 4)) {
+            uint64_t target = insn->address
+                + (uint64_t)((int64_t)imm19 * 4);
+
+            armlint_finding *p = &state->pending_finding;
+            p->name = "zero compare of a shifted register + B.EQ/NE "
+                      "replaceable by TST";
+            p->start_offset = state->zsc_offset;
+            p->insn_count = 2;
+            clear_finding_strings(p);
+
+            snprintf(p->detail, sizeof(p->detail),
+                "-> tst %c%u, #0x%" PRIx64,
+                state->zsc_is_64bit ? 'x' : 'w', state->zsc_rm,
+                state->zsc_mask);
+            finding_replace_with_detail(p, p->start_offset, 0);
+
+            snprintf(p->lines[0], sizeof(p->lines[0]),
+                "%s", state->zsc_disasm);
+            snprintf(p->lines[1], sizeof(p->lines[1]),
+                "%s 0x%" PRIx64, is_eq ? "b.eq" : "b.ne", target);
+
+            state->pending_active = true;
+            state->pending_window = LIVENESS_WINDOW;
+        }
+        state->zsc_active = false;
+    }
+
+    // (2) Open.
+    unsigned sf, rm;
+    uint64_t mask;
+    if (decode_zero_shift_cmp(op, &sf, &rm, &mask)) {
+        state->zsc_active = true;
+        state->zsc_is_64bit = (sf != 0);
+        state->zsc_rm = rm;
+        state->zsc_mask = mask;
+        state->zsc_offset = offset;
+        snprintf(state->zsc_disasm, sizeof(state->zsc_disasm),
+            "%s %s", insn->mnemonic, insn->op_str);
     }
 
     return false;
@@ -28101,6 +28204,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_cmp_zero_branch,
     check_tst_cset,     // reads tst_* state; must precede its owner,
     check_tst_branch,   // which expires the pair on any non-branch
+    check_zero_shift_cmp,
     check_single_bit_cbz,
     check_neg_cbz,
     check_cset_fold,

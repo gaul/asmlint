@@ -1,0 +1,23 @@
+zero compare of a shifted register + B.EQ/NE replaceable by TST at offset: 0x0 <_main>: -> tst x0, #0xffff800000000000 (2 instructions)
+  cmp xzr, x0, lsr #47
+  b.ne 0x48
+
+zero compare of a shifted register + B.EQ/NE replaceable by TST at offset: 0x8 <_main+0x8>: -> tst w1, #0xffffff (2 instructions)
+  cmp wzr, w1, lsl #8
+  b.eq 0x48
+
+zero compare of a shifted register + B.EQ/NE replaceable by TST at offset: 0x10 <_main+0x10>: -> tst x2, #0xffffffffffff0000 (2 instructions)
+  cmp xzr, x2, asr #16
+  b.eq 0x48
+
+zero compare of a shifted register + B.EQ/NE replaceable by TST at offset: 0x18 <_main+0x18>: -> tst x3, #0xffffffff00000000 (2 instructions)
+  cmn xzr, x3, lsr #32
+  b.ne 0x48
+
+Optimization opportunities by type:
+       4  zero compare of a shifted register + B.EQ/NE replaceable by TST
+
+Optimization opportunities by function:
+       4  _main
+
+4 optimization opportunities in 21 instructions

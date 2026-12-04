@@ -3094,6 +3094,91 @@ static void ubfx_w(uint8_t out[4], unsigned rd, unsigned rn,
 static void and_w_lowmask(uint8_t out[4], unsigned rd, unsigned rn,
                           unsigned w);
 
+// CMP (sub) or CMN of the zero register against Rm shifted by k.
+static void zr_shift_cmp(uint8_t out[4], bool sf, bool sub, unsigned shift,
+                         unsigned rm, unsigned k)
+{
+    write_le32(out, 0x2B0003FFu | ((uint32_t)sf << 31) | ((uint32_t)sub << 30)
+                    | (shift << 22) | (rm << 16) | (k << 10));
+}
+
+static void test_zero_shift_cmp(void)
+{
+    static const char name[] =
+        "zero compare of a shifted register + B.EQ/NE replaceable by TST";
+    uint8_t code[32];
+
+    // cmp xzr, x0, lsr #47 ; b.ne +8 ; ret -- SpiderMonkey's tag test.
+    zr_shift_cmp(&code[0], true, true, 1, 0, 47);
+    b_cond(&code[4], 1, 8);
+    ret_(&code[8]);
+    assert(run_named_zb_check(code, 12, name) == 1);
+
+    // cmp wzr, w3, lsl #8 ; b.eq.
+    zr_shift_cmp(&code[0], false, true, 0, 3, 8);
+    b_cond(&code[4], 0, 8);
+    ret_(&code[8]);
+    assert(run_named_zb_check(code, 12, name) == 1);
+
+    // cmn xzr, x5, asr #63 ; b.eq -- ADDS, and ASR's sign fill.
+    zr_shift_cmp(&code[0], true, false, 2, 5, 63);
+    b_cond(&code[4], 0, 8);
+    ret_(&code[8]);
+    assert(run_named_zb_check(code, 12, name) == 1);
+
+    // Shift 11 is unallocated for ADDS/SUBS.
+    zr_shift_cmp(&code[0], true, true, 3, 0, 47);
+    b_cond(&code[4], 1, 8);
+    ret_(&code[8]);
+    assert(run_named_zb_check(code, 12, name) == 0);
+
+    // No shift: a zero test of the whole register.
+    zr_shift_cmp(&code[0], true, true, 1, 0, 0);
+    b_cond(&code[4], 1, 8);
+    ret_(&code[8]);
+    assert(run_named_zb_check(code, 12, name) == 0);
+
+    // cmp xzr, xzr, lsr #47 compares constants.
+    zr_shift_cmp(&code[0], true, true, 1, 31, 47);
+    b_cond(&code[4], 1, 8);
+    ret_(&code[8]);
+    assert(run_named_zb_check(code, 12, name) == 0);
+
+    // cmp x1, x0, lsr #47 is not a zero test.
+    write_le32(&code[0], 0xEB40BC3Fu);
+    b_cond(&code[4], 1, 8);
+    ret_(&code[8]);
+    assert(run_named_zb_check(code, 12, name) == 0);
+
+    // b.lo reads C, which TST clears.
+    zr_shift_cmp(&code[0], true, true, 1, 0, 47);
+    b_cond(&code[4], 3, 8);
+    ret_(&code[8]);
+    assert(run_named_zb_check(code, 12, name) == 0);
+
+    // Not adjacent.
+    zr_shift_cmp(&code[0], true, true, 1, 0, 47);
+    movz_w(&code[4], 9, 7);
+    b_cond(&code[8], 1, 8);
+    ret_(&code[12]);
+    assert(run_named_zb_check(code, 16, name) == 0);
+
+    // The fall-through reads C.
+    zr_shift_cmp(&code[0], true, true, 1, 0, 47);
+    b_cond(&code[4], 1, 12);
+    adcs_w(&code[8], 1, 2, 3);
+    ret_(&code[12]);
+    assert(run_named_zb_check(code, 16, name) == 0);
+
+    // The branch target reads the flags.
+    zr_shift_cmp(&code[0], true, true, 1, 0, 47);
+    b_cond(&code[4], 1, 8);
+    ret_(&code[8]);
+    b_cond(&code[12], 3 /* LO */, 4);
+    ret_(&code[16]);
+    assert(run_named_buffer_check(code, 20, name, NULL, 0) == 0);
+}
+
 static void test_single_bit_cbz(void)
 {
     uint8_t code[16];
@@ -24080,6 +24165,7 @@ int main(void)
     test_funnel_to_extr();
     test_cmp_zero_branch();
     test_tst_branch();
+    test_zero_shift_cmp();
     test_single_bit_cbz();
     test_neg_cbz();
     test_cset_fold();

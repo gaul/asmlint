@@ -429,6 +429,41 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
 * Same win as the CMP -> CBZ fold: one fewer instruction, and the
   branch no longer carries an NZCV dependency.
 
+## zero compare of a shifted register + B.EQ/NE replaceable by TST
+
+* `cmp xzr, x0, lsr #47 ; b.ne target` instead of
+  `tst x0, #0xffff800000000000 ; b.ne target`. Comparing the zero
+  register against a shifted register asks whether the register is
+  zero in the bits the shift keeps: the high ones for `lsr` and for
+  `asr` (whose sign fill is zero exactly when they are), the low ones
+  for `lsl`. `cmn` sets Z the same way. The mask is a run of ones at
+  one end of the register, so it always encodes as a logical
+  immediate.
+* The count stays at two; the gain is in the compare itself. Arm's
+  optimization guides give an arithmetic instruction with an `lsr`,
+  `asr` or large `lsl` operand two cycles and a logical immediate
+  one, and the cores that fuse a flag-setting instruction with the
+  conditional branch after it take `tst` with an immediate but not a
+  shifted-register compare (LLVM's `isArithmeticBccPair` and
+  `isCmpBccPair` draw the same line).
+* Not matched: an unshifted register, which is a plain zero test,
+  and a first operand other than the zero register, which is a real
+  compare.
+* Soundness: only Z survives. `cmp` leaves C set when the kept bits
+  are zero and N and V from the negation; `tst` clears C and V and
+  copies the top kept bit to N. So only `b.eq`/`b.ne` close the pair,
+  and the flags must be dead on both edges: the taken one by
+  `nzcv_dead_at_target`, the fall-through by the deferred scan the
+  CMP-branch check uses.
+* A one-bit mask (`lsr #63`) yields a `tst` that the TBZ fold above
+  takes in turn.
+* SpiderMonkey's arm64 `fallibleUnboxPtr` emitted the shape after its
+  unboxing `eor` (Firefox bug 2101503). Its JIT code for JetStream 3
+  has 151,573 such pairs and 3,998 findings: nearly every other
+  branch goes to a bailout entry that jumps out of the function's
+  code, where the flags cannot be followed. The clang-built shell
+  that emitted it has none in its own 4.5M instructions.
+
 ## TST single-bit + CSET/CSETM foldable into UBFX/SBFX
 
 * The materialising sibling of the check above: the bit feeds a bool
