@@ -4054,6 +4054,32 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
 * What it saves: one instruction, and the `MVN` leaves the
   dependency chain; `BIC` and `ORN` cost what `AND` and `ORR` do.
 
+## vector shift right + ADD foldable to shift-right-accumulate
+
+* `ushr v1.4s, v2.4s, #3 ; add v0.4s, v0.4s, v1.4s` instead of
+  `usra v0.4s, v2.4s, #3`. `USRA` and `SSRA` shift each lane right
+  as `USHR` and `SSHR` do and add it to the destination's lane; the
+  rounding `URSHR` and `SRSHR` fold to `URSRA` and `SRSRA` the same
+  way. The addition is modulo the lane size in both spellings.
+* The `ADD` has the shift's lane size, reads the shifted value as
+  exactly one of its sources -- either one -- and writes its other
+  source: the accumulate forms work in place, so a sum sent to a
+  third register does not fold. It may be narrower than the shift,
+  since both then work on the low half and zero the top, but not
+  wider: a 64-bit shift leaves zeros in the top half of its
+  register, which a 128-bit accumulate of the source would not add.
+* Soundness: the shift is deleted, so its source is intact where the
+  `ADD` stood, a shift in place and a shift of the sum's own register
+  included (`USRA` reads both operands before it writes). The shifted
+  value's register is no longer written, and the `ADD` wrote another,
+  so the finding always defers through the FP/vector-register
+  liveness scan.
+* The scalar `D` forms (`ushr d1, d2, #3 ; add d0, d0, d1`) are not
+  matched.
+* What it saves: one instruction and the temporary. Compilers select
+  the accumulate forms themselves when the shifted value has one
+  use; the pairs that remain are mostly those where it has more.
+
 ## CSSC synthesis (feature-gated: `-m cssc`)
 
 * Armv8.9/9.4 Common Short Sequence Compression gives single

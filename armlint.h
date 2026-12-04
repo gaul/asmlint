@@ -3236,6 +3236,27 @@ bool check_lane_sext_fold(armlint_state *state, const cs_insn *insn,
 bool check_vector_not_fold(armlint_state *state, const cs_insn *insn,
                            size_t offset, armlint_finding *out);
 
+// Detect a vector shift right by immediate whose result the next
+// instruction adds onto its own destination; the pair is the
+// shift-right-accumulate form of the shift:
+//   ushr v1.4s, v2.4s, #3 ; add v0.4s, v0.4s, v1.4s
+//     -> usra v0.4s, v2.4s, #3
+// USHR folds to USRA, SSHR to SSRA, and the rounding URSHR and SRSHR
+// to URSRA and SRSRA: each shifts a lane as its producer does and
+// adds it to the destination's lane modulo the lane size, as ADD
+// does. The ADD has the shift's lane size, reads the shifted value
+// as exactly one source, and writes its other source, since the
+// accumulate forms are in place. It may be narrower than the shift
+// (both then work on the low half and zero the top) but not wider: a
+// 64-bit shift leaves zeros in the top half. The shift is deleted,
+// so its source is intact at the ADD even when it shifted in place.
+// The shifted value's register is no longer written and must be dead
+// afterwards, by the FP/vector register liveness scan. The scalar D
+// forms are not matched. Reported as "vector shift right + ADD
+// foldable to shift-right-accumulate".
+bool check_vector_sra_fold(armlint_state *state, const cs_insn *insn,
+                           size_t offset, armlint_finding *out);
+
 // Detect an X-form ADD-immediate (non-S-variant) immediately followed
 // by an unsigned-offset LDR or STR whose base register equals Rd of
 // the ADD. The pair folds to a single immediate-offset access,

@@ -1332,6 +1332,18 @@ struct armlint_state {
     size_t vbn_offset;
     char vbn_disasm[ARMLINT_FINDING_LINE_LEN];
 
+    // Pending vector shift right by immediate (USHR, SSHR, URSHR,
+    // SRSHR) awaiting an adjacent vector ADD of its result onto the
+    // ADD's own destination (check_vector_sra_fold). vsr_size is the
+    // lane size (0 = B .. 3 = D); vsr_op the shift's word.
+    bool vsr_active;
+    bool vsr_q;
+    unsigned vsr_size;
+    unsigned vsr_rt;
+    uint32_t vsr_op;
+    size_t vsr_offset;
+    char vsr_disasm[ARMLINT_FINDING_LINE_LEN];
+
     bool lsx_active;
     bool lsx_signed;
     unsigned lsx_size;
@@ -2848,6 +2860,7 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     state->lsx_active = false;
     state->vbn_active = false;
     state->nrl_active = false;
+    state->vsr_active = false;
     state->lcf_active = false;
     state->add_pending = false;
     state->addi_pending = false;
@@ -27334,6 +27347,89 @@ bool check_vector_not_fold(armlint_state *state, const cs_insn *insn,
     return produced;
 }
 
+// === Vector shift right + ADD onto the sum's register -> xSRA ===
+//
+//   ushr v1.4s, v2.4s, #3 ; add v0.4s, v0.4s, v1.4s
+//     -> usra v0.4s, v2.4s, #3
+// USRA, SSRA, URSRA and SRSRA shift each lane right as USHR, SSHR,
+// URSHR and SRSHR do and add it to the destination's lane, modulo the
+// lane size as ADD adds. They accumulate in place, so the ADD's
+// destination must be its other source.
+bool check_vector_sra_fold(armlint_state *state, const cs_insn *insn,
+                           size_t offset, armlint_finding *out)
+{
+    if (insn->size != 4) {
+        state->vsr_active = false;
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+
+    if (state->vsr_active) {
+        // Strict adjacency.
+        state->vsr_active = false;
+        unsigned rd = op & 0x1Fu;
+        unsigned rn = (op >> 5) & 0x1Fu;
+        unsigned rm = (op >> 16) & 0x1Fu;
+        unsigned t = state->vsr_rt;
+        bool q = ((op >> 30) & 1u) != 0;
+        // A vector ADD of the same lane size, no wider than the shift
+        // (whose 64-bit form zeroed the top half), reading the shifted
+        // value once and writing its other source.
+        if ((op & 0xBF20FC00u) == 0x0E208400u
+                && ((op >> 22) & 0x3u) == state->vsr_size
+                && (!q || state->vsr_q)
+                && (rn == t) != (rm == t)
+                && rd == (rn == t ? rm : rn)) {
+            static const char *const arr[4][2] = {
+                { "8b", "16b" }, { "4h", "8h" }, { "2s", "4s" },
+                { "1d", "2d" },
+            };
+            const char *ar = arr[state->vsr_size][q ? 1 : 0];
+            uint32_t sh = state->vsr_op;
+            unsigned shift = (16u << state->vsr_size) - ((sh >> 16) & 0x7Fu);
+            out->name = "vector shift right + ADD foldable to "
+                        "shift-right-accumulate";
+            out->start_offset = state->vsr_offset;
+            out->insn_count = 2;
+            clear_finding_strings(out);
+            snprintf(out->detail, sizeof(out->detail),
+                "-> %c%ssra v%u.%s, v%u.%s, #%u",
+                ((sh >> 29) & 1u) != 0 ? 'u' : 's',
+                ((sh >> 13) & 1u) != 0 ? "r" : "", rd, ar,
+                (sh >> 5) & 0x1Fu, ar, shift);
+            finding_rewrite_tail(out);
+            snprintf(out->lines[0], sizeof(out->lines[0]), "%s",
+                state->vsr_disasm);
+            snprintf(out->lines[1], sizeof(out->lines[1]), "%s %s",
+                insn->mnemonic, insn->op_str);
+            // The shifted value is no longer computed, and the ADD
+            // wrote another register: its register must be dead.
+            defer_dead_fpreg(state, out, t);
+        }
+    }
+
+    // Open: USHR/SSHR (opcode 00000) or URSHR/SRSHR (00100), vector,
+    // by immediate. immh's top set bit is the lane size; D lanes need
+    // the 128-bit form.
+    if ((op & 0x9F80DC00u) == 0x0F000400u && ((op >> 19) & 0xFu) != 0) {
+        unsigned immh = (op >> 19) & 0xFu;
+        unsigned size = immh >= 8u ? 3u : immh >= 4u ? 2u : immh >= 2u ? 1u
+                                                                       : 0u;
+        bool q = ((op >> 30) & 1u) != 0;
+        if (size < 3u || q) {
+            state->vsr_active = true;
+            state->vsr_q = q;
+            state->vsr_size = size;
+            state->vsr_rt = op & 0x1Fu;
+            state->vsr_op = op;
+            state->vsr_offset = offset;
+            snprintf(state->vsr_disasm, sizeof(state->vsr_disasm), "%s %s",
+                insn->mnemonic, insn->op_str);
+        }
+    }
+    return false;
+}
+
 const armlint_check_fn armlint_check_registry[] = {
     armlint_advance_pending,
     armlint_advance_pending_dc,
@@ -27465,6 +27561,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_fmov_str_fold,
     check_lane_sext_fold,
     check_vector_not_fold,
+    check_vector_sra_fold,
     check_add_ldr_imm_offset,
     check_add_ldr_str_multi_fold,
     check_add_stlr_fold,

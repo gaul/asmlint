@@ -16436,6 +16436,83 @@ static void test_vector_not_fold(void)
     }
 }
 
+static void test_vector_sra_fold(void)
+{
+    static const char *const F =
+        "vector shift right + ADD foldable to shift-right-accumulate";
+    // movi v1.2d, #0, which ends v1
+    const uint32_t K = 0x6F00E401u;
+    const struct {
+        uint32_t words[4];
+        size_t n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // ushr v1.4s, v2.4s, #3 ; add v0.4s, v0.4s, v1.4s
+        { { 0x6F3D0441u, 0x4EA18400u, K }, 3, 1,
+          "-> usra v0.4s, v2.4s, #3" },
+        // sshr v1.16b, v2.16b, #7 ; add v0.16b, v1.16b, v0.16b: the
+        // shifted value first
+        { { 0x4F090441u, 0x4E208420u, K }, 3, 1,
+          "-> ssra v0.16b, v2.16b, #7" },
+        // urshr v1.2d, v2.2d, #63 ; add v0.2d, v0.2d, v1.2d
+        { { 0x6F412441u, 0x4EE18400u, K }, 3, 1,
+          "-> ursra v0.2d, v2.2d, #63" },
+        // srshr v1.8h, v2.8h, #1 ; add v0.8h, v0.8h, v1.8h
+        { { 0x4F1F2441u, 0x4E618400u, K }, 3, 1,
+          "-> srsra v0.8h, v2.8h, #1" },
+        // ushr v1.4s, v2.4s, #3 ; add v0.2s, v0.2s, v1.2s: a narrower
+        // ADD
+        { { 0x6F3D0441u, 0x0EA18400u, K }, 3, 1,
+          "-> usra v0.2s, v2.2s, #3" },
+        // ushr v1.4s, v0.4s, #3 ; add v0.4s, v0.4s, v1.4s: the sum's
+        // register shifted
+        { { 0x6F3D0401u, 0x4EA18400u, K }, 3, 1,
+          "-> usra v0.4s, v0.4s, #3" },
+        // ushr v1.4s, v1.4s, #3 ; add v0.4s, v0.4s, v1.4s: a shift in
+        // place, which the rewrite deletes
+        { { 0x6F3D0421u, 0x4EA18400u, K }, 3, 1,
+          "-> usra v0.4s, v1.4s, #3" },
+        // ushr v1.2s, v2.2s, #3 ; add v0.4s, v0.4s, v1.4s: the top
+        // half of v1 is zero
+        { { 0x2F3D0441u, 0x4EA18400u, K }, 3, 0, NULL },
+        // ushr v1.4s, v2.4s, #3 ; add v0.8h, v0.8h, v1.8h: another
+        // lane size
+        { { 0x6F3D0441u, 0x4E618400u, K }, 3, 0, NULL },
+        // ushr v1.4s, v2.4s, #3 ; add v3.4s, v0.4s, v1.4s: the sum goes
+        // to a third register
+        { { 0x6F3D0441u, 0x4EA18403u, K }, 3, 0, NULL },
+        // ushr v1.4s, v2.4s, #3 ; add v1.4s, v0.4s, v1.4s: or to the
+        // shifted value's
+        { { 0x6F3D0441u, 0x4EA18401u }, 2, 0, NULL },
+        // ushr v1.4s, v2.4s, #3 ; add v0.4s, v0.4s, v1.4s: nothing
+        // proves v1 dead
+        { { 0x6F3D0441u, 0x4EA18400u }, 2, 0, NULL },
+        // ushr v1.4s, v2.4s, #3 ; add v0.4s, v0.4s, v1.4s ; mov v4.16b,
+        // v1.16b: the shifted value is read again
+        { { 0x6F3D0441u, 0x4EA18400u, 0x4EA11C24u, K }, 4, 0, NULL },
+        // ushr v1.4s, v2.4s, #3 ; sub v0.4s, v0.4s, v1.4s
+        { { 0x6F3D0441u, 0x6EA18400u, K }, 3, 0, NULL },
+        // shl v1.4s, v2.4s, #3 ; add v0.4s, v0.4s, v1.4s
+        { { 0x4F235441u, 0x4EA18400u, K }, 3, 0, NULL },
+        // ushr v1.4s, v2.4s, #3 ; add x5, x6, x7 ; add v0.4s, v0.4s,
+        // v1.4s: not adjacent
+        { { 0x6F3D0441u, 0x8B0700C5u, 0x4EA18400u, K }, 4, 0, NULL },
+        // ushr v1.4s, v2.4s, #3 ; add v0.4s, v1.4s, v1.4s: the shifted
+        // value doubled
+        { { 0x6F3D0441u, 0x4EA18420u, K }, 3, 0, NULL },
+        // ushr v1.4s, v2.4s, #3 ; add v1.4s, v1.4s, v1.4s: and written
+        // over itself
+        { { 0x6F3D0441u, 0x4EA18421u, K }, 3, 0, NULL },
+        // ushr d1, d2, #3 ; add d0, d0, d1: the scalar forms
+        { { 0x7F7D0441u, 0x5EE18400u, K }, 3, 0, NULL },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        check_word_case("vector_sra_fold", i, F, cases[i].words, cases[i].n,
+                        cases[i].expect, cases[i].detail);
+    }
+}
+
 static void test_index_offset_fold(void)
 {
     const char *name = "index shift + ADD + register-offset LDR/STR "
@@ -23676,6 +23753,7 @@ int main(void)
     test_fmov_str_fold();
     test_lane_sext_fold();
     test_vector_not_fold();
+    test_vector_sra_fold();
     test_simd_cmp_zero_deferred();
     test_deferral_slots();
     test_vreg_overwrite_forms();
