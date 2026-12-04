@@ -67,7 +67,7 @@
 //          funnels, BFI/BFXIL synthesis, MOV chains feeding logic and
 //          compares, identities, copy chains, extensions a widening
 //          multiply or a shifted logical op makes redundant, copies of
-//          a live zero
+//          a live zero, CSSC's MAX/MIN, ABS, CTZ and CNT shapes
 //   fp     FMUL + FNEG, FSUB + FABS, constants through general
 //          registers, FCSEL, UMOV of lane 0, vector self-ops, compares
 //          with zero, EOR3 and BCAX, extends and loads before a
@@ -2070,8 +2070,8 @@ static void push_chain(char w, unsigned r, uint64_t v)
     }
 }
 
-// arith's shapes: cases 0..30, its default (31), and 32..41.
-#define ARITH_SHAPES 42u
+// arith's shapes: cases 0..30, its default (31), and 32..42.
+#define ARITH_SHAPES 43u
 
 static void plant_arith_at(unsigned shape)
 {
@@ -3037,6 +3037,103 @@ static void plant_arith_at(unsigned shape)
             push_text("eor %c%u, %c%u, %c%u", w, c, w, c, w, second);
         } else {
             maybe_kill(second);
+        }
+        break;
+    }
+    case 42: {
+        // CSSC's shapes, which fold only where the host has CSSC (-m
+        // cssc is on with it): a compare and a select of its two
+        // registers, MAX or MIN; a compare against a constant and a
+        // select of a register that holds it, the immediate forms; a
+        // compare with zero and a CNEG, ABS; RBIT and CLZ, CTZ; the
+        // NEON population count, CNT. The folds delete the compare, so
+        // the flags are then mostly overwritten, and now and then read
+        // first.
+        static const char *const sel[] = { "hs", "lo", "hi", "ls", "ge",
+                                           "lt", "gt", "le" };
+        const char *cc = rr(8) == 0 ? cond_text[rr(14)] : sel[rr(8)];
+        bool flags = true;
+        switch (rr(8)) {
+        case 0:
+        case 1:
+            push_text("cmp %c%u, %c%u", w, b, w, c);
+            if (rr(2) == 0) {
+                push_text("csel %c%u, %c%u, %c%u, %s", w, d, w, b, w, c, cc);
+            } else {
+                push_text("csel %c%u, %c%u, %c%u, %s", w, d, w, c, w, b, cc);
+            }
+            break;
+        case 2: {
+            static const char *const neg[] = { "mi", "lt", "le", "pl", "eq" };
+            push_text("cmp %c%u, #0", w, b);
+            push_text("cneg %c%u, %c%u, %s", w, d, w, b, neg[rr(5)]);
+            break;
+        }
+        case 3:
+            push_text("rbit %c%u, %c%u", w, a, w, b);
+            push_text("clz %c%u, %c%u", w, d, w, a);
+            if (d != a) {
+                maybe_kill(a);
+            }
+            flags = false;
+            break;
+        case 4: {
+            unsigned v = rr(8);
+            push_text("fmov %c%u, %c%u", x ? 'd' : 's', v, w, b);
+            push_text("cnt v%u.8b, v%u.8b", v, v);
+            push_text("addv b%u, v%u.8b", v, v);
+            push_text("fmov w%u, s%u", d, v);
+            if (rr(4) != 0) {
+                push_text("fmov d%u, x%u", v, c);
+            }
+            flags = false;
+            break;
+        }
+        default: {
+            // The constant: mostly one a CSSC form takes, signed ones
+            // compared by CMN; now and then past either range, or 0 in
+            // ZR, or not what the register holds: off by one, or of
+            // the other sign.
+            int k = rr(6) == 0 ? (int)rr(400) - 140
+                               : rr(2) == 0 ? (int)rr(256) : (int)rr(256) - 128;
+            int held = rr(10) == 0 ? k + 1 : rr(10) == 0 ? -k : k;
+            bool zr = k == 0 && rr(2) == 0;
+            // The select is now and then of the other width.
+            char sw = rr(12) == 0 ? (x ? 'w' : 'x') : w;
+            if (!zr) {
+                push_text("mov %c%u, #%d", w, a, held);
+                if (rr(3) == 0) {
+                    push(filler());
+                }
+            }
+            if (k < 0) {
+                push_text("cmn %c%u, #%d", w, b, -k);
+            } else {
+                push_text("cmp %c%u, #%d", w, b, k);
+            }
+            char other[16];
+            if (zr) {
+                snprintf(other, sizeof(other), "%czr", sw);
+            } else {
+                snprintf(other, sizeof(other), "%c%u", sw, a);
+            }
+            unsigned to = rr(3) == 0 ? b : c;
+            if (rr(2) == 0) {
+                push_text("csel %c%u, %c%u, %s, %s", sw, to, sw, b, other, cc);
+            } else {
+                push_text("csel %c%u, %s, %c%u, %s", sw, to, other, sw, b, cc);
+            }
+            break;
+        }
+        }
+        if (flags) {
+            if (rr(5) == 0) {
+                push_text("csinc %c%u, %c%u, %c%u, %s", w, c, w, c, w, b,
+                          cond_text[rr(14)]);
+            }
+            if (rr(6) != 0) {
+                push_text("cmp %c%u, #%u", w, c, rr(64));
+            }
         }
         break;
     }
@@ -5366,22 +5463,22 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 130, 140, 50, 50, 185, 50, 50, 50, 50, 50, 133, 59,
+    50, 131, 148, 50, 50, 170, 50, 50, 50, 50, 50, 148, 59,
     // mem 0..22
-    53, 200, 200, 78, 51, 50, 200, 50, 74, 160, 68, 139,
-    200, 93, 51, 51, 55, 75, 64, 200, 69, 59, 200,
-    // arith 0..41
-    200, 200, 126, 127, 200, 182, 156, 60, 81, 200, 200, 200,
-    125, 200, 50, 200, 200, 136, 200, 200, 187, 200, 153, 50,
-    139, 50, 91, 50, 55, 163, 53, 50, 130, 50, 69, 64,
-    67, 50, 50, 57, 136, 50,
+    53, 200, 200, 72, 51, 51, 200, 50, 75, 165, 69, 143,
+    200, 93, 51, 51, 56, 76, 63, 200, 70, 59, 200,
+    // arith 0..42
+    200, 200, 127, 126, 200, 183, 155, 61, 84, 200, 200, 200,
+    126, 200, 50, 200, 200, 138, 200, 199, 180, 200, 160, 50,
+    143, 50, 98, 50, 56, 162, 53, 50, 130, 50, 69, 65,
+    68, 50, 50, 57, 143, 50, 50,
     // fp 0..16
-    78, 93, 51, 56, 57, 56, 155, 78, 50, 50, 59, 109,
-    65, 63, 79, 84, 64,
+    78, 95, 51, 52, 58, 57, 157, 81, 50, 50, 60, 114,
+    64, 62, 77, 82, 64,
     // lse 0..2
     50, 50, 50,
     // frame 0..5
-    50, 50, 50, 59, 50, 50,
+    50, 50, 50, 60, 50, 50,
 };
 
 // The weights all draws its shapes by, as running totals: shape_weights,

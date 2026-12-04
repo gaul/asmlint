@@ -125,6 +125,22 @@ backlog -- and one that checks the checks -- built separately with
   stopped seeing differences would show it. Needs an AArch64 host,
   since the programs run natively, and a C compiler driver that
   assembles (`RWFUZZ_CC`, default `cc`); links `libarmlint.a`.
+  It turns on each feature-gated family (`-m cssc`, `-m cmpbr`, ...)
+  only where the host runs its instructions, so on a host without
+  CSSC the four CSSC checks' shapes are planted and none folds. QEMU's
+  user-mode emulation is a host that has it: on AArch64 Linux, with
+  the tools built as usual,
+
+  ```
+  qemu-aarch64 -cpu max ./tools/rwfuzz -j 10 -n 400000 -t '(CSSC)' all
+  ```
+
+  runs the MAX/MIN, ABS, CTZ and CNT rewrites, about four minutes for
+  those 400,000 programs in a Linux container on an M4. Only rwfuzz
+  itself is emulated; the assembler it calls runs natively. QEMU 8.1
+  or later is needed: rwfuzz on Linux writes its code through one
+  mapping and runs it from another, and older versions do not drop
+  their translation of the second when the first is written.
 * `tools/tblgen_audit.py` checks armlint's flag and register model
   against LLVM's own instruction definitions. `llvm-tblgen --dump-json`
   on `AArch64.td` lists every A64 instruction with its encoding and
