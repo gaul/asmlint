@@ -1,0 +1,142 @@
+MOV + CSEL of two constants foldable to CSINC/CSINV/CSNEG at offset: 0x4 <_main+0x4>: -> csinc x0, x16, x16, eq (x16 is 0x5) (2 instructions)
+  movz x17, #0x6
+  csel x0, x16, x17, eq
+
+register already holds the recomputed value at offset: 0x10 <_main+0x10>: -> delete; x16 already holds this value (set 0x10 bytes back) (1 instructions)
+  mov x16, #5
+  mov x16, #5
+
+register write overwritten unread at offset: 0xc <_main+0xc>: -> delete; x17 is overwritten before any read (1 instructions)
+  mov x17, #0x777
+  ... 1 instruction ...
+  mov x17, #6
+
+register write overwritten unread at offset: 0x8 <_main+0x8>: -> delete; x0 is overwritten before any read (1 instructions)
+  csel x0, x16, x17, eq
+  ... 3 instructions ...
+  csel x0, x17, x16, eq
+
+MOV + CSEL of two constants foldable to CSINC/CSINV/CSNEG at offset: 0x14 <_main+0x14>: -> csinc x0, x16, x16, ne (x16 is 0x5) (2 instructions)
+  movz x17, #0x6
+  csel x0, x17, x16, eq
+
+register already holds the recomputed value at offset: 0x20 <_main+0x20>: -> delete; x16 already holds this value (set 0x20 bytes back) (1 instructions)
+  mov x16, #5
+  mov x16, #5
+
+register write overwritten unread at offset: 0x1c <_main+0x1c>: -> delete; x17 is overwritten before any read (1 instructions)
+  mov x17, #0x777
+  ... 1 instruction ...
+  mov x17, #-6
+
+register write overwritten unread at offset: 0x18 <_main+0x18>: -> delete; x0 is overwritten before any read (1 instructions)
+  csel x0, x17, x16, eq
+  ... 3 instructions ...
+  csel x0, x16, x17, lt
+
+MOV + CSEL of two constants foldable to CSINC/CSINV/CSNEG at offset: 0x24 <_main+0x24>: -> csinv x0, x16, x16, lt (x16 is 0x5) (2 instructions)
+  movn x17, #0x5
+  csel x0, x16, x17, lt
+
+register already holds the recomputed value at offset: 0x30 <_main+0x30>: -> delete; w16 already holds this value (set 0x30 bytes back) (1 instructions)
+  mov x16, #5
+  mov w16, #5
+
+register write overwritten unread at offset: 0x2c <_main+0x2c>: -> delete; x17 is overwritten before any read (1 instructions)
+  mov x17, #0x777
+  ... 1 instruction ...
+  mov w17, #-5
+
+register write overwritten unread at offset: 0x28 <_main+0x28>: -> delete; x0 is overwritten before any read (1 instructions)
+  csel x0, x16, x17, lt
+  ... 3 instructions ...
+  csel w0, w16, w17, hi
+
+MOV + CSEL of two constants foldable to CSINC/CSINV/CSNEG at offset: 0x34 <_main+0x34>: -> csneg w0, w16, w16, hi (w16 is 0x5) (2 instructions)
+  movn w17, #0x4
+  csel w0, w16, w17, hi
+
+register write overwritten unread at offset: 0x3c <_main+0x3c>: -> delete; w17 is overwritten before any read (1 instructions)
+  mov w17, #0x777
+  ... 2 instructions ...
+  mov x17, #0x2346
+
+register write overwritten unread at offset: 0x38 <_main+0x38>: -> delete; w0 is overwritten before any read (1 instructions)
+  csel w0, w16, w17, hi
+  ... 5 instructions ...
+  csel x0, x16, x17, eq
+
+MOV + CSEL of two constants foldable to CSINC/CSINV/CSNEG at offset: 0x48 <_main+0x48>: -> csinc x0, x16, x16, eq (x16 is 0x12345) (3 instructions)
+  movz x17, #0x2346
+  movk x17, #0x1, lsl #16
+  csel x0, x16, x17, eq
+
+register write overwritten unread at offset: 0x54 <_main+0x54>: -> delete; x17 is overwritten before any read (1 instructions)
+  mov x17, #0x777
+  ... 1 instruction ...
+  mov x17, #5
+
+register write overwritten unread at offset: 0x50 <_main+0x50>: -> delete; x0 is overwritten before any read (1 instructions)
+  csel x0, x16, x17, eq
+  ... 3 instructions ...
+  csel x0, x16, x17, eq
+
+MOV + CSEL of two constants foldable to CSINC/CSINV/CSNEG at offset: 0x58 <_main+0x58>: -> csinc x0, x17, x17, ne (x16 is 0x6) (3 instructions)
+  mov x16, #6
+  movz x17, #0x5
+  csel x0, x16, x17, eq
+
+register write overwritten unread at offset: 0x64 <_main+0x64>: -> delete; x16 is overwritten before any read (1 instructions)
+  mov x16, #0x777
+  mov x16, #5
+
+MOV + CSEL of two constants foldable to CSINC/CSINV/CSNEG at offset: 0x6c <_main+0x6c>: -> csinc x17, x16, x16, eq (x16 is 0x5) (2 instructions)
+  movz x17, #0x6
+  csel x17, x16, x17, eq
+
+register already holds the recomputed value at offset: 0x74 <_main+0x74>: -> delete; x16 already holds this value (set 0xc bytes back) (1 instructions)
+  mov x16, #5
+  mov x16, #5
+
+register write overwritten unread at offset: 0x70 <_main+0x70>: -> delete; x17 is overwritten before any read (1 instructions)
+  csel x17, x16, x17, eq
+  ... 1 instruction ...
+  mov x17, #0xa
+
+register write overwritten unread at offset: 0x60 <_main+0x60>: -> delete; x0 is overwritten before any read (1 instructions)
+  csel x0, x16, x17, eq
+  ... 6 instructions ...
+  csel x0, x16, x17, eq
+
+register already holds the recomputed value at offset: 0x84 <_main+0x84>: -> delete; x16 already holds this value (set 0x1c bytes back) (1 instructions)
+  mov x16, #5
+  mov x16, #5
+
+register write overwritten unread at offset: 0x80 <_main+0x80>: -> delete; x17 is overwritten before any read (1 instructions)
+  mov x17, #0x777
+  ... 1 instruction ...
+  mov x17, #6
+
+register write overwritten unread at offset: 0x7c <_main+0x7c>: -> delete; x0 is overwritten before any read (1 instructions)
+  csel x0, x16, x17, eq
+  ... 3 instructions ...
+  csel x0, x16, x17, eq
+
+register write overwritten unread at offset: 0x94 <_main+0x94>: -> delete; x17 is overwritten before any read (1 instructions)
+  mov x17, #0x777
+  mov x17, #6
+
+register write overwritten unread at offset: 0x8c <_main+0x8c>: -> delete; x0 is overwritten before any read (1 instructions)
+  csel x0, x16, x17, eq
+  ... 3 instructions ...
+  csel x0, x3, x17, eq
+
+Optimization opportunities by type:
+      17  register write overwritten unread
+       7  MOV + CSEL of two constants foldable to CSINC/CSINV/CSNEG
+       5  register already holds the recomputed value
+
+Optimization opportunities by function:
+      29  _main
+
+29 optimization opportunities in 42 instructions

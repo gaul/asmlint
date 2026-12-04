@@ -1928,6 +1928,18 @@ bool check_mov_ccmp_imm_fold(armlint_state *state, const cs_insn *insn,
 bool check_mov_csel_fold(armlint_state *state, const cs_insn *insn,
                          size_t offset, armlint_finding *out);
 
+// A CSEL of two constants where one is the other plus one, its
+// complement or its negation: mov x16, #5 ; mov x17, #6 ;
+// csel x0, x16, x17, eq -> csinc x0, x16, x16, eq (CSINV for the
+// complement, CSNEG for the negation). The MOV chain is the constant
+// that goes and the known-value engine proves the one that stays; a
+// chain in the then slot inverts the condition. Zero, one and all-ones
+// are left to the folds against ZR. Defers through defer_dead_mov
+// unless the select overwrites the chain's register. Reported as "MOV
+// + CSEL of two constants foldable to CSINC/CSINV/CSNEG".
+bool check_mov_csel_const_pair(armlint_state *state, const cs_insn *insn,
+                               size_t offset, armlint_finding *out);
+
 // Detect a MOV chain materialising a shift amount, immediately
 // followed by a variable shift (LSLV/LSRV/ASRV/RORV -- spelled
 // lsl/lsr/asr/ror with a register amount) whose Rm is the constant

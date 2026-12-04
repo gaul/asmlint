@@ -13122,6 +13122,96 @@ static void test_mov_ccmp_imm_fold(void)
     assert(run_reg_dead(code, 8, 8) == 0);
 }
 
+static void test_mov_csel_const_pair(void)
+{
+    uint8_t code[24];
+    const char *name =
+        "MOV + CSEL of two constants foldable to CSINC/CSINV/CSNEG";
+
+    // mov x16, #5 ; mov x17, #6 ; csel x0, x16, x17, eq ; (x17 dies)
+    //   -> csinc x0, x16, x16, eq
+    movz_x(&code[0], 16, 5, 0);
+    movz_x(&code[4], 17, 6, 0);
+    csel_x(&code[8], 0, 16, 17, 0);
+    assert(run_named_reg_dead(code, 12, 17, name) == 1);
+
+    // The derived constant in the then slot: the condition inverts.
+    movz_x(&code[0], 16, 5, 0);
+    movz_x(&code[4], 17, 6, 0);
+    csel_x(&code[8], 0, 17, 16, 0);
+    assert(run_named_reg_dead(code, 12, 17, name) == 1);
+
+    // The complement: csinv.
+    movz_x(&code[0], 16, 5, 0);
+    movn_x(&code[4], 17, 5, 0);
+    csel_x(&code[8], 0, 16, 17, 0);
+    assert(run_named_reg_dead(code, 12, 17, name) == 1);
+
+    // The negation: csneg.
+    movz_x(&code[0], 16, 5, 0);
+    movn_x(&code[4], 17, 4, 0);
+    csel_x(&code[8], 0, 16, 17, 0);
+    assert(run_named_reg_dead(code, 12, 17, name) == 1);
+
+    // A two-instruction chain one above the kept constant.
+    movz_x(&code[0], 16, 0xFFFF, 0);
+    movz_x(&code[4], 17, 0, 0);
+    movk_x(&code[8], 17, 1, 1);
+    csel_x(&code[12], 0, 16, 17, 0);
+    assert(run_named_reg_dead(code, 16, 17, name) == 1);
+
+    // W form.
+    movz_w(&code[0], 16, 5);
+    movz_w(&code[4], 17, 6);
+    csel_w(&code[8], 0, 16, 17, 0);
+    assert(run_named_reg_dead(code, 12, 17, name) == 1);
+
+    // The chain is one below: it stays and the earlier MOV goes, once
+    // its register dies.
+    movz_x(&code[0], 16, 6, 0);
+    movz_x(&code[4], 17, 5, 0);
+    csel_x(&code[8], 0, 16, 17, 0);
+    assert(run_named_reg_dead(code, 12, 16, name) == 1);
+    assert(run_named_reg_dead(code, 12, 17, name) == 0);
+
+    // One below, but the earlier MOV is not directly ahead of the chain.
+    movz_x(&code[0], 16, 6, 0);
+    add_x(&code[4], 5, 16, 6);
+    movz_x(&code[8], 17, 5, 0);
+    csel_x(&code[12], 0, 16, 17, 0);
+    assert(run_named_reg_dead(code, 16, 16, name) == 0);
+
+    // Unrelated constants.
+    movz_x(&code[0], 16, 5, 0);
+    movz_x(&code[4], 17, 10, 0);
+    csel_x(&code[8], 0, 16, 17, 0);
+    assert(run_named_reg_dead(code, 12, 17, name) == 0);
+
+    // The other operand is not a known constant.
+    movz_x(&code[0], 17, 6, 0);
+    csel_x(&code[4], 0, 16, 17, 0);
+    assert(run_named_reg_dead(code, 8, 17, name) == 0);
+
+    // The chain's register is read again: nothing.
+    movz_x(&code[0], 16, 5, 0);
+    movz_x(&code[4], 17, 6, 0);
+    csel_x(&code[8], 0, 16, 17, 0);
+    add_x(&code[12], 5, 17, 6);
+    assert(run_named_reg_dead(code, 16, 17, name) == 0);
+
+    // One and all-ones are the ZR folds' (check_mov_csel_fold).
+    movz_x(&code[0], 16, 0, 0);
+    movz_x(&code[4], 17, 1, 0);
+    csel_x(&code[8], 0, 16, 17, 0);
+    assert(run_named_reg_dead(code, 12, 17, name) == 0);
+
+    // AL: the select is unconditional.
+    movz_x(&code[0], 16, 5, 0);
+    movz_x(&code[4], 17, 6, 0);
+    csel_x(&code[8], 0, 16, 17, 14);
+    assert(run_named_reg_dead(code, 12, 17, name) == 0);
+}
+
 static void test_mov_csel_fold(void)
 {
     uint8_t code[16];
@@ -23874,6 +23964,7 @@ int main(void)
     test_mov_zero_to_xzr();
     test_mov_ccmp_imm_fold();
     test_mov_csel_fold();
+    test_mov_csel_const_pair();
     test_mov_shift_fold();
     test_mov_madd_fold();
     test_udiv_msub_remainder();

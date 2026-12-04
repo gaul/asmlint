@@ -3710,6 +3710,39 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   index reads passes the fuzzer and fails the unit table and the
   sweep instead.
 
+## MOV + CSEL of two constants foldable to CSINC/CSINV/CSNEG
+
+* `mov x16, #5 ; mov x17, #6 ; csel x0, x16, x17, eq` instead of
+  `mov x16, #5 ; csinc x0, x16, x16, eq`. `CSINC`, `CSINV` and `CSNEG`
+  derive their else-branch from `Rm` (`Rm + 1`, `~Rm`, `-Rm`), so a
+  select between two constants related that way needs only one of
+  them: the survivor is read in both slots and the other constant's
+  MOV chain goes.
+  * one apart -> `csinc`
+  * complements -> `csinv`
+  * negations -> `csneg`
+* The MOV chain directly ahead of the `CSEL` is the constant that
+  goes; the known-value engine proves the value of the one that stays.
+  A chain in the then slot inverts the condition, since the derived
+  value moves to the else branch.
+* When the chain holds the SMALLER of two constants one apart, it
+  stays instead and the other constant goes
+  (`mov x16, #6 ; mov x17, #5 ; csel x0, x16, x17, eq` ->
+  `mov x17, #5 ; csinc x0, x17, x17, ne`). That constant must come
+  from a lone `MOVZ`/`MOVN` directly ahead of the chain, so nothing
+  between it and the select reads it.
+* Zero, one and all-ones are left to the folds against ZR ("MOV #1 +
+  CSEL foldable to CSINC/CSET" and its neighbours). `AL`/`NV` and
+  `Rd = 31` are excluded as there.
+* The finding defers through the forward register-liveness scan until
+  the deleted constant's register is provably dead, unless the select
+  itself overwrites it.
+* What it saves: one MOV chain (one to four instructions) and its
+  register. VIXL's `MacroAssembler::Csel` with two immediate operands
+  emits this shape, each constant in a scratch register; LLVM folds it
+  when it selects (`AArch64ISelLowering`'s constant-pair CSEL
+  lowering).
+
 ## MOV #1 + CSEL foldable to CSINC/CSET
 
 * `mov w8, #1 ; csel wd, w8, wn, cc` instead of

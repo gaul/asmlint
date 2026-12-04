@@ -17832,6 +17832,164 @@ bool check_mov_csel_fold(armlint_state *state, const cs_insn *insn,
     return defer_dead_mov(state, out, state->mov_rd);
 }
 
+// check_mov_csel_const_pair's other direction: the chain's constant is
+// one less than the register `s` holds, so the chain stays and the
+// select derives s's value from it:
+//     mov x16, #6
+//     mov x17, #5
+//     csel x0, x16, x17, eq      -> csinc x0, x17, x17, ne
+// The instruction that goes is the one that wrote s, which must be a
+// lone MOVZ or MOVN directly ahead of the chain: then nothing between
+// it and the select reads s.
+static bool csel_const_pair_keep_chain(armlint_state *state,
+                                       const cs_insn *insn, size_t offset,
+                                       armlint_finding *out, unsigned s,
+                                       bool then_slot, uint64_t a)
+{
+    uint32_t op = insn_word(insn);
+    unsigned sf = (op >> 31) & 1u;
+    unsigned rd = op & 0x1Fu;
+    unsigned rn = (op >> 5) & 0x1Fu;
+    unsigned rm = (op >> 16) & 0x1Fu;
+    unsigned cond = (op >> 12) & 0xFu;
+    unsigned t = state->mov_rd;
+    uint32_t src = state->kv_src_op[s];
+    size_t src_offset = state->kv_src_offset[s];
+    bool wide = (src & 0x1F800000u) == 0x12800000u
+        && ((src >> 29) & 3u) != 1u && ((src >> 29) & 3u) != 3u;
+    if (!wide || (src & 0x1Fu) != s
+            || src_offset + 4u != state->mov_start_offset
+            || state->mov_insn_count + 2u > ARMLINT_FINDING_LINES) {
+        return false;
+    }
+
+    // The chain's register takes both slots; the plus-one belongs in
+    // the else branch, so a chain in the else slot inverts the
+    // condition.
+    unsigned new_cond = then_slot ? cond : (cond ^ 1u);
+    char w_or_x = sf != 0 ? 'x' : 'w';
+    out->name = "MOV + CSEL of two constants foldable to CSINC/CSINV/CSNEG";
+    out->start_offset = src_offset;
+    out->insn_count = state->mov_insn_count + 2;
+    clear_finding_strings(out);
+    snprintf(out->detail, sizeof(out->detail),
+        "-> csinc %c%u, %c%u, %c%u, %s (%c%u is 0x%" PRIx64 ")",
+        w_or_x, rd, w_or_x, t, w_or_x, t, a64_cond_names[new_cond],
+        w_or_x, s, a);
+    finding_delete(out, src_offset);
+    finding_replace_with_detail(out, offset, 0);
+
+    memcpy(out->lines[0], state->kv_src_text[s], sizeof(out->lines[0]));
+    unsigned chain_n = 1u + render_mov_chain(state, out->lines + 1, w_or_x,
+        ARMLINT_FINDING_LINES - 2u);
+    snprintf(out->lines[chain_n], sizeof(out->lines[chain_n]),
+        "csel %c%u, %c%u, %c%u, %s",
+        w_or_x, rd, w_or_x, rn, w_or_x, rm, a64_cond_names[cond]);
+    if (rd == s) {
+        return true;
+    }
+    return defer_dead_mov(state, out, s);
+}
+
+// A select between two constants, one of which is the other plus one,
+// its complement or its negation:
+//     mov x16, #5
+//     mov x17, #6
+//     csel x0, x16, x17, eq      -> csinc x0, x16, x16, eq
+// CSINC, CSINV and CSNEG derive their else-branch from Rm, so reading
+// the surviving constant in both slots reproduces the other one and
+// its MOV chain goes. The chain supplies the constant that goes; the
+// known-value engine supplies the one that stays.
+bool check_mov_csel_const_pair(armlint_state *state, const cs_insn *insn,
+                               size_t offset, armlint_finding *out)
+{
+    if (insn->size != 4 || !state->mov_active) {
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+    if ((op & 0x7FE00C00u) != 0x1A800000u) {
+        return false;
+    }
+    unsigned sf = (op >> 31) & 1u;
+    unsigned rd = op & 0x1Fu;
+    unsigned rn = (op >> 5) & 0x1Fu;
+    unsigned rm = (op >> 16) & 0x1Fu;
+    unsigned cond = (op >> 12) & 0xFu;
+    if ((sf != 0) != state->mov_is_64bit || cond >= 14u || rd == 31u) {
+        return false;
+    }
+
+    // Exactly one operand is the chain's register; the other stays.
+    unsigned t = state->mov_rd;
+    unsigned s;
+    bool then_slot;
+    if (rn == t && rm != t) {
+        s = rm;
+        then_slot = true;
+    } else if (rm == t && rn != t) {
+        s = rn;
+        then_slot = false;
+    } else {
+        return false;
+    }
+    if (s == 31u) {
+        return false;
+    }
+
+    // Zero, one and all-ones have folds of their own, against ZR.
+    uint64_t mask = sf != 0 ? ~0ull : 0xFFFFFFFFull;
+    uint64_t b = state->mov_value & mask;
+    if (b == 0 || b == 1 || b == mask) {
+        return false;
+    }
+    kv_sync(state, insn, offset);
+    uint64_t a;
+    if (!kv_value(state, s, false, &a)) {
+        return false;
+    }
+    a &= mask;
+    const char *mnem;
+    if (b == ((a + 1u) & mask)) {
+        mnem = "csinc";
+    } else if (b == (~a & mask)) {
+        mnem = "csinv";
+    } else if (b == ((~a + 1u) & mask) && b != a) {
+        mnem = "csneg";
+    } else if (a == ((b + 1u) & mask)) {
+        return csel_const_pair_keep_chain(state, insn, offset, out, s,
+                                          then_slot, a);
+    } else {
+        return false;
+    }
+
+    // The derived constant belongs in the else branch: from the then
+    // slot it moves there and the condition inverts.
+    unsigned new_cond = then_slot ? (cond ^ 1u) : cond;
+    char w_or_x = sf != 0 ? 'x' : 'w';
+    out->name = "MOV + CSEL of two constants foldable to CSINC/CSINV/CSNEG";
+    out->start_offset = state->mov_start_offset;
+    out->insn_count = state->mov_insn_count + 1;
+    clear_finding_strings(out);
+    snprintf(out->detail, sizeof(out->detail),
+        "-> %s %c%u, %c%u, %c%u, %s (%c%u is 0x%" PRIx64 ")",
+        mnem, w_or_x, rd, w_or_x, s, w_or_x, s, a64_cond_names[new_cond],
+        w_or_x, s, a);
+    finding_rewrite_tail(out);
+
+    unsigned chain_n = render_mov_chain(state, out->lines, w_or_x,
+        ARMLINT_FINDING_LINES - 1u);
+    snprintf(out->lines[chain_n], sizeof(out->lines[chain_n]),
+        "csel %c%u, %c%u, %c%u, %s",
+        w_or_x, rd, w_or_x, rn, w_or_x, rm, a64_cond_names[cond]);
+
+    // The select reads the surviving register, so only a select into
+    // the chain's own register kills it here.
+    if (rd == t) {
+        return true;
+    }
+    return defer_dead_mov(state, out, t);
+}
+
 bool check_mov_shift_fold(armlint_state *state, const cs_insn *insn,
                           size_t offset, armlint_finding *out)
 {
@@ -27607,6 +27765,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_cset_recompare,
     check_mov_ccmp_imm_fold,
     check_mov_csel_fold,
+    check_mov_csel_const_pair,
     check_mov_shift_fold,
     check_mov_madd_fold,
     check_udiv_msub_remainder,
