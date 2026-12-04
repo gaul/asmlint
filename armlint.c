@@ -1307,6 +1307,18 @@ struct armlint_state {
     size_t fst_offset;
     char fst_disasm[ARMLINT_FINDING_LINE_LEN];
 
+    // A lane moved to a general register, zero-extended (UMOV, or MOV
+    // of an S or D lane), awaiting the adjacent sign extension of it
+    // (check_lane_sext_fold). smv_size is the lane's size (0 = B ..
+    // 3 = D) and smv_index its number.
+    bool smv_active;
+    unsigned smv_size;
+    unsigned smv_index;
+    unsigned smv_rt;
+    unsigned smv_vn;
+    size_t smv_offset;
+    char smv_disasm[ARMLINT_FINDING_LINE_LEN];
+
     bool lsx_active;
     bool lsx_signed;
     unsigned lsx_size;
@@ -2819,6 +2831,7 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     state->cpy_active = false;
     state->lfm_active = false;
     state->fst_active = false;
+    state->smv_active = false;
     state->lsx_active = false;
     state->nrl_active = false;
     state->lcf_active = false;
@@ -27102,6 +27115,77 @@ bool check_fsub_fabs_fold(armlint_state *state, const cs_insn *insn,
     return produced;
 }
 
+// === Lane moved out zero-extended + its sign extension -> SMOV ===
+//
+//   umov w9, v0.b[3] ; sxtb w10, w9    -> smov w10, v0.b[3]
+//   mov  w9, v0.s[1] ; sxtw x10, w9    -> smov x10, v0.s[1]
+//   mov  x9, v0.d[1] ; sxtw x9, w9     -> smov x9, v0.s[2]
+// SMOV moves a lane out sign-extended. The extension may be narrower
+// than the lane moved: it then reads the lane's low bytes, which are
+// a lane of that size themselves -- lane i of size s holds lanes
+// i << (s - e) and up of size e, lowest first.
+bool check_lane_sext_fold(armlint_state *state, const cs_insn *insn,
+                          size_t offset, armlint_finding *out)
+{
+    if (insn->size != 4) {
+        state->smv_active = false;
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+
+    if (state->smv_active) {
+        // Strict adjacency.
+        state->smv_active = false;
+        unsigned t = state->smv_rt;
+        // SXTB/SXTH to W or X, SXTW: SBFM with immr 0 and imms 7, 15
+        // or 31. ext is the extended field's size, as a lane's.
+        unsigned ext = 4u;
+        switch (op & 0xFFFFFC00u) {
+        case 0x13001C00u: case 0x93401C00u: ext = 0u; break;
+        case 0x13003C00u: case 0x93403C00u: ext = 1u; break;
+        case 0x93407C00u: ext = 2u; break;
+        default: break;
+        }
+        unsigned rd = op & 0x1Fu;
+        if (ext <= state->smv_size && ((op >> 5) & 0x1Fu) == t
+                && rd != 31u) {
+            out->name = "lane move + sign extension foldable to SMOV";
+            out->start_offset = state->smv_offset;
+            out->insn_count = 2;
+            clear_finding_strings(out);
+            snprintf(out->detail, sizeof(out->detail),
+                "-> smov %c%u, v%u.%c[%u]", (op >> 31) != 0 ? 'x' : 'w', rd,
+                state->smv_vn, "bhs"[ext],
+                state->smv_index << (state->smv_size - ext));
+            finding_rewrite_tail(out);
+            snprintf(out->lines[0], sizeof(out->lines[0]), "%s",
+                state->smv_disasm);
+            snprintf(out->lines[1], sizeof(out->lines[1]), "%s %s",
+                insn->mnemonic, insn->op_str);
+            // The general register the lane went to is no longer
+            // written: the extension overwrites it, or it must be dead.
+            if (rd == t) {
+                return true;
+            }
+            return defer_dead_mov(state, out, t);
+        }
+    }
+
+    // Open: UMOV Wt, Vn.B[i] / .H[i] / .S[i], or MOV Xt, Vn.D[i].
+    unsigned size, index, rn, rt;
+    if (decode_umov(op, &size, &index, &rn, &rt) && rt != 31u) {
+        state->smv_active = true;
+        state->smv_size = size;
+        state->smv_index = index;
+        state->smv_rt = rt;
+        state->smv_vn = rn;
+        state->smv_offset = offset;
+        snprintf(state->smv_disasm, sizeof(state->smv_disasm), "%s %s",
+            insn->mnemonic, insn->op_str);
+    }
+    return false;
+}
+
 const armlint_check_fn armlint_check_registry[] = {
     armlint_advance_pending,
     armlint_advance_pending_dc,
@@ -27231,6 +27315,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_copy_use_fold,
     check_ldr_fmov_fold,
     check_fmov_str_fold,
+    check_lane_sext_fold,
     check_add_ldr_imm_offset,
     check_add_ldr_str_multi_fold,
     check_add_stlr_fold,

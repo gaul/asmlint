@@ -3185,6 +3185,27 @@ bool check_ldr_fmov_fold(armlint_state *state, const cs_insn *insn,
 bool check_fmov_str_fold(armlint_state *state, const cs_insn *insn,
                          size_t offset, armlint_finding *out);
 
+// Detect a vector lane moved to a general register zero-extended and
+// sign-extended by the next instruction; the pair is SMOV, which
+// moves the lane out sign-extended:
+//   umov w9, v0.b[3] ; sxtb w10, w9    -> smov w10, v0.b[3]
+//   mov  w9, v0.s[1] ; sxtw x10, w9    -> smov x10, v0.s[1]
+//   mov  x9, v0.d[1] ; sxtw x9, w9     -> smov x9, v0.s[2]
+// Producers: UMOV Wt, Vn.B[i] / .H[i] / .S[i] and MOV Xt, Vn.D[i].
+// The consumer is SXTB or SXTH to W or X, or SXTW, of the register
+// the lane went to, extending no more bits than the lane has. An
+// extension of fewer reads the lane's low bytes, which are a
+// narrower lane of the same register: lane i of size s holds lanes
+// i << (s - e) and up of size e, lowest first, so the SMOV names
+// that one. A wider extension than the lane only copies the zero
+// extension and does not fold. The general register the lane went to
+// is no longer written: an extension in place overwrites it, and
+// otherwise it must be dead afterwards, by the forward
+// register-liveness scan. Reported as "lane move + sign extension
+// foldable to SMOV".
+bool check_lane_sext_fold(armlint_state *state, const cs_insn *insn,
+                          size_t offset, armlint_finding *out);
+
 // Detect an X-form ADD-immediate (non-S-variant) immediately followed
 // by an unsigned-offset LDR or STR whose base register equals Rd of
 // the ADD. The pair folds to a single immediate-offset access,

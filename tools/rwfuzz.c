@@ -71,7 +71,7 @@
 //   fp     FMUL + FNEG, FSUB + FABS, constants through general
 //          registers, FCSEL, UMOV of lane 0, vector self-ops, compares
 //          with zero, EOR3 and BCAX, extends and loads before a
-//          conversion
+//          conversion, lanes moved out and sign-extended
 //   lse    exclusive-access loops: fetch-and-op, swap, compare-and-swap
 //   frame  leaf functions left by BR x30 or signed and authenticated
 //          with PAC, and SP moved and put back
@@ -3039,8 +3039,8 @@ static void plant_arith(void)
     plant_arith_at(rr(ARITH_SHAPES));
 }
 
-// fp's shapes: cases 0..8, its default (9), and 10..12.
-#define FP_SHAPES 13u
+// fp's shapes: cases 0..8, its default (9), and 10..13.
+#define FP_SHAPES 14u
 
 static void plant_fp_at(unsigned shape)
 {
@@ -3274,6 +3274,24 @@ static void plant_fp_at(unsigned shape)
             push_text("fmov %c%u, %c%u", f, a, f, b);
         }
         break;
+    case 13: {
+        // A lane moved to a general register and sign-extended: SMOV.
+        // The extension is now and then wider than the lane, which is
+        // no fold, and often narrower, which names a smaller lane.
+        static const char *const mv[] = {
+            "umov w%u, v%u.b[%u]", "umov w%u, v%u.h[%u]",
+            "mov w%u, v%u.s[%u]", "mov x%u, v%u.d[%u]",
+        };
+        static const char *const sx[] = { "sxtb w", "sxtb x", "sxth w",
+                                          "sxth x", "sxtw x" };
+        unsigned j = rr(4);
+        push_text(mv[j], a, rr(8), rr(16u >> j));
+        push_text("%s%u, w%u", sx[rr(5)], d, a);
+        if (d != a) {
+            mostly_kill(a);
+        }
+        break;
+    }
     default: {
         // Zero broadcast or converted from ZR.
         bool dup = rr(2) == 0;
@@ -5231,18 +5249,18 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 130, 142, 50, 50, 179, 50, 50, 50, 50, 50, 135, 56,
+    50, 129, 140, 50, 50, 180, 50, 50, 50, 50, 50, 133, 60,
     // mem 0..22
-    51, 200, 200, 54, 50, 50, 200, 50, 69, 156, 66, 138,
-    200, 92, 50, 50, 54, 71, 62, 200, 68, 57, 200,
+    50, 200, 200, 71, 51, 50, 200, 50, 71, 157, 66, 139,
+    200, 93, 51, 51, 54, 72, 62, 200, 68, 58, 200,
     // arith 0..41
-    200, 200, 122, 122, 200, 178, 151, 59, 86, 200, 200, 200,
-    122, 200, 50, 200, 200, 129, 200, 200, 180, 200, 148, 50,
-    138, 50, 93, 50, 54, 163, 52, 50, 126, 50, 68, 63,
-    66, 50, 50, 55, 140, 50,
-    // fp 0..12
-    75, 92, 50, 61, 56, 56, 151, 77, 50, 50, 58, 108,
-    63,
+    200, 200, 125, 122, 200, 179, 153, 59, 76, 200, 200, 200,
+    125, 200, 50, 200, 200, 138, 200, 200, 188, 200, 153, 50,
+    137, 50, 92, 50, 54, 155, 52, 50, 128, 50, 67, 64,
+    66, 50, 50, 56, 135, 50,
+    // fp 0..13
+    78, 92, 51, 51, 56, 56, 155, 76, 50, 50, 59, 107,
+    65, 67,
     // lse 0..2
     50, 50, 50,
     // frame 0..5

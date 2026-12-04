@@ -16305,6 +16305,61 @@ static void test_aapcs64_liveness(void)
     }
 }
 
+static void test_lane_sext_fold(void)
+{
+    static const char *const F =
+        "lane move + sign extension foldable to SMOV";
+    const struct {
+        uint32_t words[4];
+        size_t n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // umov w9, v0.b[3] ; sxtb w10, w9 ; mov x9, #0xd1ed
+        { { 0x0E073C09u, 0x13001D2Au, 0xD29A3DA9u }, 3, 1,
+          "-> smov w10, v0.b[3]" },
+        // umov w9, v2.h[1] ; sxth x9, w9: in place
+        { { 0x0E063C49u, 0x93403D29u }, 2, 1, "-> smov x9, v2.h[1]" },
+        // mov w9, v0.s[1] ; sxtw x10, w9 ; mov x9, #0xd1ed
+        { { 0x0E0C3C09u, 0x93407D2Au, 0xD29A3DA9u }, 3, 1,
+          "-> smov x10, v0.s[1]" },
+        // umov w9, v0.b[0] ; sxtb x9, w9
+        { { 0x0E013C09u, 0x93401D29u }, 2, 1, "-> smov x9, v0.b[0]" },
+        // mov w9, v0.s[0] ; sxtw x9, w9
+        { { 0x0E043C09u, 0x93407D29u }, 2, 1, "-> smov x9, v0.s[0]" },
+        // mov x9, v0.d[1] ; sxtw x9, w9: the low word of doubleword 1
+        // is word 2
+        { { 0x4E183C09u, 0x93407D29u }, 2, 1, "-> smov x9, v0.s[2]" },
+        // umov w9, v0.h[3] ; sxtb w10, w9 ; mov x9, #0xd1ed: the low
+        // byte of halfword 3 is byte 6
+        { { 0x0E0E3C09u, 0x13001D2Au, 0xD29A3DA9u }, 3, 1,
+          "-> smov w10, v0.b[6]" },
+        // umov w9, v0.b[3] ; sxtb w10, w9: nothing proves x9 dead
+        { { 0x0E073C09u, 0x13001D2Au }, 2, 0, NULL },
+        // umov w9, v0.b[3] ; sxth w10, w9 ; mov x9, #0xd1ed: the
+        // halfword's sign bit is the zero extension's
+        { { 0x0E073C09u, 0x13003D2Au, 0xD29A3DA9u }, 3, 0, NULL },
+        // umov w9, v0.b[3] ; sxtb w10, w11 ; mov x9, #0xd1ed: another
+        // register extended
+        { { 0x0E073C09u, 0x13001D6Au, 0xD29A3DA9u }, 3, 0, NULL },
+        // umov w9, v0.b[3] ; sxtb w10, w9 ; add x2, x2, x9 ; mov x9,
+        // #0xd1ed: x9 is read again
+        { { 0x0E073C09u, 0x13001D2Au, 0x8B090042u, 0xD29A3DA9u }, 4, 0,
+          NULL },
+        // umov w9, v0.h[3] ; sbfx w9, w9, #0, #15: not an extension of
+        // a whole lane
+        { { 0x0E0E3C09u, 0x13003929u }, 2, 0, NULL },
+        // umov w9, v0.b[3] ; add x5, x6, x7 ; sxtb w9, w9: not adjacent
+        { { 0x0E073C09u, 0x8B0700C5u, 0x13001D29u }, 3, 0, NULL },
+        // umov w9, v0.b[3] ; sxtb wzr, w9: the extension is discarded
+        { { 0x0E073C09u, 0x13001D3Fu }, 2, 0, NULL },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        check_word_case("lane_sext_fold", i, F, cases[i].words, cases[i].n,
+                        cases[i].expect, cases[i].detail);
+    }
+}
+
 static void test_index_offset_fold(void)
 {
     const char *name = "index shift + ADD + register-offset LDR/STR "
@@ -23468,6 +23523,7 @@ int main(void)
     test_copy_store_fold();
     test_ldr_fmov_fold();
     test_fmov_str_fold();
+    test_lane_sext_fold();
     test_simd_cmp_zero_deferred();
     test_deferral_slots();
     test_vreg_overwrite_forms();

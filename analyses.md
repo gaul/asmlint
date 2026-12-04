@@ -3998,6 +3998,32 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   are almost entirely halfword extraction and `.d[1]`, the *high*
   lane; libcrypto's are the reverse.
 
+## lane move + sign extension foldable to SMOV
+
+* `umov w9, v0.b[3] ; sxtb w10, w9` instead of `smov w10, v0.b[3]`:
+  a lane moved to a general register zero-extended, and then
+  sign-extended from its own width, is the lane moved out
+  sign-extended, which `SMOV` does in one instruction.
+* Producers: `UMOV Wt, Vn.B[i]` / `.H[i]` / `.S[i]` (the last
+  disassembles as `mov`) and `MOV Xt, Vn.D[i]`. The consumer is the
+  next instruction: `SXTB` or `SXTH` to W or X, or `SXTW`, of the
+  register the lane went to.
+* The extension may be narrower than the lane. It then reads the
+  lane's low bytes, and those are a lane of the smaller size in the
+  same register: lane `i` of size `s` holds lanes `i << (s - e)` and
+  up of size `e`, lowest first, whatever the byte order of memory.
+  So `mov x9, v0.d[1] ; sxtw x9, w9` is `smov x9, v0.s[2]`. An
+  extension wider than the lane (`umov w9, v0.b[3] ; sxth w10, w9`)
+  finds a zero at its sign bit and copies the zero extension; it
+  does not fold.
+* Soundness: `SMOV` reads the same vector register the move read,
+  one instruction later, and nothing sits between. The general
+  register the lane went to is no longer written, so an extension in
+  place reports immediately and one into another register defers
+  through the forward register-liveness scan. An extension into ZR
+  is not matched.
+* What it saves: one instruction; `SMOV` costs what `UMOV` does.
+
 ## CSSC synthesis (feature-gated: `-m cssc`)
 
 * Armv8.9/9.4 Common Short Sequence Compression gives single
