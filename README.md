@@ -463,6 +463,15 @@ describes each.
 | `v8dump2elf.py`, `smdump2elf.py`, `jscdump2elf.py`, `perfjit2elf.py` | turn a JIT's code dumps into an ELF object the driver scans |
 | `weigh_findings.py` | weights findings by a `perf` profile |
 
+## Found with armlint
+
+Compiler changes whose commit message credits armlint:
+
+* Firefox (SpiderMonkey): [commits](https://github.com/mozilla-firefox/firefox/search?q=armlint&type=commits)
+* Go: [commits](https://github.com/golang/go/search?q=armlint&type=commits)
+* V8: [commits](https://github.com/v8/v8/search?q=armlint&type=commits)
+* WebKit (JavaScriptCore): [commits](https://github.com/WebKit/WebKit/search?q=armlint&type=commits)
+
 ## References
 
 * [Arm A-profile A64 Instruction Set Architecture](https://developer.arm.com/documentation/ddi0602/latest/) - per-instruction reference, including alias conditions
