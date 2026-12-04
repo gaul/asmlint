@@ -2482,15 +2482,23 @@ bool check_sha3_fold(armlint_state *state, const cs_insn *insn,
 // Forward FP/vector-register liveness scan, the FP twin of
 // armlint_advance_pending_mz: emits a deferred finding once a later
 // instruction provably overwrites the watched vector register before
-// any read or control transfer. All six views (B/H/S/D/Q/V) of the
-// register count as touches. Because vector read-modify-writers are
-// pervasive (accumulators, lane inserts, bitwise selects, the vector
-// ORR/BIC immediates), a written vector operand is treated as also
-// read unless its class is on the pure-overwrite whitelist (scalar FP
-// data processing, FP 3-source, SIMD&FP loads, and the vector
-// MOVI/MVNI/FMOV immediates, DUP, ORR and SSHLL/USHLL) -- unlisted writers
-// merely fail to commit, keeping all error in the false-negative
-// direction. Used by the FMUL + FNEG fold's fresh-destination
+// any read. All six views (B/H/S/D/Q/V) of the register count as
+// touches. Because vector read-modify-writers are pervasive
+// (accumulators, lane inserts, bitwise selects, the vector ORR/BIC
+// immediates), a written vector operand is treated as also read
+// unless its class is on the pure-overwrite whitelist (scalar FP data
+// processing, FP 3-source, SIMD&FP loads, the vector MOVI/MVNI/FMOV
+// immediates, DUP and SSHLL/USHLL, and the vector AND/BIC/ORR/ORN/EOR,
+// ADD/SUB, SHL/SSHR/USHR, NOT, ABS/NEG and FABS/FNEG) -- unlisted
+// writers merely fail to commit, keeping all error in the
+// false-negative direction. A direct branch is followed as the
+// general-register scan follows it: the register must be dead at the
+// target, by a walk over the words there that takes only listed
+// forms as overwrites and ends unproven at anything it cannot place
+// (TBL/TBX, structure loads, SVE, SME, system instructions, calls,
+// returns); an unconditional branch then settles the proof and a
+// conditional one leaves the fall-through scan to go on. Any other
+// control transfer ends the scan unproven. Used by the FMUL + FNEG fold's fresh-destination
 // consumer; unlocks the MOVI + vector-compare fresh destination, the
 // CSSC popcount chain, the FCVTZS + STR store fold, and the FMOV
 // round trips as follow-ups.

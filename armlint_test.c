@@ -16389,14 +16389,155 @@ static void test_vreg_overwrite_forms(void)
         // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; sli v0.4s, v2.4s,
         // #3
         { V, { 0x6F00E400u, 0x4EA03423u, 0x6F235440u }, 3, 0, NULL },
-        // movi v0.2d, #0 ; cmgt v3.4s, v1.4s, v0.4s ; and v0.16b,
-        // v2.16b, v4.16b: a full write, but not a listed one
-        { V, { 0x6F00E400u, 0x4EA03423u, 0x4E241C40u }, 3, 0, NULL },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         check_word_case("test_vreg_overwrite_forms", i, cases[i].name, cases[i].words, cases[i].n,
                         cases[i].expect, cases[i].detail);
     }
+    // The vector data-processing forms: after movi v0.2d, #0 ; cmgt
+    // v3.4s, v1.4s, v0.4s, each of these as the third instruction ends
+    // the zero or does not.
+    static const struct {
+        uint32_t word;
+        int expect;
+    } third[] = {
+        { 0x4E241C40u, 1 },     // and v0.16b, v2.16b, v4.16b
+        { 0x4E641C40u, 1 },     // bic v0.16b, v2.16b, v4.16b
+        { 0x0EE41C40u, 1 },     // orn v0.8b, v2.8b, v4.8b
+        { 0x6E241C40u, 1 },     // eor v0.16b, v2.16b, v4.16b
+        { 0x4EA48440u, 1 },     // add v0.4s, v2.4s, v4.4s
+        { 0x6EE48440u, 1 },     // sub v0.2d, v2.2d, v4.2d
+        { 0x4F235440u, 1 },     // shl v0.4s, v2.4s, #3
+        { 0x6F1D0440u, 1 },     // ushr v0.8h, v2.8h, #3
+        { 0x4F770440u, 1 },     // sshr v0.2d, v2.2d, #9
+        { 0x6E205840u, 1 },     // mvn v0.16b, v2.16b
+        { 0x4EA0B840u, 1 },     // abs v0.4s, v2.4s
+        { 0x2E20B840u, 1 },     // neg v0.8b, v2.8b
+        { 0x4EA0F840u, 1 },     // fabs v0.4s, v2.4s
+        { 0x6EE0F840u, 1 },     // fneg v0.2d, v2.2d
+        // EOR's class holds the bitwise selects, which keep bits.
+        { 0x6EA41C40u, 0 },     // bit v0.16b, v2.16b, v4.16b
+        { 0x6EE41C40u, 0 },     // bif v0.16b, v2.16b, v4.16b
+        // Accumulators next to ADD and to the shifts.
+        { 0x4EA49440u, 0 },     // mla v0.4s, v2.4s, v4.4s
+        { 0x6F3D1440u, 0 },     // usra v0.4s, v2.4s, #3
+        { 0x4EA03840u, 0 },     // suqadd v0.4s, v2.4s
+        { 0x4EA06840u, 0 },     // sadalp v0.2d, v2.4s
+        { 0x4E214840u, 0 },     // sqxtn2 v0.16b, v2.8h
+        // The register is a source.
+        { 0x4EA48400u, 0 },     // add v0.4s, v0.4s, v4.4s
+        { 0x6E201C40u, 0 },     // eor v0.16b, v2.16b, v0.16b
+        { 0x4EA0F800u, 0 },     // fabs v0.4s, v0.4s
+        // Full writes that are not listed.
+        { 0x6F3D2440u, 0 },     // urshr v0.4s, v2.4s, #3
+        { 0x4EA49C40u, 0 },     // mul v0.4s, v2.4s, v4.4s
+        { 0x5EE48440u, 0 },     // add d0, d2, d4
+    };
+    for (size_t i = 0; i < sizeof(third) / sizeof(third[0]); i++) {
+        const uint32_t words[3] = { 0x6F00E400u, 0x4EA03423u, third[i].word };
+        check_word_case("test_vreg_overwrite_forms third", i, V, words, 3,
+                        third[i].expect, NULL);
+    }
+}
+
+// The vector liveness scan follows a direct branch: the register must
+// be dead at the target, by a walk that reads words alone
+// (classify_word_vreg_liveness). Each case is fsub d0, d1, d2 ; fabs
+// d5, d0 and what follows; the fold needs v0 dead.
+static void test_vreg_liveness_branches(void)
+{
+    static const char *const F = "FSUB + FABS foldable to FABD";
+    const uint32_t S = 0x1E623820u, A = 0x1E60C005u;
+    const struct {
+        uint32_t words[6];
+        size_t n;
+        int expect;
+    } cases[] = {
+        // b 1f ; nop ; 1: fmov d0, d3
+        { { S, A, 0x14000002u, 0xD503201Fu, 0x1E604060u }, 5, 1 },
+        // cbz x9, 1f ; fmov d0, d3 ; ret ; 1: fmov d0, d4: both edges
+        { { S, A, 0xB4000069u, 0x1E604060u, 0xD65F03C0u, 0x1E604080u }, 6,
+          1 },
+        // tbz x9, #3, 1f ; nop ; 1: fmov d0, d3: the edges meet
+        { { S, A, 0x36180049u, 0xD503201Fu, 0x1E604060u }, 5, 1 },
+        // b.eq 1f ; ldr d0, [x1] ; 1: ldr d0, [x2]
+        { { S, A, 0x54000040u, 0xFD400020u, 0xFD400040u }, 5, 1 },
+        // cbz x9, 1f ; fmov d0, d3 ; ret ; 1: fadd d6, d0, d0: read at
+        // the target
+        { { S, A, 0xB4000069u, 0x1E604060u, 0xD65F03C0u, 0x1E602806u }, 6,
+          0 },
+        // b 1f ; 1: ldr q0, [x1]
+        { { S, A, 0x14000001u, 0x3DC00020u }, 4, 1 },
+        // b 1f ; 1: ldp q7, q0, [x1]: a pair's second register
+        { { S, A, 0x14000001u, 0xAD400027u }, 4, 1 },
+        // b 1f ; 1: add v0.4s, v2.4s, v4.4s
+        { { S, A, 0x14000001u, 0x4EA48440u }, 4, 1 },
+        // b 1f ; 1: dup v0.4s, w2
+        { { S, A, 0x14000001u, 0x4E040C40u }, 4, 1 },
+        // b 1f ; 1: add x0, x0, #1 ; ldr x0, [x1] ; movi v0.2d, #0:
+        // general register 0 is not v0
+        { { S, A, 0x14000001u, 0x91000400u, 0xF9400020u, 0x6F00E400u }, 6,
+          1 },
+        // b 1f ; 1: str q0, [x1] ; fmov d0, d3: a store reads
+        { { S, A, 0x14000001u, 0x3D800020u, 0x1E604060u }, 5, 0 },
+        // b 1f ; 1: stp q7, q0, [x1] ; fmov d0, d3
+        { { S, A, 0x14000001u, 0xAD000027u, 0x1E604060u }, 5, 0 },
+        // b 1f ; 1: mla v0.4s, v2.4s, v4.4s ; fmov d0, d3: an
+        // accumulator
+        { { S, A, 0x14000001u, 0x4EA49440u, 0x1E604060u }, 5, 0 },
+        // b 1f ; 1: tbl v7.16b, { v31.16b, v0.16b }, v6.16b ; fmov d0,
+        // d3: the table's second register is named nowhere
+        { { S, A, 0x14000001u, 0x4E0623E7u, 0x1E604060u }, 5, 0 },
+        // b 1f ; 1: fcvtzs w0, d1 ; fadd d6, d0, d0: the conversion
+        // writes w0, not v0
+        { { S, A, 0x14000001u, 0x1E780020u, 0x1E602806u }, 5, 0 },
+        // b 1f ; 1: fmov x0, d1 ; fadd d6, d0, d0
+        { { S, A, 0x14000001u, 0x9E660020u, 0x1E602806u }, 5, 0 },
+        // b 1f ; 1: fmov d6, d1 ; fmov d0, d3: the FMOV's opcode bits,
+        // zero where a second source would be, are not a read of v0
+        { { S, A, 0x14000001u, 0x1E604026u, 0x1E604060u }, 5, 1 },
+        // b 1f ; 1: bit v0.16b, v2.16b, v4.16b ; fmov d0, d3: a
+        // bitwise select in EOR's class
+        { { S, A, 0x14000001u, 0x6EA41C40u, 0x1E604060u }, 5, 0 },
+        // b 1f ; 1: usra v0.4s, v2.4s, #3 ; fmov d0, d3: an
+        // accumulator in USHR's
+        { { S, A, 0x14000001u, 0x6F3D1440u, 0x1E604060u }, 5, 0 },
+        // b 1f ; 1: mul v6.4s, v0.4s, v2.4s ; fmov d0, d3: a read by a
+        // form not listed
+        { { S, A, 0x14000001u, 0x4EA29C06u, 0x1E604060u }, 5, 0 },
+        // b 1f ; 1: add v6.4s, v2.4s, v0.4s ; fmov d0, d3: a listed
+        // form's second source
+        { { S, A, 0x14000001u, 0x4EA08446u, 0x1E604060u }, 5, 0 },
+        // b 1f ; 1: fmadd d6, d1, d2, d0 ; fmov d0, d3: its third
+        { { S, A, 0x14000001u, 0x1F420026u, 0x1E604060u }, 5, 0 },
+        // b 1f ; 1: fabs d6, d0 ; fmov d0, d3: a one-source form's
+        { { S, A, 0x14000001u, 0x1E60C006u, 0x1E604060u }, 5, 0 },
+        // b 1f ; 1: fcsel d6, d1, d0, eq ; fmov d0, d3
+        { { S, A, 0x14000001u, 0x1E600C26u, 0x1E604060u }, 5, 0 },
+        // b 1f ; 1: dup v6.4s, v0.s[1] ; fmov d0, d3
+        { { S, A, 0x14000001u, 0x4E0C0406u, 0x1E604060u }, 5, 0 },
+        // b 1f ; 1: ushll v6.8h, v0.8b, #1 ; fmov d0, d3
+        { { S, A, 0x14000001u, 0x2F09A406u, 0x1E604060u }, 5, 0 },
+        // cbz x9, 1f ; fadd d6, d0, d0 ; 1: fmov d0, d3: dead at the
+        // target, read on the fall-through
+        { { S, A, 0xB4000049u, 0x1E602806u, 0x1E604060u }, 5, 0 },
+        // b 1f ; 1: ld1 { v0.16b }, [x1]: a structure load, unproven
+        { { S, A, 0x14000001u, 0x4C407020u }, 4, 0 },
+        // b 1f ; 1: bl 2f ; 2: fmov d0, d3: a call
+        { { S, A, 0x14000001u, 0x94000002u, 0x1E604060u }, 5, 0 },
+        // b 1f ; 1: msr fpcr, x0 ; fmov d0, d3: a system instruction
+        { { S, A, 0x14000001u, 0xD51B4400u, 0x1E604060u }, 5, 0 },
+        // b 1f ; 1: add z0.b, z1.b, z2.b ; fmov d0, d3: SVE
+        { { S, A, 0x14000001u, 0x04220020u, 0x1E604060u }, 5, 0 },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        check_word_case("vreg_liveness_branches", i, F, cases[i].words,
+                        cases[i].n, cases[i].expect, NULL);
+    }
+    // 1: fmov d0, d3 ; fsub d0, d1, d2 ; fabs d5, d0 ; b 1b: a loop's
+    // back edge
+    const uint32_t loop[4] = { 0x1E604060u, S, A, 0x17FFFFFDu };
+    check_word_case("vreg_liveness_branches loop", 0, F, loop, 4, 1, NULL);
 }
 
 // -m aapcs64 (ARMLINT_FEATURE_AAPCS64): the register-liveness proof
@@ -24016,6 +24157,7 @@ int main(void)
     test_simd_cmp_zero_deferred();
     test_deferral_slots();
     test_vreg_overwrite_forms();
+    test_vreg_liveness_branches();
     test_aapcs64_liveness();
     test_index_offset_fold();
     test_ldr_sext_fold();

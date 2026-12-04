@@ -5017,10 +5017,22 @@ there, so they would want the pool bit alone.
   the FP/vector-register liveness scan until the product register
   provably dies. The scan watches all six views (B/H/S/D/Q/V) of the
   register and treats written vector operands as read-modify-writes
-  unless their class provably overwrites in full (scalar FP ops, FP
-  loads) -- lane inserts, accumulators and friends can never wrongly
-  commit a finding. An operand Capstone leaves without an access flag
-  counts as read: Capstone 5 gives UMOV's B and H forms (`umov w5,
+  unless their class provably overwrites in full -- scalar FP ops, FP
+  loads, the vector immediate moves, `DUP`, `SSHLL`/`USHLL`, and the
+  vector `AND`/`BIC`/`ORR`/`ORN`/`EOR`, `ADD`/`SUB`,
+  `SHL`/`SSHR`/`USHR`, `NOT`, `ABS`/`NEG` and `FABS`/`FNEG` -- so
+  lane inserts, accumulators and friends can never wrongly
+  commit a finding. It follows a direct branch as the
+  general-register scan does: the register must be dead at the
+  target, after which an unconditional branch settles the proof and a
+  conditional one leaves the fall-through to go on. The walk from the
+  target has only the words, so it is stricter than the scan: a word
+  on the list above reads its real sources and overwrites its
+  destination, any other SIMD&FP word reads the register if one of
+  its register-sized fields holds that number, and `TBL`/`TBX`, the
+  structure loads (`LD1`..`LD4`), SVE, SME, system instructions,
+  calls and returns end the path unproven. An operand Capstone
+  leaves without an access flag counts as read: Capstone 5 gives UMOV's B and H forms (`umov w5,
   v7.h[0]`) none on either operand, and `tools/rwfuzz fp` ran the fold
   past such a read of the product. No aliasing exclusions are needed:
   the rewrite reads the multiply's own sources at its position, and

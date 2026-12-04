@@ -3163,6 +3163,8 @@ static bool nzcv_bits_dead_at_target(const armlint_state *state,
                                      int64_t target, unsigned changed);
 static bool reg_dead_at_target(const armlint_state *state, int64_t target,
                                unsigned reg);
+static bool vreg_dead_at_target(const armlint_state *state, int64_t target,
+                                unsigned reg);
 static bool branch_reads_reg(uint32_t op, int reg);
 static bool pcs_ends_reg(unsigned features, uint32_t op, unsigned reg);
 static bool direct_branch_target(uint32_t op, size_t offset,
@@ -5967,6 +5969,29 @@ static bool is_vector_imm_move(uint32_t op)
     return (cmode & 1u) == 0 || cmode >= 12u;
 }
 
+// The vector data-processing forms that write every bit of their
+// destination from their sources alone (a 64-bit arrangement clears
+// the top half), none of them an accumulator or an insert: the
+// logical AND, BIC, ORR, ORN and EOR (BSL, BIT and BIF share EOR's
+// class and are not), ADD and SUB, SHL, SSHR and USHR by immediate,
+// and the one-source NOT, ABS, NEG, FABS and FNEG.
+static bool vector_op_overwrites_dest(uint32_t op)
+{
+    if ((op & 0xBF20FC00u) == 0x0E201C00u       // AND, BIC, ORR, ORN
+            || (op & 0xBFE0FC00u) == 0x2E201C00u    // EOR
+            || (op & 0x9F20FC00u) == 0x0E208400u) { // ADD, SUB
+        return true;
+    }
+    if (((op & 0xBF80FC00u) == 0x0F005400u          // SHL
+            || (op & 0x9F80FC00u) == 0x0F000400u)   // SSHR, USHR
+            && ((op >> 19) & 0xFu) != 0) {
+        return true;
+    }
+    return (op & 0xBFFFFC00u) == 0x2E205800u        // NOT
+        || (op & 0x9F3FFC00u) == 0x0E20B800u        // ABS, NEG
+        || (op & 0x9FBFFC00u) == 0x0EA0F800u;       // FABS, FNEG
+}
+
 // True for instruction classes whose vector-register DESTINATION is a
 // full pure overwrite. The FP world inverts the GPR arbiter's default:
 // where GPR read-modify-writers are two enumerable encodings (MOVK,
@@ -5997,6 +6022,7 @@ static bool is_vector_imm_move(uint32_t op)
 //     the vector MOV; and SSHLL/USHLL with their upper-half forms. A
 //     source that is the destination arrives as a read of it and
 //     stops the scan, as for the scalar classes.
+//   - The vector data-processing forms of vector_op_overwrites_dest.
 static bool insn_overwrites_vreg_dest(uint32_t op)
 {
     if ((op & 0x5F200000u) == 0x1E200000u) {
@@ -6030,8 +6056,136 @@ static bool insn_overwrites_vreg_dest(uint32_t op)
     if ((op & 0x9F80FC00u) == 0x0F00A400u) {
         return true;    // SSHLL/USHLL(2); immh 0 is a MOVI of this class
     }
-    return false;
+    return vector_op_overwrites_dest(op);
 }
+
+// Whether a word, whatever register it names, is one whose
+// destination field [4:0] is a vector register that it writes in
+// full from its sources alone: the list insn_overwrites_vreg_dest
+// takes classes from, spelled out encoding by encoding for
+// classify_word_vreg_liveness, which has no decode to tell it that
+// FCVTZS's destination or FCMP's low bits are not a vector register.
+// *sources says which of the fields [9:5], [20:16] and [14:10] (bits
+// 0, 1 and 2) are vector registers the word reads; its other fields
+// are immediates, opcode bits or general registers.
+static bool word_overwrites_vreg_dest(uint32_t op, unsigned *sources)
+{
+    enum { RN = 1u, RM = 2u, RA = 4u };
+    if ((op & 0xFF207C00u) == 0x1E204000u) {
+        *sources = RN;          // FP 1-source: FMOV, FABS, FNEG, FCVT, ...
+        return true;
+    }
+    if ((op & 0xFF200C00u) == 0x1E200800u       // FP 2-source
+            || (op & 0xFF200C00u) == 0x1E200C00u) { // FCSEL
+        *sources = RN | RM;
+        return true;
+    }
+    if ((op & 0xFF000000u) == 0x1F000000u) {
+        *sources = RN | RM | RA;                // FMADD..FNMSUB
+        return true;
+    }
+    if ((op & 0xFF201FE0u) == 0x1E201000u       // FMOV immediate
+            || (op & 0xFFFFFC00u) == 0x1E270000u    // FMOV Sd, Wn
+            || (op & 0xFFFFFC00u) == 0x9E670000u    // FMOV Dd, Xn
+            || (op & 0x7F3EFC00u) == 0x1E220000u    // SCVTF/UCVTF of a GPR
+            || (op & 0xBFE0FC00u) == 0x0E000C00u    // DUP of a GPR
+            || is_vector_imm_move(op)) {
+        *sources = 0;
+        return true;
+    }
+    if ((op & 0xBF20FC00u) == 0x0E201C00u       // AND, BIC, ORR, ORN
+            || (op & 0xBFE0FC00u) == 0x2E201C00u    // EOR
+            || (op & 0x9F20FC00u) == 0x0E208400u) { // ADD, SUB
+        *sources = RN | RM;
+        return true;
+    }
+    // DUP of an element; SSHLL/USHLL(2); the one-source forms of
+    // vector_op_overwrites_dest.
+    *sources = RN;
+    return (op & 0xBFE0FC00u) == 0x0E000400u
+        || ((op & 0x9F80FC00u) == 0x0F00A400u && ((op >> 19) & 0xFu) != 0)
+        || vector_op_overwrites_dest(op);
+}
+
+// Classify a word's effect on vector register `reg` without a decode
+// of it, for the walk from a branch target (vreg_dead_at_target).
+// Conservative by class:
+//   - data processing on general registers, immediate or register,
+//     general-register loads and stores, and the hint space touch no
+//     vector register;
+//   - a scalar SIMD&FP load or store names its registers in Rt and,
+//     for a pair, Rt2: a load overwrites them, a store reads them;
+//   - a SIMD&FP data-processing word on the list of full overwrites
+//     (word_overwrites_vreg_dest) reads the sources that list gives
+//     it and overwrites its destination; any other reads `reg` if
+//     one of its four register-sized fields ([4:0], [9:5], [14:10],
+//     [20:16]) holds its number, whether or not the field is a
+//     vector register there. TBL and TBX, which read a table of
+//     consecutive registers, are unproven;
+//   - everything else is unproven: the structure loads and stores
+//     (LD1..LD4, which name one register of several), SVE and SME,
+//     whose Z registers are the vector registers, the system
+//     instructions (SMSTART zeroes them), calls, returns, indirect
+//     branches.
+// A direct branch is the caller's to follow.
+static liveness_t classify_word_vreg_liveness(uint32_t op, unsigned reg)
+{
+    unsigned cls = (op >> 25) & 0xFu;
+    unsigned rd = op & 0x1Fu;
+    if ((cls & 0xEu) == 0x8u || (cls & 0x7u) == 0x5u) {
+        return LIV_UNKNOWN;     // data processing, immediate or register
+    }
+    if ((cls & 0xEu) == 0xAu) {
+        return (op & 0xFFFFF01Fu) == 0xD503201Fu ? LIV_UNKNOWN  // hints
+                                                 : LIV_TERM_UNSAFE;
+    }
+    if ((cls & 0x5u) == 0x4u) {
+        // Loads and stores.
+        if (((op >> 26) & 1u) == 0) {
+            return LIV_UNKNOWN;
+        }
+        bool load;
+        unsigned rt2 = 32u;
+        if ((op & 0x3B000000u) == 0x18000000u) {
+            load = true;                            // LDR (literal)
+        } else if ((op & 0x3A000000u) == 0x28000000u) {
+            load = ((op >> 22) & 1u) != 0;          // LDP/STP/LDNP/STNP
+            rt2 = (op >> 10) & 0x1Fu;
+        } else if ((op & 0x3B000000u) == 0x39000000u
+                || (op & 0x3B200400u) == 0x38000400u    // pre, post
+                || (op & 0x3B200C00u) == 0x38000000u    // unscaled
+                || (op & 0x3B200C00u) == 0x38200800u) { // register offset
+            load = ((op >> 22) & 1u) != 0;
+        } else {
+            return LIV_TERM_UNSAFE;     // LD1..LD4/ST1..ST4, unallocated
+        }
+        if (rd != reg && rt2 != reg) {
+            return LIV_UNKNOWN;
+        }
+        return load ? LIV_OVERWRITE : LIV_READ;
+    }
+    if ((cls & 0x7u) != 0x7u) {
+        return LIV_TERM_UNSAFE;         // SVE, SME, unallocated
+    }
+    if ((op & 0xBFE08C00u) == 0x0E000000u) {
+        return LIV_TERM_UNSAFE;         // TBL/TBX
+    }
+    unsigned sources;
+    bool listed = word_overwrites_vreg_dest(op, &sources);
+    if (!listed) {
+        sources = 7u;
+    }
+    if (((sources & 1u) != 0 && ((op >> 5) & 0x1Fu) == reg)
+            || ((sources & 2u) != 0 && ((op >> 16) & 0x1Fu) == reg)
+            || ((sources & 4u) != 0 && ((op >> 10) & 0x1Fu) == reg)) {
+        return LIV_READ;
+    }
+    if (rd != reg) {
+        return LIV_UNKNOWN;
+    }
+    return listed ? LIV_OVERWRITE : LIV_READ;
+}
+
 
 // Determine whether `insn` reads and/or writes vector register `reg`
 // (0..31), from the Capstone detail. Parallel to insn_reg_access with
@@ -6048,6 +6202,13 @@ static void insn_vreg_access(const cs_insn *insn, int reg,
     // and of the vector FMOV as read and written, MOVI's as written.
     if (is_vector_imm_move(op)) {
         *writes = (int)(op & 0x1Fu) == reg;
+        return;
+    }
+    // Capstone 5 marks the destination of the vector SSHR and USHR as
+    // read and written too. They read their one source.
+    if ((op & 0x9F80FC00u) == 0x0F000400u && ((op >> 19) & 0xFu) != 0) {
+        *writes = (int)(op & 0x1Fu) == reg;
+        *reads = (int)((op >> 5) & 0x1Fu) == reg;
         return;
     }
     const cs_detail *detail = insn->detail;
@@ -6098,8 +6259,9 @@ static void insn_vreg_access(const cs_insn *insn, int reg,
 }
 
 // Vector-register liveness classification, parallel to
-// classify_reg_liveness. Any control transfer stops the scan
-// conservatively; a read keeps the register live; a whitelisted full
+// classify_reg_liveness. A control transfer stops the scan here --
+// armlint_advance_pending_fp follows a direct branch itself, before it
+// asks -- a read keeps the register live, and a whitelisted full
 // overwrite kills it.
 static liveness_t classify_fpreg_liveness(const cs_insn *insn, int reg)
 {
@@ -6128,12 +6290,35 @@ static liveness_t classify_fpreg_liveness(const cs_insn *insn, int reg)
 bool armlint_advance_pending_fp(armlint_state *state, const cs_insn *insn,
                                 size_t offset, armlint_finding *out)
 {
-    (void)offset;
     if (!state->pending_fp_active) {
         return false;
     }
     if (insn->size != 4) {
         state->pending_fp_active = false;
+        return false;
+    }
+    // A direct branch is followed, as the general-register scan
+    // follows it: the register must be dead at its target
+    // (vreg_dead_at_target), after which an unconditional one settles
+    // the proof and a conditional one leaves the fall-through scan to
+    // go on.
+    int64_t target;
+    bool conditional;
+    if (direct_branch_target(insn_word(insn), offset, &target,
+                             &conditional)) {
+        if (!vreg_dead_at_target(state, target,
+                                 (unsigned)state->pending_fp_reg)) {
+            state->pending_fp_active = false;
+            return false;
+        }
+        if (!conditional) {
+            *out = state->pending_fp_finding;
+            state->pending_fp_active = false;
+            return true;
+        }
+        if (state->pending_fp_window == 0 || --state->pending_fp_window == 0) {
+            state->pending_fp_active = false;
+        }
         return false;
     }
     switch (classify_fpreg_liveness(insn, state->pending_fp_reg)) {
@@ -8314,6 +8499,79 @@ static bool reg_dead_at_target(const armlint_state *state, int64_t target,
             }
             if (c != LIV_UNKNOWN) {
                 return false;       // a read, a call, or unmodelled
+            }
+            at += 4;
+        }
+    }
+    return true;
+}
+
+// The vector twin of reg_dead_at_target: is vector register `reg`
+// overwritten before any read on every path from a branch target?
+// The same walk under classify_word_vreg_liveness, following a B to
+// its destination and a conditional branch down both edges.
+static bool vreg_dead_at_target(const armlint_state *state, int64_t target,
+                                unsigned reg)
+{
+    if (state->buf == NULL) {
+        return false;
+    }
+    int64_t path_at[NZCV_TARGET_PATHS];
+    size_t seen[NZCV_TARGET_BUDGET];
+    unsigned paths = 0;
+    unsigned nseen = 0;
+    path_at[paths++] = target;
+    while (paths > 0) {
+        int64_t at = path_at[--paths];
+        unsigned window = LIVENESS_WINDOW;
+        bool arrived = true;
+        for (;;) {
+            if (at < 0 || (uint64_t)at > state->buf_len
+                    || state->buf_len - (size_t)at < 4u) {
+                return false;
+            }
+            size_t off = (size_t)at;
+            if (arrived) {
+                bool examined = false;
+                for (unsigned k = 0; k < nseen && !examined; k++) {
+                    examined = seen[k] == off;
+                }
+                if (examined) {
+                    break;
+                }
+                arrived = false;
+            }
+            if (window == 0 || nseen == NZCV_TARGET_BUDGET
+                    || v8pool_skip_bytes(state->features, state->buf + off,
+                                         state->buf_len - off) != 0) {
+                return false;
+            }
+            seen[nseen++] = off;
+            window--;
+            uint32_t op = buf_word_at(state->buf, off);
+            int64_t edge;
+            bool conditional;
+            if (direct_branch_target(op, off, &edge, &conditional)) {
+                if (!conditional) {
+                    at = edge;
+                    window = LIVENESS_WINDOW;
+                    arrived = true;
+                    continue;
+                }
+                if (paths == NZCV_TARGET_PATHS) {
+                    return false;
+                }
+                path_at[paths++] = edge;
+                at += 4;
+                window = LIVENESS_WINDOW;
+                continue;
+            }
+            liveness_t c = classify_word_vreg_liveness(op, reg);
+            if (c == LIV_OVERWRITE) {
+                break;              // this path is proven
+            }
+            if (c != LIV_UNKNOWN) {
+                return false;       // a read, or unproven
             }
             at += 4;
         }

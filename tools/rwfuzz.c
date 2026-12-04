@@ -3155,6 +3155,75 @@ static void plant_arith(void)
     plant_arith_at(rr(ARITH_SHAPES));
 }
 
+// The end of a vector register a fold left with nothing to compute it:
+// mostly a write the liveness scan takes as one, of the forms it lists;
+// now and then one that keeps some of the register, or a branch the
+// scan has to follow -- over a reader to a write, to a write either
+// way, or to a reader past the write.
+static void vector_end(unsigned a, unsigned b)
+{
+    switch (rr(16)) {
+    case 0:
+        push_jump();
+        body[nbody - 1].aim = 2;
+        push_text("eor v%u.16b, v%u.16b, v%u.16b", b, b, a);
+        push_text("movi v%u.2d, #0", a);
+        break;
+    case 1:
+        push_branch(2, 0, rr(14), 0);
+        body[nbody - 1].aim = 2;
+        push_text("fmov d%u, d%u", a, b);
+        push_text("ldr q%u, [x28, #%u]", a, 16u * rr(8));
+        break;
+    case 2:
+        push_branch(2, 0, rr(14), 0);
+        body[nbody - 1].aim = 2;
+        push_text("movi v%u.2d, #0", a);
+        push_text("eor v%u.16b, v%u.16b, v%u.16b", b, b, a);
+        break;
+    case 3:
+        push_branch(rr(2), body_reg(), 0, 0);
+        body[nbody - 1].aim = 2;
+        push_text("mla v%u.4s, v%u.4s, v%u.4s", a, b, b);
+        push_text("add v%u.4s, v%u.4s, v%u.4s", a, b, b);
+        break;
+    case 12:
+        // A branch to a write that keeps some of the register, which
+        // then stays as it is for the comparison to see, or to a
+        // reader the target walk has to decode from the word alone.
+        push_jump();
+        body[nbody - 1].aim = 1;
+        switch (rr(6)) {
+        case 0: push_text("bit v%u.16b, v%u.16b, v%u.16b", a, b, b); return;
+        case 1: push_text("usra v%u.4s, v%u.4s, #%u", a, b, 1u + rr(31));
+                return;
+        case 2: push_text("mul v%u.4s, v%u.4s, v%u.4s", b, a, b); break;
+        case 3: push_text("add v%u.4s, v%u.4s, v%u.4s", b, b, a); break;
+        case 4:
+            if (a > 0) {
+                push_text("tbl v%u.16b, { v%u.16b, v%u.16b }, v%u.16b", b,
+                          a - 1u, a, b);
+            } else {
+                push_text("fmadd d%u, d%u, d%u, d%u", b, b, b, a);
+            }
+            break;
+        default: push_text("str q%u, [x28, #%u]", a, 16u * rr(8)); break;
+        }
+        push_text("movi v%u.2d, #0", a);
+        break;
+    case 4: push_text("and v%u.16b, v%u.16b, v%u.16b", a, b, b); break;
+    case 5: push_text("sub v%u.8h, v%u.8h, v%u.8h", a, b, b); break;
+    case 6: push_text("ushr v%u.4s, v%u.4s, #%u", a, b, 1u + rr(31)); break;
+    case 7: push_text("%s v%u.2d, v%u.2d", rr(2) == 0 ? "fabs" : "neg", a, b);
+            break;
+    case 8: push_text("mvn v%u.8b, v%u.8b", a, b); break;
+    case 9: push_text("bsl v%u.16b, v%u.16b, v%u.16b", a, b, b); break;
+    case 10: push_text("usra v%u.4s, v%u.4s, #%u", a, b, 1u + rr(31)); break;
+    case 11: push_text("sshr v%u.2d, v%u.2d, #%u", a, a, 1u + rr(63)); break;
+    default: push_text("movi v%u.2d, #0", a); break;
+    }
+}
+
 // fp's shapes: cases 0..8, its default (9), and 10..16.
 #define FP_SHAPES 17u
 
@@ -3387,7 +3456,11 @@ static void plant_fp_at(unsigned shape)
             if (rr(4) == 0) {
                 push_text("fadd %c%u, %c%u, %c%u", f, c, f, a, f, b);
             }
-            push_text("fmov %c%u, %c%u", f, a, f, b);
+            if (rr(2) == 0) {
+                push_text("fmov %c%u, %c%u", f, a, f, b);
+            } else {
+                vector_end(a, b);
+            }
         }
         break;
     case 13: {
@@ -3434,7 +3507,7 @@ static void plant_fp_at(unsigned shape)
             if (rr(4) == 0) {
                 push_text("add v%u.16b, v%u.16b, v%u.16b", c, c, a);
             }
-            push_text("movi v%u.2d, #0", a);
+            vector_end(a, b);
         }
         break;
     }
@@ -3468,7 +3541,7 @@ static void plant_fp_at(unsigned shape)
             if (rr(4) == 0) {
                 push_text("eor v%u.16b, v%u.16b, v%u.16b", b, b, a);
             }
-            push_text("movi v%u.2d, #0", a);
+            vector_end(a, b);
         }
         break;
     }
@@ -3502,7 +3575,7 @@ static void plant_fp_at(unsigned shape)
             if (rr(4) == 0) {
                 push_text("eor v%u.16b, v%u.16b, v%u.16b", c, c, a);
             }
-            push_text("movi v%u.2d, #0", a);
+            vector_end(a, b);
         }
         break;
     }
@@ -5463,22 +5536,22 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 131, 148, 50, 50, 170, 50, 50, 50, 50, 50, 148, 59,
+    50, 130, 146, 50, 50, 169, 50, 50, 50, 50, 50, 146, 59,
     // mem 0..22
-    53, 200, 200, 72, 51, 51, 200, 50, 75, 165, 69, 143,
-    200, 93, 51, 51, 56, 76, 63, 200, 70, 59, 200,
+    52, 200, 200, 73, 51, 50, 200, 50, 74, 165, 68, 143,
+    200, 92, 51, 51, 56, 76, 63, 200, 70, 59, 200,
     // arith 0..42
-    200, 200, 127, 126, 200, 183, 155, 61, 84, 200, 200, 200,
-    126, 200, 50, 200, 200, 138, 200, 199, 180, 200, 160, 50,
-    143, 50, 98, 50, 56, 162, 53, 50, 130, 50, 69, 65,
-    68, 50, 50, 57, 143, 50, 50,
+    200, 200, 126, 126, 200, 182, 154, 60, 84, 200, 200, 200,
+    125, 200, 50, 200, 200, 137, 200, 199, 180, 200, 158, 50,
+    142, 50, 97, 50, 56, 163, 53, 50, 129, 50, 69, 65,
+    67, 50, 50, 57, 142, 50, 50,
     // fp 0..16
-    78, 95, 51, 52, 58, 57, 157, 81, 50, 50, 60, 114,
-    64, 62, 77, 82, 64,
+    77, 94, 51, 52, 50, 56, 155, 80, 50, 50, 59, 113,
+    66, 61, 85, 105, 71,
     // lse 0..2
     50, 50, 50,
     // frame 0..5
-    50, 50, 50, 60, 50, 50,
+    50, 50, 50, 59, 50, 50,
 };
 
 // The weights all draws its shapes by, as running totals: shape_weights,
