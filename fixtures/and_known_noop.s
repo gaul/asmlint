@@ -38,6 +38,27 @@ _main:
     ret
 
     // Negatives:
+    // 5a) An aligned value plus a multiple of its alignment is
+    //     aligned: the known bits pass through the ADD.
+    and     x9, x9, #0xfffffffffffffff8
+    add     x9, x9, #16
+    and     x9, x9, #0xfffffffffffffff8
+    ret
+
+    // 5b) A byte times 4, less 4, keeps its low two bits clear; out
+    //     of place: a copy.
+    ldrb    w9, [x0]
+    lsl     w9, w9, #2
+    sub     w9, w9, #4
+    and     w10, w9, #0xfffffffc
+    ret
+
+    // 5c) Adding 1 sets bit 0: no fold.
+    and     x9, x9, #0xfffffffffffffff8
+    add     x9, x9, #1
+    and     x9, x9, #0xfffffffffffffff8
+    ret
+
     // 6) Nothing known of the input.
     and     x1, x0, #0x7f
     ret

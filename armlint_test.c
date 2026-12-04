@@ -10859,6 +10859,109 @@ static void test_const_fold(void)
 }
 
 // check_and_known_noop over instruction words with the buffer set.
+// The known bits of a sum or a difference whose operands are not
+// exact, seen through the checks that read them.
+static void test_known_bits_add(void)
+{
+    static const char *const N = "AND/UBFX that known bits make a no-op";
+    static const char *const C =
+        "operation on known values foldable to MOV #imm";
+    static const char *const B = "conditional branch that is never taken";
+    static const char *const A = "conditional branch that is always taken";
+    char detail[ARMLINT_FINDING_DETAIL_LEN];
+    static const struct {
+        const char *name;
+        uint32_t words[6];
+        unsigned n;
+        int expect;
+    } cases[] = {
+        // and x9, x9, #~7 ; add x9, x9, #16 ; and x9, x9, #~7 ; ret:
+        // adding 16 leaves the low three bits zero
+        { N, { 0x927DF129u, 0x91004129u, 0x927DF129u, 0xD65F03C0u }, 4, 1 },
+        // and x9, x9, #~7 ; adds x9, x9, #16 ; and x9, x9, #~7 ; ret
+        { N, { 0x927DF129u, 0xB1004129u, 0x927DF129u, 0xD65F03C0u }, 4, 1 },
+        // and x9, x9, #~7 ; sub x9, x9, #8 ; and x9, x9, #~7 ; ret
+        { N, { 0x927DF129u, 0xD1002129u, 0x927DF129u, 0xD65F03C0u }, 4, 1 },
+        // and x9, x9, #~0xfff ; add x9, x9, #1, lsl #12 ; and x9, x9,
+        // #~0xfff ; ret: the shifted immediate
+        { N, { 0x9274CD29u, 0x91400529u, 0x9274CD29u, 0xD65F03C0u }, 4, 1 },
+        // lsl x8, x1, #4 ; lsl x9, x2, #3 ; add x10, x8, x9 ; and x11,
+        // x10, #~7 ; ret: two registers
+        { N, { 0xD37CEC28u, 0xD37DF049u, 0x8B09010Au, 0x927DF14Bu,
+               0xD65F03C0u }, 5, 1 },
+        // and x9, x9, #~7 ; add x9, x9, x1, lsl #3 ; and x9, x9, #~7 ;
+        // ret: the shift empties x1's low bits
+        { N, { 0x927DF129u, 0x8B010D29u, 0x927DF129u, 0xD65F03C0u }, 4, 1 },
+        // ldrb w9, [x0] ; add w9, w9, #1 ; and w10, w9, #0x1ff ; ret: a
+        // byte plus 1 is at most 0x100
+        { N, { 0x39400009u, 0x11000529u, 0x1200212Au, 0xD65F03C0u }, 4, 1 },
+        // ldrb w9, [x0] ; lsl w9, w9, #2 ; sub w9, w9, #4 ; and w10,
+        // w9, #0xfffffffc ; ret
+        { N, { 0x39400009u, 0x531E7529u, 0x51001129u, 0x121E752Au,
+               0xD65F03C0u }, 5, 1 },
+        // and x9, x9, #0xf8 ; add x9, x9, #7 ; tbz x9, #1, 1f ; nop ;
+        // 1: ret: bit 1 of the sum is set
+        { B, { 0x927D1129u, 0x91001D29u, 0x36080049u, 0xD503201Fu,
+               0xD65F03C0u }, 5, 1 },
+        // and x9, x9, #~7 ; lsl x8, x1, #3 ; sub x9, x9, x8 ; and x9,
+        // x9, #~7 ; ret: a register subtracted
+        { N, { 0x927DF129u, 0xD37DF028u, 0xCB080129u, 0x927DF129u,
+               0xD65F03C0u }, 5, 1 },
+        // ldrb w9, [x0] ; ldrb w8, [x1] ; add w9, w9, w8 ; and w10, w9,
+        // #0x1ff ; ret: two bytes sum to less than 0x200
+        { N, { 0x39400009u, 0x39400028u, 0x0B080129u, 0x1200212Au,
+               0xD65F03C0u }, 5, 1 },
+        // ... and w10, w9, #0xff ; ret: and to more than 0xff
+        { N, { 0x39400009u, 0x39400028u, 0x0B080129u, 0x12001D2Au,
+               0xD65F03C0u }, 5, 0 },
+        // orr x9, x9, #7 ; sub x9, x9, #3 ; tbz x9, #2, 1f ; nop ; 1:
+        // ret: 7 - 3 has bit 2 set, where 7 + 3 has it clear
+        { B, { 0xB2400929u, 0xD1000D29u, 0x36100049u, 0xD503201Fu,
+               0xD65F03C0u }, 5, 1 },
+        // and x9, x9, #3 ; add x9, x9, #1 ; tbz x9, #1, 1f ; nop ; 1:
+        // ret: 1 to 4, whose bit 1 is unknown though the least and the
+        // greatest, 001 and 100, agree on it
+        { A, { 0x92400529u, 0x91000529u, 0x36080049u, 0xD503201Fu,
+               0xD65F03C0u }, 5, 0 },
+        { B, { 0x92400529u, 0x91000529u, 0x36080049u, 0xD503201Fu,
+               0xD65F03C0u }, 5, 0 },
+        // mov x9, #1 ; and x8, x1, #3 ; add x9, x9, x8 ; tbz x9, #1,
+        // 1f ; nop ; 1: ret: the same with the second operand's bits
+        // the unknown ones
+        { A, { 0xD2800029u, 0x92400428u, 0x8B080129u, 0x36080049u, 0xD503201Fu, 0xD65F03C0u }, 6, 0 },
+        // ldrb w9, [x0] ; add w9, w9, #1 ; and w10, w9, #0xff ; ret:
+        // the carry reaches bit 8
+        { N, { 0x39400009u, 0x11000529u, 0x12001D2Au, 0xD65F03C0u }, 4, 0 },
+        // ldrb w9, [x0] ; ldrb w8, [x1] ; sub w9, w9, w8 ; and w10, w9,
+        // #0x1ff ; ret: a borrow reaches every bit above
+        { N, { 0x39400009u, 0x39400028u, 0x4B080129u, 0x1200212Au,
+               0xD65F03C0u }, 5, 0 },
+        // and x9, x9, #~7 ; add x9, x9, #1 ; and x9, x9, #~7 ; ret: bit
+        // 0 is set now
+        { N, { 0x927DF129u, 0x91000529u, 0x927DF129u, 0xD65F03C0u }, 4, 0 },
+        // and x9, x9, #~7 ; add x9, x9, x1 ; and x9, x9, #~7 ; ret:
+        // nothing known of x1
+        { N, { 0x927DF129u, 0x8B010129u, 0x927DF129u, 0xD65F03C0u }, 4, 0 },
+        // and x9, x9, #~7 ; add x9, x9, w1, uxtw #3 ; and x9, x9, #~7 ;
+        // ret: the extended form is not decoded
+        { N, { 0x927DF129u, 0x8B214D29u, 0x927DF129u, 0xD65F03C0u }, 4, 0 },
+        // add x9, sp, #16 ; add x1, x1, #1 ; and x10, x9, #~15 ; ret:
+        // SP is not zero
+        { N, { 0x910043E9u, 0x91000421u, 0x927CED2Au, 0xD65F03C0u }, 4, 0 },
+        { C, { 0x910043E9u, 0x91000421u, 0x927CED2Au, 0xD65F03C0u }, 4, 0 },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        detail[0] = '\0';
+        int got = run_lvn_words(cases[i].words, cases[i].n, cases[i].name,
+                                detail, sizeof(detail));
+        if (got != cases[i].expect) {
+            fprintf(stderr, "known_bits_add case %zu: %d findings, detail "
+                    "\"%s\"\n", i, got, detail);
+            assert(0);
+        }
+    }
+}
+
 static void test_and_known_noop(void)
 {
     const char *name = "AND/UBFX that known bits make a no-op";
@@ -23767,6 +23870,7 @@ int main(void)
     test_finding_callback();
     test_const_fold();
     test_and_known_noop();
+    test_known_bits_add();
     test_mov_zero_to_xzr();
     test_mov_ccmp_imm_fold();
     test_mov_csel_fold();

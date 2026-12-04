@@ -15717,6 +15717,43 @@ static void kv_op_fact(const armlint_state *state, uint32_t op,
             out->k0 = (a0 & b0) | (a1 & b1);
             out->k1 = (a0 & b1) | (a1 & b0);
         }
+    } else if (((op & 0x1F800000u) == 0x11000000u && rn != 31u)
+            || (op & 0x1F200000u) == 0x0B000000u) {
+        // ADD/SUB (and ADDS/SUBS) of an immediate or a shifted
+        // register, neither operand exact. Every completion of the
+        // unknown bits gives a sum between the least, the known ones
+        // alone, and the greatest, the unknown bits all set; a result
+        // bit is known where no operand bit at its position is unknown
+        // and those two sums agree, since a carry that differs between
+        // two completions shows there. A subtraction adds the
+        // complement, which swaps the known zeros and ones, and 1. The
+        // immediate form's register 31 is SP, of which nothing is
+        // known; the extended-register form is not decoded.
+        kv_in_bits(state, rn, &a0, &a1);
+        if ((op & 0x1F800000u) == 0x11000000u) {
+            b1 = (uint64_t)((op >> 10) & 0xFFFu)
+                 << (((op >> 22) & 1u) != 0 ? 12 : 0);
+            b0 = ~b1;
+        } else {
+            kv_in_bits(state, rm, &b0, &b1);
+            kv_shift_bits(&b0, &b1, (op >> 22) & 3u, (op >> 10) & 0x3Fu, sf);
+        }
+        uint64_t carry = 0;
+        if (((op >> 30) & 1u) != 0) {
+            uint64_t t = b0;
+            b0 = b1;
+            b1 = t;
+            carry = 1;
+        }
+        a1 &= mask;
+        b1 &= mask;
+        uint64_t ua = ~(a0 | a1) & mask;
+        uint64_t ub = ~(b0 | b1) & mask;
+        uint64_t least = a1 + b1 + carry;
+        uint64_t most = (a1 | ua) + (b1 | ub) + carry;
+        uint64_t unknown = ua | ub | (least ^ most);
+        out->k1 = least & ~unknown;
+        out->k0 = ~least & ~unknown;
     } else if ((op & 0x1F800000u) == 0x13000000u) {
         // Bitfield: what the field operation keeps of what is known.
         unsigned opc = (op >> 29) & 3u;

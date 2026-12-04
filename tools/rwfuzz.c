@@ -877,6 +877,23 @@ static void plant_and(void)
         push_branch(2, 0, 2, 0);                    // b.hs
         break;
     }
+    if (rr(3) == 0) {
+        // Arithmetic on what was bounded: an ADD or SUB of an
+        // immediate, or of another register shifted left, whose low
+        // bits the shift empties. The sum keeps some of the bits
+        // known.
+        static const char *const as[] = { "add", "sub", "adds", "subs" };
+        static const unsigned im[] = { 1, 2, 4, 8, 16, 64, 256, 4095 };
+        const char *o = as[rr(4)];
+        char g = rr(2) == 0 ? 'x' : 'w';
+        if (rr(2) == 0) {
+            push_text("%s %c%u, %c%u, #%u%s", o, g, r, g, r, im[rr(8)],
+                      rr(8) == 0 ? ", lsl #12" : "");
+        } else {
+            push_text("%s %c%u, %c%u, %c%u, lsl #%u", o, g, r, g, r, g,
+                      body_reg(), rr(g == 'x' ? 64 : 32));
+        }
+    }
     plant_gap();
     unsigned d = rr(2) == 0 ? r : body_reg();
     if (bit != 0 && bit < 32u && rr(2) == 0) {

@@ -3127,7 +3127,8 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   2026-10-06). The engine also carries what it knows of a register
   bit by bit -- the bits an AND cleared, a shift emptied or an ORR
   set, a bit a TBZ's fall-through pinned, the 0-or-1 of a CSET -- and
-  propagates it through the logical, shift and bitfield operations.
+  propagates it through the logical, shift and bitfield operations,
+  and through additions and subtractions (below).
   When that pins every bit of a result, the result is a constant
   whatever the inputs' other bits hold:
 
@@ -3159,6 +3160,35 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   that AND disjoint fields to zero, shift a field out, or AND with a
   zero register now carry this fold uncounted, since that is exactly
   what they compute.
+* **Known bits through ADD and SUB** (added 2026-12-03). A sum or a
+  difference of operands that are not exact still has known bits: an
+  aligned pointer plus a multiple of its alignment is aligned, a
+  byte plus 1 has nothing above bit 8.
+
+  ```
+  and  x9, x9, #~7
+  add  x9, x9, #16      ; the low three bits stay zero
+  and  x9, x9, #~7      ->  delete (x9 has no bits outside ~7)
+  ```
+
+  Every way of filling in the operands' unknown bits gives a sum
+  between the least one, the known ones alone, and the greatest, the
+  unknown bits all set. A result bit is known where neither operand's
+  bit at that position is unknown and those two sums agree there: a
+  carry into the position that differs between two fillings would
+  differ between the extremes too. This is the transfer function of
+  Dougall Johnson's ["Addition with Unknown
+  Bits"](https://dougallj.wordpress.com/2020/01/13/bit-twiddling-addition-with-unknown-bits/);
+  LLVM's `KnownBits::computeForAddSub` computes the same. A
+  subtraction adds the complement, which swaps the known zeros and
+  ones, and a carry of 1. The immediate and shifted-register forms
+  and their flag-setting twins are read; the extended-register form
+  is not, and the immediate form's register 31 is SP, of which
+  nothing is known. The facts feed every check on the engine --
+  decided branches, known-value folds, the AND no-op. Corpus:
+  librustc_driver +154 findings (59 folds to a MOV, 58 branches
+  always and 35 never taken, 2 AND no-ops), libxul +27, V8 +23,
+  SpiderMonkey's wasm code +15, clang +3; no finding lost.
 
 ## AND/UBFX that known bits make a no-op
 
@@ -3189,7 +3219,8 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   known-zero bits nor its range exclude, from the engine behind [the
   decided-branch check](#conditional-branch-decided-by-known-values):
   a zeroing producer (an AND, a bitfield extract, a narrow or W-form
-  load, any W-form write, a CSET, a CSEL of two bounded values), the
+  load, any W-form write, a CSET, a CSEL of two bounded values, an
+  ADD or SUB that leaves bits of its operands known), the
   fall-through of a TST + B.NE, a TBNZ or a compare, a copy. When all
   of them lie inside the mask the operation passes its input through.
   A W form in place deletes only when the register's top half is
