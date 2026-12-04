@@ -9354,12 +9354,11 @@ bool check_bcond_cmp_bcond(armlint_state *state, const cs_insn *insn,
             // branch's condition hold (OR) or fail (AND).
             unsigned nzcv = nzcv_holding(is_or ? cond : cond ^ 1u);
             uint64_t taddr = insn->address + (uint64_t)((int64_t)imm19 * 4);
-            char rm_name[8];
-            if (rm == 31u) {
-                snprintf(rm_name, sizeof(rm_name), "%czr", w_or_x);
-            } else {
-                snprintf(rm_name, sizeof(rm_name), "%c%u", w_or_x, rm);
-            }
+            // Rn = 31 is the zero register in the register form, and
+            // ccmp_can_repeat refuses it (SP) in the immediate one.
+            char rn_name[8], rm_name[8];
+            format_reg(rn_name, sizeof(rn_name), w_or_x, rn);
+            format_reg(rm_name, sizeof(rm_name), w_or_x, rm);
 
             out->name = "B.cond + CMP + B.cond foldable into CCMP + B.cond";
             out->start_offset = state->cbc_offset;
@@ -9367,14 +9366,14 @@ bool check_bcond_cmp_bcond(armlint_state *state, const cs_insn *insn,
             clear_finding_strings(out);
             if (imm_form) {
                 snprintf(out->detail, sizeof(out->detail),
-                    "-> %s %c%u, #0x%x, #0x%x, %s ; b.%s 0x%" PRIx64,
-                    is_cmn ? "ccmn" : "ccmp", w_or_x, rn, imm, nzcv,
+                    "-> %s %s, #0x%x, #0x%x, %s ; b.%s 0x%" PRIx64,
+                    is_cmn ? "ccmn" : "ccmp", rn_name, imm, nzcv,
                     a64_cond_names[state->cbc_cond ^ 1u],
                     a64_cond_names[cond], taddr);
             } else {
                 snprintf(out->detail, sizeof(out->detail),
-                    "-> %s %c%u, %s, #0x%x, %s ; b.%s 0x%" PRIx64,
-                    is_cmn ? "ccmn" : "ccmp", w_or_x, rn, rm_name, nzcv,
+                    "-> %s %s, %s, #0x%x, %s ; b.%s 0x%" PRIx64,
+                    is_cmn ? "ccmn" : "ccmp", rn_name, rm_name, nzcv,
                     a64_cond_names[state->cbc_cond ^ 1u],
                     a64_cond_names[cond], taddr);
             }

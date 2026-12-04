@@ -85,6 +85,13 @@ L_c:
     b.eq    L_a
     adds    w0, w0, #9
 
+    // Positive: the zero register as the first operand keeps its name.
+    cmp     w25, #3
+    b.eq    L_a
+    cmp     xzr, x26
+    b.lo    L_a                         // -> ccmp xzr, x26, #0x0, ne ; b.lo L_a
+    adds    w0, w0, #12
+
     // Negative: a branch onto the compare from elsewhere.
     cmp     w22, #3
     b.eq    L_a
