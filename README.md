@@ -466,12 +466,12 @@ describes each.
 
 ## Found with armlint
 
-Compiler changes whose commit message credits armlint:
+Commits that credit armlint, by project:
 
-* Firefox (SpiderMonkey): [commits](https://github.com/mozilla-firefox/firefox/search?q=armlint&type=commits)
-* Go: [commits](https://github.com/golang/go/search?q=armlint&type=commits)
-* V8: [commits](https://github.com/v8/v8/search?q=armlint&type=commits)
-* WebKit (JavaScriptCore): [commits](https://github.com/WebKit/WebKit/search?q=armlint&type=commits)
+* [Firefox (SpiderMonkey)](https://github.com/mozilla-firefox/firefox/search?q=armlint&type=commits)
+* [Go](https://github.com/golang/go/search?q=armlint&type=commits)
+* [V8](https://github.com/v8/v8/search?q=armlint&type=commits)
+* [WebKit (JavaScriptCore)](https://github.com/WebKit/WebKit/search?q=armlint&type=commits)
 
 ## References
 
