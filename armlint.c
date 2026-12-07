@@ -1587,6 +1587,13 @@ struct armlint_state {
     uint8_t *branch_targets;
     size_t branch_target_slots;
 
+    // check_unpredictable_overlap: one bit per 4-byte slot, set when
+    // a walk from a known entry reaches the slot (see unp_walk).
+    // Built by check_instructions under the correctness audit; NULL
+    // otherwise, and then every word counts as reached. Heap-owned.
+    uint8_t *unp_reach;
+    size_t unp_reach_slots;
+
     // Pending ADR awaiting an adjacent single use of the materialised
     // address: a zero-offset load through it (foldable to LDR
     // (literal)) or a BR of it (foldable to a direct B). adf_target
@@ -1847,6 +1854,10 @@ void armlint_state_set_buffer(armlint_state *state, const uint8_t *buf,
     // A new buffer's first instruction does not follow the old one's
     // last, whatever its offset.
     state->kv_seen = false;
+    // Nor does the old buffer's reach map describe the new one.
+    free(state->unp_reach);
+    state->unp_reach = NULL;
+    state->unp_reach_slots = 0;
     free(state->branch_targets);
     state->branch_targets = scan_branch_targets(buf, len, state->features,
         &state->branch_target_slots);
@@ -1861,6 +1872,7 @@ void armlint_state_destroy(armlint_state *state)
 {
     if (state != NULL) {
         free(state->branch_targets);
+        free(state->unp_reach);
     }
     free(state);
 }
@@ -1870,6 +1882,7 @@ void armlint_state_reset(armlint_state *state)
     // Reset drops the buffer association (buf is zeroed), so the
     // branch-target map goes with it.
     free(state->branch_targets);
+    free(state->unp_reach);
     memset(state, 0, sizeof(*state));
 }
 
@@ -28222,6 +28235,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_pac_lr_spill,
     check_pac_raw_indirect,
     check_pac_zero_disc_indirect,
+    check_unpredictable_overlap,
     check_and_lo32_mov,
     check_and_known_noop, // reads wzx_*: must precede its owner
     check_redundant_zext,
@@ -28280,6 +28294,379 @@ const armlint_check_fn armlint_check_registry[] = {
 const size_t armlint_check_registry_count =
     sizeof(armlint_check_registry) / sizeof(armlint_check_registry[0]);
 
+// === UNPREDICTABLE register overlaps (-a correctness) ===
+//
+// The memory-access encodings whose behaviour the architecture does
+// not define because two of their register fields name one register:
+//   ldr x0, [x0], #8        the written-back base is also loaded
+//   str x0, [x0, #-16]!     the written-back base is also stored
+//   ldp x1, x1, [sp]        one register loaded twice
+//   stxr w0, x0, [x1]       the status lands on the data or the base
+// A core may run any of them as a NOP, as UNDEFINED, or with an
+// UNKNOWN value in the register or in memory, and two cores need not
+// choose alike. Classified from the word alone, because Capstone 5
+// refuses most of the load forms and the scan would otherwise step
+// over them as data.
+
+enum {
+    UNP_NONE,
+    UNP_LOAD_WB,
+    UNP_STORE_WB,
+    UNP_LOAD_TWICE,
+    UNP_EXCL_STATUS,
+};
+
+// "x3", "w3" or "d3" for a transfer register; 31 is the zero register
+// of a general one.
+static void unp_treg(char *buf, size_t cap, char cls, unsigned r)
+{
+    if (r == 31 && (cls == 'x' || cls == 'w')) {
+        snprintf(buf, cap, "%czr", cls);
+    } else {
+        snprintf(buf, cap, "%c%u", cls, r);
+    }
+}
+
+static void unp_base(char *buf, size_t cap, unsigned n)
+{
+    if (n == 31) {
+        snprintf(buf, cap, "sp");
+    } else {
+        snprintf(buf, cap, "x%u", n);
+    }
+}
+
+// An offset as Capstone prints one: decimal up to nine, hex past it.
+static void unp_imm(char *buf, size_t cap, int64_t imm)
+{
+    uint64_t mag = imm < 0 ? (uint64_t)-imm : (uint64_t)imm;
+    if (mag > 9) {
+        snprintf(buf, cap, "#%s0x%" PRIx64, imm < 0 ? "-" : "", mag);
+    } else {
+        snprintf(buf, cap, "#%s%" PRIu64, imm < 0 ? "-" : "", mag);
+    }
+}
+
+// "[x1]", "[x1, #8]", "[x1, #8]!" or "[x1], #8".
+static void unp_addr(char *buf, size_t cap, unsigned n, int64_t imm,
+                     bool pre, bool post)
+{
+    char base[8], off[32];
+    unp_base(base, sizeof(base), n);
+    unp_imm(off, sizeof(off), imm);
+    if (post) {
+        snprintf(buf, cap, "[%s], %s", base, off);
+    } else if (pre) {
+        snprintf(buf, cap, "[%s, %s]!", base, off);
+    } else if (imm != 0) {
+        snprintf(buf, cap, "[%s, %s]", base, off);
+    } else {
+        snprintf(buf, cap, "[%s]", base);
+    }
+}
+
+// Classify one A64 word. On a match writes the instruction's
+// disassembly to text and which register overlaps what to why, and
+// returns the UNP_* kind; UNP_NONE otherwise. Reserved and
+// unallocated neighbours of each family are left alone: only an
+// encoding that is otherwise a valid instruction is claimed.
+static unsigned unpredictable_overlap(uint32_t op, char *text, size_t tcap,
+                                      char *why, size_t wcap)
+{
+    unsigned t = op & 0x1Fu;
+    unsigned n = (op >> 5) & 0x1Fu;
+    char rt[8], rt2[8], rs[8], rn[8], addr[48];
+    unp_base(rn, sizeof(rn), n);
+
+    // Load/store register, immediate pre- or post-indexed, general
+    // registers: size 111 0 00 opc 0 imm9 P 1 Rn Rt.
+    if ((op & 0x3F200400u) == 0x38000400u) {
+        static const char *const mnem[4][4] = {
+            { "strb", "strh", "str", "str" },
+            { "ldrb", "ldrh", "ldr", "ldr" },
+            { "ldrsb", "ldrsh", "ldrsw", NULL },
+            { "ldrsb", "ldrsh", NULL, NULL },
+        };
+        unsigned size = op >> 30;
+        unsigned opc = (op >> 22) & 3u;
+        if (mnem[opc][size] == NULL || n != t || n == 31) {
+            return UNP_NONE;
+        }
+        char cls = opc == 2 || (opc < 2 && size == 3) ? 'x' : 'w';
+        int64_t imm = (int64_t)(((op >> 12) & 0x1FFu) ^ 0x100u) - 0x100;
+        bool pre = (op & 0x800u) != 0;
+        unp_treg(rt, sizeof(rt), cls, t);
+        unp_addr(addr, sizeof(addr), n, imm, pre, !pre);
+        snprintf(text, tcap, "%s %s, %s", mnem[opc][size], rt, addr);
+        snprintf(why, wcap, "%s is the written-back base and the "
+            "register %s", rn, opc == 0 ? "stored" : "loaded");
+        return opc == 0 ? UNP_STORE_WB : UNP_LOAD_WB;
+    }
+
+    // LDRAA/LDRAB with writeback: 11111000 M S 1 imm9 W 1 Rn Rt.
+    if ((op & 0xFF200C00u) == 0xF8200C00u) {
+        if (n != t || n == 31) {
+            return UNP_NONE;
+        }
+        unsigned s10 = (((op >> 22) & 1u) << 9) | ((op >> 12) & 0x1FFu);
+        int64_t imm = ((int64_t)(s10 ^ 0x200u) - 0x200) * 8;
+        unp_addr(addr, sizeof(addr), n, imm, true, false);
+        snprintf(text, tcap, "ldra%c x%u, %s",
+            (op & 0x800000u) != 0 ? 'b' : 'a', t, addr);
+        snprintf(why, wcap, "%s is the written-back base and the "
+            "register loaded", rn);
+        return UNP_LOAD_WB;
+    }
+
+    // Load/store pair: opc 101 V 0 type L imm7 Rt2 Rn Rt, type 00
+    // non-temporal, 01 post-indexed, 10 offset, 11 pre-indexed.
+    if ((op & 0x3A000000u) == 0x28000000u) {
+        unsigned opc = op >> 30;
+        bool vec = (op & 0x04000000u) != 0;
+        unsigned type = (op >> 23) & 3u;
+        bool load = (op & 0x00400000u) != 0;
+        unsigned t2 = (op >> 10) & 0x1Fu;
+        bool ldpsw = !vec && opc == 1;
+        // opc 11 is unallocated; a general opc 01 is LDPSW as a load
+        // (which has no non-temporal form) and MTE's STGP as a store,
+        // whose registers are a tag source and may overlap.
+        if (opc == 3 || (ldpsw && (!load || type == 0))) {
+            return UNP_NONE;
+        }
+        bool wback = type == 1 || type == 3;
+        bool twice = load && t == t2;
+        bool base = wback && !vec && n != 31 && (t == n || t2 == n);
+        if (!twice && !base) {
+            return UNP_NONE;
+        }
+        char cls = vec ? "sdq"[opc] : (opc != 0 ? 'x' : 'w');
+        unsigned scale = vec ? 4u << opc : (opc == 2 ? 8u : 4u);
+        int64_t imm = ((int64_t)(((op >> 15) & 0x7Fu) ^ 0x40u) - 0x40)
+            * (int64_t)scale;
+        unp_treg(rt, sizeof(rt), cls, t);
+        unp_treg(rt2, sizeof(rt2), cls, t2);
+        unp_addr(addr, sizeof(addr), n, imm, type == 3, type == 1);
+        snprintf(text, tcap, "%s %s, %s, %s",
+            ldpsw ? "ldpsw" : type == 0 ? (load ? "ldnp" : "stnp")
+                                        : (load ? "ldp" : "stp"),
+            rt, rt2, addr);
+        if (twice) {
+            snprintf(why, wcap, "%s is loaded twice", rt);
+            return UNP_LOAD_TWICE;
+        }
+        snprintf(why, wcap, "%s is the written-back base and a "
+            "register %s", rn, load ? "loaded" : "stored");
+        return load ? UNP_LOAD_WB : UNP_STORE_WB;
+    }
+
+    // Exclusives: size 001000 0 L o1 Rs o0 Rt2 Rn Rt. o1 selects the
+    // pair forms, which exist only at the word and doubleword sizes
+    // (the same bits with size 0x are CASP).
+    if ((op & 0x3F800000u) == 0x08000000u) {
+        unsigned size = op >> 30;
+        bool load = (op & 0x00400000u) != 0;
+        bool pair = (op & 0x00200000u) != 0;
+        bool acq = (op & 0x00008000u) != 0;
+        unsigned s = (op >> 16) & 0x1Fu;
+        unsigned t2 = (op >> 10) & 0x1Fu;
+        if (pair && size < 2) {
+            return UNP_NONE;
+        }
+        char cls = size == 3 ? 'x' : 'w';
+        unp_treg(rt, sizeof(rt), cls, t);
+        unp_treg(rt2, sizeof(rt2), cls, t2);
+        unp_treg(rs, sizeof(rs), 'w', s);
+        unp_addr(addr, sizeof(addr), n, 0, false, false);
+        if (load) {
+            // Only the pair can overlap; Rs is all ones in a load.
+            if (!pair || s != 31 || t != t2) {
+                return UNP_NONE;
+            }
+            snprintf(text, tcap, "ld%sxp %s, %s, %s",
+                acq ? "a" : "", rt, rt2, addr);
+            snprintf(why, wcap, "%s is loaded twice", rt);
+            return UNP_LOAD_TWICE;
+        }
+        if (!pair && t2 != 31) {
+            return UNP_NONE;
+        }
+        bool data = s == t || (pair && s == t2);
+        bool base = s == n && n != 31;
+        if (!data && !base) {
+            return UNP_NONE;
+        }
+        if (pair) {
+            snprintf(text, tcap, "st%sxp %s, %s, %s, %s",
+                acq ? "l" : "", rs, rt, rt2, addr);
+        } else {
+            static const char *const sfx[4] = { "b", "h", "", "" };
+            snprintf(text, tcap, "st%sxr%s %s, %s, %s",
+                acq ? "l" : "", sfx[size], rs, rt, addr);
+        }
+        snprintf(why, wcap, "the status register %s is also the %s",
+            rs, data ? "value stored" : "base");
+        return UNP_EXCL_STATUS;
+    }
+    return UNP_NONE;
+}
+
+// True when execution cannot continue from this word into the next:
+// an unconditional branch, a return, or a trap. BL and BLR return.
+static bool unp_ends_flow(uint32_t op)
+{
+    if ((op & 0xFC000000u) == 0x14000000u) {
+        return true;                            // b
+    }
+    if ((op & 0xFE000000u) == 0xD6000000u) {
+        return ((op >> 21) & 7u) != 1u;         // br, ret, eret; not blr
+    }
+    return (op & 0xFFFF0000u) == 0              // udf
+        || (op & 0xFFE0001Fu) == 0xD4200000u    // brk
+        || op == 0xFFFFFFFFu;                   // the driver's mask
+}
+
+// The reach map is what keeps data out. A linear sweep also decodes
+// the literal pools and jump tables that sit between and inside
+// functions, and one word in 32 of the right class has Rt == Rn: a
+// table of code addresses in a JIT's heap decodes as STXP after STXP,
+// because the top of each address is c82.... Nor is it enough that
+// some direct branch targets a word. SpiderMonkey's pool guard is a
+// branch nothing falls into, and it lands on the table behind the
+// pool. So a word counts only when a walk reaches it from somewhere
+// known to be code -- offset 0 of the buffer or a function symbol --
+// by falling through and by following direct branches and calls. An
+// unconditional branch, a return, a trap or a V8 constant pool ends a
+// path. The cost is that code entered only through an indirect
+// branch, a switch's cases among it, is not checked.
+typedef struct {
+    size_t *slots;
+    size_t top, cap;
+} unp_stack;
+
+static void unp_push(unp_stack *st, size_t slot)
+{
+    if (st->top == st->cap) {
+        size_t cap = st->cap != 0 ? 2 * st->cap : 1024;
+        size_t *grown = realloc(st->slots, cap * sizeof(*grown));
+        if (grown == NULL) {
+            return;     // a path not walked is a finding not made
+        }
+        st->slots = grown;
+        st->cap = cap;
+    }
+    st->slots[st->top++] = slot;
+}
+
+static void unp_walk(armlint_state *state, uint64_t base_addr,
+                     const armlint_symbol *symbols, size_t nsymbols)
+{
+    free(state->unp_reach);
+    state->unp_reach = NULL;
+    state->unp_reach_slots = 0;
+    size_t slots = state->buf_len / 4;
+    if (state->buf == NULL || slots == 0) {
+        return;
+    }
+    uint8_t *map = calloc((slots + 7) / 8, 1);
+    if (map == NULL) {
+        return;
+    }
+    unp_stack st = { NULL, 0, 0 };
+    // The entries go on in reverse so that they come off in address
+    // order.
+    for (size_t i = nsymbols; i > 0; i--) {
+        uint64_t vaddr = symbols[i - 1].vaddr;
+        if (vaddr >= base_addr && ((vaddr - base_addr) & 3u) == 0
+                && (vaddr - base_addr) / 4 < slots) {
+            unp_push(&st, (size_t)((vaddr - base_addr) / 4));
+        }
+    }
+    unp_push(&st, 0);
+    while (st.top > 0) {
+        size_t slot = st.slots[--st.top];
+        while (slot < slots && ((map[slot >> 3] >> (slot & 7u)) & 1u) == 0) {
+            size_t off = slot * 4;
+            if (v8pool_skip_bytes(state->features, state->buf + off,
+                    state->buf_len - off) != 0) {
+                break;
+            }
+            map[slot >> 3] |= (uint8_t)(1u << (slot & 7u));
+            uint32_t op = buf_word_at(state->buf, off);
+            // The displacement of a direct branch, in words: B and BL
+            // (imm26), B.cond and CBZ/CBNZ (imm19), TBZ/TBNZ (imm14).
+            int64_t disp = 0;
+            bool branch = true;
+            if ((op & 0x7C000000u) == 0x14000000u) {
+                disp = (int64_t)((op & 0x3FFFFFFu) ^ 0x2000000u) - 0x2000000;
+            } else if ((op & 0xFF000000u) == 0x54000000u
+                    || (op & 0x7E000000u) == 0x34000000u) {
+                disp = (int64_t)(((op >> 5) & 0x7FFFFu) ^ 0x40000u) - 0x40000;
+            } else if ((op & 0x7E000000u) == 0x36000000u) {
+                disp = (int64_t)(((op >> 5) & 0x3FFFu) ^ 0x2000u) - 0x2000;
+            } else {
+                branch = false;
+            }
+            int64_t target = (int64_t)slot + disp;
+            if (branch && target >= 0 && (uint64_t)target < slots) {
+                unp_push(&st, (size_t)target);
+            }
+            if (unp_ends_flow(op)) {
+                break;
+            }
+            slot++;
+        }
+    }
+    free(st.slots);
+    state->unp_reach = map;
+    state->unp_reach_slots = slots;
+}
+
+// Report the word at offset if it is one of the overlaps and the
+// walk reached it. The finding's disassembly is always the
+// classifier's own, so that it reads the same whether or not the
+// decoder in use accepts the word (Capstone 6 decodes some that 5
+// refuses).
+static bool unp_check_word(const armlint_state *state, uint32_t op,
+                           size_t offset, armlint_finding *out)
+{
+    size_t slot = offset / 4u;
+    if (state->unp_reach != NULL
+            && (slot >= state->unp_reach_slots
+                || ((state->unp_reach[slot >> 3] >> (slot & 7u)) & 1u) == 0)) {
+        return false;
+    }
+    char text[ARMLINT_FINDING_LINE_LEN];
+    char why[ARMLINT_FINDING_DETAIL_LEN];
+    unsigned kind = unpredictable_overlap(op, text, sizeof(text),
+        why, sizeof(why));
+    if (kind == UNP_NONE) {
+        return false;
+    }
+    static const char *const names[] = {
+        "",
+        "load with writeback into its own base (UNPREDICTABLE)",
+        "store with writeback of its own base (UNPREDICTABLE)",
+        "load pair into one register twice (UNPREDICTABLE)",
+        "store-exclusive status overlaps an operand (UNPREDICTABLE)",
+    };
+    out->name = names[kind];
+    out->start_offset = offset;
+    out->insn_count = 1;
+    clear_finding_strings(out);
+    snprintf(out->detail, sizeof(out->detail), "%s", why);
+    snprintf(out->lines[0], sizeof(out->lines[0]), "%s", text);
+    return true;
+}
+
+bool check_unpredictable_overlap(armlint_state *state, const cs_insn *insn,
+                                 size_t offset, armlint_finding *out)
+{
+    if (insn->size != 4 || !(state->features & ARMLINT_AUDIT_CORRECTNESS)) {
+        return false;
+    }
+    return unp_check_word(state, insn_word(insn), offset, out);
+}
+
 // Stream the byte buffer one instruction at a time. cs_disasm would
 // require allocating a cs_insn for every instruction up front (5+ GB on
 // a 100 MB text section) and silently stops at the first undecodable
@@ -28319,6 +28706,10 @@ int check_instructions(csh handle, const uint8_t *inst, size_t len,
     const uint8_t *code = inst;
     size_t size = len;
     uint64_t address = base_addr;
+    bool correctness = (features & ARMLINT_AUDIT_CORRECTNESS) != 0;
+    if (correctness) {
+        unp_walk(state, base_addr, symbols, nsymbols);
+    }
 
     while (size >= 4) {
         // A V8 constant pool is data, not a decode failure: step over
@@ -28369,6 +28760,15 @@ int check_instructions(csh handle, const uint8_t *inst, size_t len,
             }
             if (summary != NULL) {
                 summary->skipped += 4;
+            }
+            // The decoder refuses most of the UNPREDICTABLE overlaps,
+            // so the correctness audit reads the word itself. The
+            // word still counts as skipped: nothing else linted it.
+            if (correctness
+                    && unp_check_word(state, buf_word_at(code, 0),
+                        (size_t)(address - base_addr), &finding)) {
+                emit_finding(&sink, &finding);
+                errors++;
             }
             code += 4;
             size -= 4;

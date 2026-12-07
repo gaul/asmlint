@@ -1,0 +1,73 @@
+load with writeback into its own base (UNPREDICTABLE) at offset: 0x0 <_main>: x0 is the written-back base and the register loaded (1 instructions)
+  ldr x0, [x0], #8
+
+load with writeback into its own base (UNPREDICTABLE) at offset: 0x4 <_main+0x4>: x1 is the written-back base and the register loaded (1 instructions)
+  ldr x1, [x1, #8]!
+
+load with writeback into its own base (UNPREDICTABLE) at offset: 0x8 <_main+0x8>: x2 is the written-back base and the register loaded (1 instructions)
+  ldrb w2, [x2], #1
+
+load with writeback into its own base (UNPREDICTABLE) at offset: 0xc <_main+0xc>: x3 is the written-back base and the register loaded (1 instructions)
+  ldrsw x3, [x3, #-4]!
+
+load with writeback into its own base (UNPREDICTABLE) at offset: 0x10 <_main+0x10>: x0 is the written-back base and the register loaded (1 instructions)
+  ldraa x0, [x0, #8]!
+
+load with writeback into its own base (UNPREDICTABLE) at offset: 0x14 <_main+0x14>: x1 is the written-back base and a register loaded (1 instructions)
+  ldp x1, x2, [x1], #0x10
+
+store with writeback of its own base (UNPREDICTABLE) at offset: 0x18 <_main+0x18>: x0 is the written-back base and the register stored (1 instructions)
+  str x0, [x0, #-0x10]!
+
+store with writeback of its own base (UNPREDICTABLE) at offset: 0x1c <_main+0x1c>: x1 is the written-back base and a register stored (1 instructions)
+  stp x1, x2, [x1, #-0x10]!
+
+load pair into one register twice (UNPREDICTABLE) at offset: 0x20 <_main+0x20>: x0 is loaded twice (1 instructions)
+  ldp x0, x0, [x1]
+
+load pair into one register twice (UNPREDICTABLE) at offset: 0x24 <_main+0x24>: x1 is loaded twice (1 instructions)
+  ldp x1, x1, [sp], #0x10
+
+load pair into one register twice (UNPREDICTABLE) at offset: 0x28 <_main+0x28>: q0 is loaded twice (1 instructions)
+  ldp q0, q0, [x1]
+
+load pair into one register twice (UNPREDICTABLE) at offset: 0x2c <_main+0x2c>: x0 is loaded twice (1 instructions)
+  ldpsw x0, x0, [x1]
+
+load pair into one register twice (UNPREDICTABLE) at offset: 0x30 <_main+0x30>: x1 is loaded twice (1 instructions)
+  ldnp x1, x1, [sp]
+
+load pair into one register twice (UNPREDICTABLE) at offset: 0x34 <_main+0x34>: xzr is loaded twice (1 instructions)
+  ldxp xzr, xzr, [x0]
+
+store-exclusive status overlaps an operand (UNPREDICTABLE) at offset: 0x38 <_main+0x38>: the status register w0 is also the value stored (1 instructions)
+  stxr w0, x0, [x1]
+
+store-exclusive status overlaps an operand (UNPREDICTABLE) at offset: 0x3c <_main+0x3c>: the status register w1 is also the base (1 instructions)
+  stxr w1, x0, [x1]
+
+store-exclusive status overlaps an operand (UNPREDICTABLE) at offset: 0x40 <_main+0x40>: the status register w1 is also the base (1 instructions)
+  stlxr w1, w2, [x1]
+
+store-exclusive status overlaps an operand (UNPREDICTABLE) at offset: 0x44 <_main+0x44>: the status register w0 is also the value stored (1 instructions)
+  stxp w0, x0, x2, [x1]
+
+load with writeback into its own base (UNPREDICTABLE) at offset: 0x70 <_second>: x0 is the written-back base and the register loaded (1 instructions)
+  ldr x0, [x0], #8
+
+load with writeback into its own base (UNPREDICTABLE) at offset: 0x7c <_second+0xc>: x0 is the written-back base and the register loaded (1 instructions)
+  ldr x0, [x0], #8
+
+Optimization opportunities by type:
+       8  load with writeback into its own base (UNPREDICTABLE)
+       6  load pair into one register twice (UNPREDICTABLE)
+       4  store-exclusive status overlaps an operand (UNPREDICTABLE)
+       2  store with writeback of its own base (UNPREDICTABLE)
+
+Optimization opportunities by function:
+      18  _main
+       2  _second
+
+68 bytes skipped unlinted (undecodable words, V8 constant pools, relocated words, or bytes outside the function symbols)
+
+20 optimization opportunities in 16 instructions

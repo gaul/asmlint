@@ -4235,7 +4235,7 @@ static const struct option_spec options[] = {
      "cmpbr, sha3 or fp16; v8 and spidermonkey name a JIT dump;\n"
      "aapcs64 says calls and returns follow the standard"},
     {OPT_ENABLE, "-a", "--enable", "AUDIT",
-     "also run the pac, imm or const audit"},
+     "also run the pac, imm, const or correctness audit"},
     {OPT_SLICE, "-s", "--slice", "SLICE",
      "the slice of a universal binary: all, INDEX or NAME"},
     {OPT_LIBPATH, "-L", "--library-path", "DIR",
@@ -4407,8 +4407,9 @@ int main(int argc, char **argv)
             }
             break;
         case OPT_ENABLE:
-            // Enable opt-in audit checks: informational findings
-            // about missing hardening rather than missed folds. The
+            // Enable opt-in audit checks: review items -- missing
+            // hardening, a constant to renumber, an encoding that is
+            // suspected wrong -- rather than missed folds. The
             // PAC audit also arms automatically on arm64e slices
             // (see scan_macho); passing it here forces it on any
             // slice, e.g. a plain arm64 binary built with pac-ret.
@@ -4418,9 +4419,12 @@ int main(int argc, char **argv)
                 g_features |= ARMLINT_AUDIT_IMM;
             } else if (strcmp(value, "const") == 0) {
                 g_features |= ARMLINT_AUDIT_CONST;
+            } else if (strcmp(value, "correctness") == 0) {
+                g_features |= ARMLINT_AUDIT_CORRECTNESS;
             } else {
                 fprintf(stderr, "%s: unknown --enable audit '%s' "
-                    "(known: pac, imm, const)\n", argv[0], value);
+                    "(known: pac, imm, const, correctness)\n",
+                    argv[0], value);
                 return 2;
             }
             break;

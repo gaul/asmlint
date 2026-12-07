@@ -116,6 +116,7 @@ not yet implemented live in [TODO.md](TODO.md).
 | [unsigned LR spill; raw `br`/`blr`; zero-discriminator `braaz`/`blraaz`](analyses.md#pac-hygiene-audit--a-pac-auto-armed-on-arm64e) | audit-only review items (`-a pac`; auto-armed on arm64e) |
 | [`mov` chain + `cmp`/`tst`/`ccmp`/`ldr` whose immediate form the value misses](analyses.md#immediate-misfit-audit--a-imm) | audit-only review items, tallied by value, the constants within one step of an immediate first (`-a imm`) |
 | [`mov` chain + `cmp`/`tst`/`ccmp`/`ldr` whose immediate form the value fits, the register not proven dead](analyses.md#constant-audit--a-const) | audit-only review items, every site tallied by value (`-a const`) |
+| [a load, store or store-exclusive whose register fields overlap: `ldr x0, [x0], #8`, `ldp x1, x1, [sp]`, `stxr w0, x0, [x1]`](analyses.md#unpredictable-register-overlap--a-correctness) | audit-only review items: the encoding is UNPREDICTABLE, and cores differ on it (`-a correctness`) |
 | [`ldxr`/`stxr` fetch-op retry loop](analyses.md#exclusive-monitor-retry-loop-foldable-into-an-lse-atomic-feature-gated--m-lse) | `ldadd`/`ldset`/`ldeor`/`ldclr` (+ `mvn`/`neg`/`mov` pre-op) (`-m lse`) |
 | [`ldxr`/`stxr` exchange retry loop](analyses.md#exclusive-monitor-retry-loop-foldable-into-an-lse-atomic-feature-gated--m-lse) | `swp` (`-m lse`) |
 | [`ldxr` + `cmp` + `b.ne` + `stxr` CAS retry loop](analyses.md#exclusive-monitor-retry-loop-foldable-into-an-lse-atomic-feature-gated--m-lse) | `mov` + `cas` + `cmp` (`-m lse`) |
@@ -169,6 +170,7 @@ described in [modes.md](modes.md):
 | [`-a pac`](modes.md#audits--a---enable) | return addresses spilled unsigned and unauthenticated or zero-discriminator indirect branches |
 | [`-a imm`](modes.md#immediate-misfit-audit--a-imm---enable-imm) | materialized constants that miss their consumer's immediate encoding, by value: the renumbering worklist |
 | [`-a const`](modes.md#constant-audit--a-const---enable-const) | materialized constants their consumer could have taken as an immediate, by value |
+| [`-a correctness`](modes.md#audits--a---enable) | memory accesses the architecture leaves UNPREDICTABLE because two register fields name one register |
 | [`-d`, `--duplicates`](modes.md#duplicate-code--d---duplicates) | functions that copy one another, exactly and up to constants |
 | [`-c`, `--constants`](modes.md#constant-chains--c---constants) | the constants `MOVZ`/`MOVK` chains build, and what they cost |
 
@@ -279,6 +281,7 @@ Mach-O, or universal/fat Mach-O) directly:
 ./armlint -c /bin/ls        # also report the constants MOVZ/MOVK chains build
 ./armlint -a imm /bin/ls    # also audit the constants that miss an immediate
 ./armlint -a const jit.elf  # also audit the constants materialized needlessly
+./armlint -a correctness jit.elf  # also report UNPREDICTABLE encodings
 ./armlint --json /bin/ls    # the findings as a JSON document keyed by address
 ```
 
@@ -324,8 +327,9 @@ call and return, which lets a temporary's death be proved there.
 [Target and input assertions](design.md#target-and-input-assertions--m)
 describes each.
 
-Pass `-a pac`, `-a imm` or `-a const` (`--enable`) for the audits,
-whose findings are review items rather than missed folds; they are
+Pass `-a pac`, `-a imm`, `-a const` or `-a correctness` (`--enable`)
+for the audits, whose findings are review items rather than missed
+folds; they are
 among the modes in the table under
 [Implemented analyses](#implemented-analyses).
 

@@ -21267,6 +21267,223 @@ static void test_const_audit(void)
     assert(f.misfit_value == 0x100u);
 }
 
+// The -a correctness audit (check_unpredictable_overlap): memory
+// accesses that are UNPREDICTABLE because two register fields name
+// one register. Run through check_instructions, which is where the
+// words Capstone refuses are classified and where the reach map is
+// built.
+typedef struct {
+    unsigned count;
+    armlint_finding last;
+} unp_seen;
+
+static void unp_cb(void *ctx, const armlint_finding *f, uint64_t vaddr,
+                   const uint8_t *bytes)
+{
+    (void)vaddr;
+    (void)bytes;
+    unp_seen *seen = ctx;
+    observed(f);
+    if (strstr(f->name, "(UNPREDICTABLE)") != NULL) {
+        seen->count++;
+        seen->last = *f;
+    }
+}
+
+static unsigned unp_scan(const uint8_t *code, size_t code_size,
+                         unsigned features, const armlint_symbol *symbols,
+                         size_t nsymbols, unp_seen *seen)
+{
+    memset(seen, 0, sizeof(*seen));
+    check_instructions(g_handle, code, code_size, 0, false, NULL, features,
+                       symbols, nsymbols, unp_cb, seen);
+    return seen->count;
+}
+
+static void test_unpredictable_overlap(void)
+{
+    static const char *const kLoadWb =
+        "load with writeback into its own base (UNPREDICTABLE)";
+    static const char *const kStoreWb =
+        "store with writeback of its own base (UNPREDICTABLE)";
+    static const char *const kTwice =
+        "load pair into one register twice (UNPREDICTABLE)";
+    static const char *const kStatus =
+        "store-exclusive status overlaps an operand (UNPREDICTABLE)";
+    static const struct {
+        uint32_t word;
+        const char *const *name;
+        const char *line;
+        const char *detail;
+    } hits[] = {
+        { 0xf8408400u, &kLoadWb, "ldr x0, [x0], #8",
+          "x0 is the written-back base and the register loaded" },
+        { 0xf8408c21u, &kLoadWb, "ldr x1, [x1, #8]!",
+          "x1 is the written-back base and the register loaded" },
+        { 0x38401442u, &kLoadWb, "ldrb w2, [x2], #1",
+          "x2 is the written-back base and the register loaded" },
+        { 0x785fec63u, &kLoadWb, "ldrh w3, [x3, #-2]!",
+          "x3 is the written-back base and the register loaded" },
+        { 0x38c01484u, &kLoadWb, "ldrsb w4, [x4], #1",
+          "x4 is the written-back base and the register loaded" },
+        { 0x788024a5u, &kLoadWb, "ldrsh x5, [x5], #2",
+          "x5 is the written-back base and the register loaded" },
+        { 0xb89fcc63u, &kLoadWb, "ldrsw x3, [x3, #-4]!",
+          "x3 is the written-back base and the register loaded" },
+        { 0xb8410421u, &kLoadWb, "ldr w1, [x1], #0x10",
+          "x1 is the written-back base and the register loaded" },
+        { 0xf8201c00u, &kLoadWb, "ldraa x0, [x0, #8]!",
+          "x0 is the written-back base and the register loaded" },
+        { 0xf8e00c21u, &kLoadWb, "ldrab x1, [x1, #-0x1000]!",
+          "x1 is the written-back base and the register loaded" },
+        { 0xa8c10821u, &kLoadWb, "ldp x1, x2, [x1], #0x10",
+          "x1 is the written-back base and a register loaded" },
+        { 0xa8c10420u, &kLoadWb, "ldp x0, x1, [x1], #0x10",
+          "x1 is the written-back base and a register loaded" },
+        { 0x69ff0841u, &kLoadWb, "ldpsw x1, x2, [x2, #-8]!",
+          "x2 is the written-back base and a register loaded" },
+        { 0xf81f0c00u, &kStoreWb, "str x0, [x0, #-0x10]!",
+          "x0 is the written-back base and the register stored" },
+        { 0x38001421u, &kStoreWb, "strb w1, [x1], #1",
+          "x1 is the written-back base and the register stored" },
+        { 0xa9bf0821u, &kStoreWb, "stp x1, x2, [x1, #-0x10]!",
+          "x1 is the written-back base and a register stored" },
+        { 0x28810841u, &kStoreWb, "stp w1, w2, [x2], #8",
+          "x2 is the written-back base and a register stored" },
+        { 0xa9400020u, &kTwice, "ldp x0, x0, [x1]", "x0 is loaded twice" },
+        { 0xa8c107e1u, &kTwice, "ldp x1, x1, [sp], #0x10",
+          "x1 is loaded twice" },
+        { 0x29410c63u, &kTwice, "ldp w3, w3, [x3, #8]",
+          "w3 is loaded twice" },
+        { 0xad400020u, &kTwice, "ldp q0, q0, [x1]", "q0 is loaded twice" },
+        { 0x6d7f07e1u, &kTwice, "ldp d1, d1, [sp, #-0x10]",
+          "d1 is loaded twice" },
+        { 0x69400020u, &kTwice, "ldpsw x0, x0, [x1]", "x0 is loaded twice" },
+        { 0xa84007e1u, &kTwice, "ldnp x1, x1, [sp]", "x1 is loaded twice" },
+        { 0xc87f7c1fu, &kTwice, "ldxp xzr, xzr, [x0]",
+          "xzr is loaded twice" },
+        { 0x887f8822u, &kTwice, "ldaxp w2, w2, [x1]", "w2 is loaded twice" },
+        { 0xc8007c20u, &kStatus, "stxr w0, x0, [x1]",
+          "the status register w0 is also the value stored" },
+        { 0xc8017c20u, &kStatus, "stxr w1, x0, [x1]",
+          "the status register w1 is also the base" },
+        { 0x8801fc22u, &kStatus, "stlxr w1, w2, [x1]",
+          "the status register w1 is also the base" },
+        { 0x08027c22u, &kStatus, "stxrb w2, w2, [x1]",
+          "the status register w2 is also the value stored" },
+        { 0xc8200820u, &kStatus, "stxp w0, x0, x2, [x1]",
+          "the status register w0 is also the value stored" },
+        { 0x88228820u, &kStatus, "stlxp w2, w0, w2, [x1]",
+          "the status register w2 is also the value stored" },
+    };
+    uint8_t code[16];
+    unp_seen seen;
+    for (size_t i = 0; i < sizeof(hits) / sizeof(hits[0]); i++) {
+        write_le32(&code[0], hits[i].word);
+        if (unp_scan(code, 4, ARMLINT_AUDIT_CORRECTNESS, NULL, 0, &seen) != 1
+                || strcmp(seen.last.name, *hits[i].name) != 0
+                || strcmp(seen.last.lines[0], hits[i].line) != 0
+                || strcmp(seen.last.detail, hits[i].detail) != 0) {
+            fprintf(stderr, "0x%08x: %u finding(s), %s: %s (%s)\n",
+                hits[i].word, seen.count,
+                seen.count != 0 ? seen.last.name : "",
+                seen.last.lines[0], seen.last.detail);
+            abort();
+        }
+        assert(seen.last.start_offset == 0 && seen.last.insn_count == 1
+            && seen.last.nedits == 0);
+        // Silent without the audit bit.
+        assert(unp_scan(code, 4, 0, NULL, 0, &seen) == 0);
+    }
+
+    static const uint32_t clean[] = {
+        0xf8408420u,    // ldr x0, [x1], #8
+        0xf84107ffu,    // ldr xzr, [sp], #16: register 31 two ways
+        0xf9400000u,    // ldr x0, [x0]: no writeback
+        0xfc408400u,    // ldr d0, [x0], #8: a vector transfer
+        0xf8200400u,    // ldraa x0, [x0]: no writeback
+        0xa9bf03e0u,    // stp x0, x0, [sp, #-16]!: a store pair may
+        0xa9400400u,    // ldp x0, x1, [x0]: no writeback
+        0xa8c17fe0u,    // ldp x0, xzr, [sp], #16
+        0x6cc10400u,    // ldp d0, d1, [x0], #16: vectors, base x0
+        0xc8007fe1u,    // stxr w0, x1, [sp]: status 0, base 31 is SP
+        0xc8200441u,    // stxp w0, x1, x1, [x2]
+        0xc85f7c00u,    // ldxr x0, [x0]
+        0x08207c00u,    // casp w0, w1, w0, w1, [x0]
+        0x68800000u,    // stgp x0, x0, [x0], #0: MTE, tags may overlap
+    };
+    for (size_t i = 0; i < sizeof(clean) / sizeof(clean[0]); i++) {
+        write_le32(&code[0], clean[i]);
+        if (unp_scan(code, 4, ARMLINT_AUDIT_CORRECTNESS, NULL, 0, &seen)
+                != 0) {
+            fprintf(stderr, "0x%08x: %s\n", clean[i], seen.last.lines[0]);
+            abort();
+        }
+    }
+
+    // The registry entry alone sees the forms Capstone decodes.
+    write_le32(&code[0], 0xf81f0c00u);
+    assert(run_named_features_check(code, 4, ARMLINT_AUDIT_CORRECTNESS,
+                                    kStoreWb) == 1);
+    assert(run_named_features_check(code, 4, 0, kStoreWb) == 0);
+
+    // Reach. Nothing falls through a return, an unconditional branch
+    // or a trap, so the word behind one is data until something says
+    // otherwise.
+    static const uint32_t enders[] = {
+        0xd65f03c0u,    // ret
+        0xd61f0200u,    // br x16
+        0xd4200000u,    // brk #0
+        0x00000000u,    // udf #0
+    };
+    for (size_t i = 0; i < sizeof(enders) / sizeof(enders[0]); i++) {
+        write_le32(&code[0], enders[i]);
+        write_le32(&code[4], 0xf8408400u);
+        assert(unp_scan(code, 8, ARMLINT_AUDIT_CORRECTNESS, NULL, 0, &seen)
+            == 0);
+    }
+    // A call returns, and a conditional branch falls through.
+    static const uint32_t passers[] = {
+        0xd63f0200u,    // blr x16
+        0x94000010u,    // bl +0x40
+        0xb4000040u,    // cbz x0, +8
+        0xd503201fu,    // nop
+    };
+    for (size_t i = 0; i < sizeof(passers) / sizeof(passers[0]); i++) {
+        write_le32(&code[0], passers[i]);
+        write_le32(&code[4], 0xf8408400u);
+        assert(unp_scan(code, 8, ARMLINT_AUDIT_CORRECTNESS, NULL, 0, &seen)
+            == 1);
+        assert(seen.last.start_offset == 4);
+    }
+    // b +8 skips one word and reaches the next.
+    write_le32(&code[0], 0x14000002u);
+    write_le32(&code[4], 0xf8408400u);
+    write_le32(&code[8], 0xf8408400u);
+    assert(unp_scan(code, 12, ARMLINT_AUDIT_CORRECTNESS, NULL, 0, &seen) == 1);
+    assert(seen.last.start_offset == 8);
+    // A branch nothing reaches reaches nothing: ret ; b +8 ; x ; x.
+    write_le32(&code[0], 0xd65f03c0u);
+    write_le32(&code[4], 0x14000002u);
+    write_le32(&code[8], 0xf8408400u);
+    write_le32(&code[12], 0xf8408400u);
+    assert(unp_scan(code, 16, ARMLINT_AUDIT_CORRECTNESS, NULL, 0, &seen) == 0);
+    // A backward branch: b +12 ; x ; ret ; b -8.
+    write_le32(&code[0], 0x14000003u);
+    write_le32(&code[4], 0xf8408400u);
+    write_le32(&code[8], 0xd65f03c0u);
+    write_le32(&code[12], 0x17fffffeu);
+    assert(unp_scan(code, 16, ARMLINT_AUDIT_CORRECTNESS, NULL, 0, &seen) == 1);
+    assert(seen.last.start_offset == 4);
+    // A function symbol starts a path: ret ; x ; f: x.
+    write_le32(&code[0], 0xd65f03c0u);
+    write_le32(&code[4], 0xf8408400u);
+    write_le32(&code[8], 0xf8408400u);
+    const armlint_symbol sym = { 8, "f", 0 };
+    assert(unp_scan(code, 12, ARMLINT_AUDIT_CORRECTNESS, &sym, 1, &seen) == 1);
+    assert(seen.last.start_offset == 8);
+}
+
 static void test_pac_zero_disc(void)
 {
     uint8_t code[16];
@@ -24113,8 +24330,9 @@ static void test_finding_callback(void)
 }
 
 // The findings whose advice is not one concrete rewrite, and so carry
-// no edits: the audits that name a missing immediate form or a missing
-// signature rather than an instruction to put in its place.
+// no edits: the audits that name a missing immediate form, a missing
+// signature or a register that must be some other register, rather
+// than an instruction to put in its place.
 static const char *const kNoRewrite[] = {
     "LR spill without PACIASP/PACIBSP (PAC audit)",
     "unauthenticated BR/BLR (PAC audit)",
@@ -24125,6 +24343,10 @@ static const char *const kNoRewrite[] = {
     "MOV + CCMP/CCMN: constant is outside imm5 (imm audit)",
     "MOV + register-offset LDR/STR: constant has no immediate-offset form "
     "(imm audit)",
+    "load with writeback into its own base (UNPREDICTABLE)",
+    "store with writeback of its own base (UNPREDICTABLE)",
+    "load pair into one register twice (UNPREDICTABLE)",
+    "store-exclusive status overlaps an operand (UNPREDICTABLE)",
     NULL,
 };
 
@@ -24309,6 +24531,7 @@ int main(void)
     test_pac_zero_disc();
     test_imm_audit();
     test_const_audit();
+    test_unpredictable_overlap();
     test_br_x30();
     test_branch_to_next();
     test_lse_rmw();

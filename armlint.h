@@ -231,6 +231,12 @@ void armlint_state_reset(armlint_state *state);
 // a compiler that materializes what it could have encoded shows up
 // as its constants. See check_const_audit.
 #define ARMLINT_AUDIT_CONST (1u << 18)
+// Correctness audit (-a correctness): findings that say the code is
+// suspected wrong rather than longer or slower than it need be. So
+// far that is one check, the memory accesses the architecture leaves
+// UNPREDICTABLE because two register fields overlap. See
+// check_unpredictable_overlap.
+#define ARMLINT_AUDIT_CORRECTNESS (1u << 19)
 
 // Enable ISA-extension-gated checks (a bitmask of ARMLINT_FEATURE_*).
 void armlint_state_set_features(armlint_state *state, unsigned features);
@@ -937,6 +943,41 @@ bool check_imm_misfit_audit(armlint_state *state, const cs_insn *insn,
 // audit)" and its three siblings.
 bool check_const_audit(armlint_state *state, const cs_insn *insn,
                        size_t offset, armlint_finding *out);
+
+// Correctness audit (opt-in, ARMLINT_AUDIT_CORRECTNESS / -a
+// correctness): a memory access the architecture leaves UNPREDICTABLE
+// or CONSTRAINED UNPREDICTABLE because two of its register fields
+// name the same register:
+//   * a load or store with writeback (pre- or post-indexed LDR/STR of
+//     any size, LDRAA/LDRAB, LDP/LDPSW/STP) whose base is also a
+//     general register it transfers, the base not being SP;
+//   * LDP, LDPSW, LDNP, LDXP or LDAXP, general or vector, loading both
+//     halves into one register;
+//   * STXR/STLXR/STXP/STLXP of any size whose status register is also
+//     a value stored or, not being SP, the base.
+// A core may execute these as a NOP, as UNDEFINED, or with an UNKNOWN
+// value in the register or in memory. Assemblers refuse most of them
+// (clang's lets the same-register LDP with writeback, LDNP and LDXP
+// through), so a finding points at a code generator that assembles
+// for itself. It is a review item with no rewrite: the fix is a
+// different register, and only the generator knows which.
+//
+// The registry entry sees the forms Capstone decodes (under Capstone
+// 5, the stores and store-exclusives); check_instructions classifies
+// the words it refuses by hand, so the load forms are found only
+// through that entry point. check_instructions also walks the buffer
+// first, from offset 0 and from each function symbol, along
+// fall-through and direct branches, and a word the walk does not
+// reach is not reported: that keeps the data in a text section from
+// matching, at the cost of code entered only through an indirect
+// branch. A caller that drives the registry itself has no such map
+// and gets every match. Reported as "load
+// with writeback into its own base (UNPREDICTABLE)", "store with
+// writeback of its own base (UNPREDICTABLE)", "load pair into one
+// register twice (UNPREDICTABLE)" and "store-exclusive status
+// overlaps an operand (UNPREDICTABLE)".
+bool check_unpredictable_overlap(armlint_state *state, const cs_insn *insn,
+                                 size_t offset, armlint_finding *out);
 
 // Detect a producer that provably zeros bits 63..P of its destination,
 // followed -- directly or after instructions that leave the register

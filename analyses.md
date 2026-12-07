@@ -4763,6 +4763,100 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   lsl #2`, `ldr w0, [x1, w2, uxtw #2]`) is outside all four classes,
   as it is for the folds.
 
+## UNPREDICTABLE register overlap (`-a correctness`)
+
+*Correctness audit: reported only under `-a correctness`.*
+
+* A memory access whose behaviour the architecture does not define
+  because two of its register fields name one register. Every other
+  finding says the code is longer or slower than it need be; this one
+  says it is suspected wrong. Four names, one per family:
+  * "load with writeback into its own base (UNPREDICTABLE)": `ldr x0,
+    [x0], #8`, `ldr x1, [x1, #8]!`, and the same for `ldrb`, `ldrh`,
+    `ldrsb`, `ldrsh`, `ldrsw`, `ldraa`/`ldrab` with writeback, and an
+    `ldp`/`ldpsw` with writeback whose base is either register loaded.
+  * "store with writeback of its own base (UNPREDICTABLE)": `str x0,
+    [x0, #-16]!`, `stp x1, x2, [x1, #-16]!`.
+  * "load pair into one register twice (UNPREDICTABLE)": `ldp x0, x0,
+    [x1]` in any addressing mode, general or vector, and `ldpsw`,
+    `ldnp`, `ldxp` and `ldaxp` likewise.
+  * "store-exclusive status overlaps an operand (UNPREDICTABLE)":
+    `stxr w0, x0, [x1]` (the status lands on the value stored) and
+    `stxr w1, x0, [x1]` (on the base), for `stlxr`, the byte and
+    halfword forms and `stxp`/`stlxp` too.
+
+  A base of SP never overlaps: register 31 is SP as a base and the
+  zero register as a transfer. A store pair may name one register
+  twice, and so may MTE's `stgp`.
+* The architecture lets a core run these as a NOP, as UNDEFINED, or
+  with an UNKNOWN value in the register or in memory, and cores do
+  choose differently. Each form run on two of them (2026-12-06):
+
+  | Form | Apple M4 | Cortex-A76 (Raspberry Pi 5) |
+  |---|---|---|
+  | `ldr x0, [x0], #8`, `ldr x1, [x1, #8]!` | undefined-instruction trap | loads; the writeback is dropped |
+  | `ldp x1, x2, [x1], #16`, `ldp x0, x1, [x1], #16` | trap | loads both; the writeback is dropped |
+  | `str x0, [x0, #-16]!`, `stp x1, x2, [x1, #-16]!` | trap | stores the old base, then writes back |
+  | `ldp x0, x0, [x1]`, `ldp q0, q0, [x1]`, `ldxp x2, x2, [x1]` | trap | trap |
+  | `stxr w0, x0, [x1]` | stores the old `x0`; `w0` becomes the status | the same |
+  | `stxr w1, x0, [x1]` | stores through the old `x1`; `w1` becomes the status | the same |
+
+  So code with a writeback overlap in it can pass every test on a
+  Cortex-A76 and die of `SIGILL` on an Apple core.
+* It is a review item with no rewrite. The fix is a different
+  register, and only the code generator knows which. Assemblers refuse
+  most of these, which is why a finding points at a generator that
+  encodes for itself, a JIT or a `.inst`. clang's assembler does let
+  three through: `ldp x1, x1, [sp], #16` (the same-register pair is
+  checked only without writeback), `ldnp x1, x1, [sp]` and `ldxp x1,
+  x1, [x0]`.
+* The check reads the word, not the decoder's view of it. Capstone 5
+  refuses the load forms above, so the linear sweep steps over them
+  as data and no ordinary check could see one; `check_instructions`
+  classifies the words Capstone refuses by hand, and a finding's
+  disassembly is always the check's own. A reported word the decoder refused
+  still counts among the bytes skipped, since nothing else linted it.
+* A word is reported only where a walk reaches it from somewhere known
+  to be code: offset 0 of the section or a function symbol, then by
+  falling through and by following direct branches and calls. An
+  unconditional branch, a return, `brk`, `udf` or a V8 constant pool
+  ends a path. This is what keeps data out. The sweep also decodes the
+  literal pools and jump tables in the text, and one word in 32 of the
+  right class has Rt == Rn: a JIT's table of code addresses decodes as
+  `stxp` after `stxp`, because the low word of each address begins
+  `c82`. Without the walk the JetStream 3 and Octane dumps below gave
+  1,217 findings. Requiring only that some direct branch target the
+  word left 37, and the two disassembled were such tables: a
+  SpiderMonkey pool guard is a branch nothing falls into, and it lands
+  on the jump table behind the pool. With the walk there are none.
+
+  The cost is that code entered only through an indirect branch is not
+  checked, a switch's cases among it. The share of words the walk
+  reaches, measured on 2026-12-06:
+
+  | Corpus | Instructions | Reached | Findings |
+  |---|---|---|---|
+  | 3,952 ELF files from Debian 13 on a Raspberry Pi 5 (`/usr/bin`, `/usr/libexec`, `/usr/lib/aarch64-linux-gnu`) | 219.2M | 90.7% | 0 |
+  | Firefox `libxul.so` | 28.6M | 91.1% | 0 |
+  | `librustc_driver` (Mach-O) | 26.0M | 85.8% | 0 |
+  | Xcode `clang` (Mach-O) | 14.2M | 90.9% | 0 |
+  | `go` (Mach-O) | 1.6M | 95.1% | 0 |
+  | SpiderMonkey, JetStream 3: Baseline | 34.1M | 94.3% | 0 |
+  | SpiderMonkey, JetStream 3: Ion | 16.0M | 75.1% | 0 |
+  | SpiderMonkey, JetStream 3: Wasm | 31.7M | 6.7% | 0 |
+  | SpiderMonkey, JetStream 3: RegExp | 0.9M | 86.7% | 0 |
+  | V8 JIT dump | 12.9M | 89.6% | 0 |
+
+  The WebAssembly row is close to unchecked: a module is one symbol,
+  and the walk gets little further than its entry. No corpus has a
+  finding, and `libxul.so`, `librustc_driver`, `clang` and `go` have
+  none without the walk either. So what the table shows is that these
+  compilers and JITs do not emit the overlaps, and that the check is
+  silent on 385M instructions of code that is right.
+* Not covered: the overlaps of the memory-copy instructions (`cpy*`,
+  `set*`), of `ldiapp`/`stilp`, and SVE's `movprfx` pairing rules,
+  which are UNPREDICTABLE in the same sense.
+
 ## exclusive-monitor retry loop foldable into an LSE atomic (feature-gated: `-m lse`)
 
 * The Armv8.0 atomic read-modify-write is a retry loop around the
