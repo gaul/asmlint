@@ -22057,6 +22057,61 @@ static void test_frame_consistency(void)
     assert(strcmp(seen.last.name, kFrmReg) == 0);
     assert(strstr(seen.last.detail, "writes x29") != NULL);
 
+    // d8, the half of v8 a callee keeps: push32 ; stp d8, d9, [sp,
+    // #16] ; fmov d8, d0 ; cbz +16 ; ldp d8, d9, [sp, #16] ; pop32 ;
+    // ret ; pop32 ; ret.
+    {
+        enum {
+            SAVE_D = 0x6d0127e8, LOAD_D = 0x6d4127e8,
+            SET_D8 = 0x1e604008,    // fmov d8, d0
+        };
+        assert(FRM(P, 0, PUSH32, SAVE_D, SET_D8, CBZ4, LOAD_D, POP32, RET,
+                   POP32, RET) == 1);
+        assert(strcmp(seen.last.name, kFrmReg) == 0);
+        assert(seen.last.start_offset == 32);
+        assert(strcmp(seen.last.detail,
+            "every path here from the entry at 0x0 writes v8 and none "
+            "reloads d8, the half a callee keeps") == 0);
+        assert(FRM(C, 0, PUSH32, SAVE_D, SET_D8, CBZ4, LOAD_D, POP32, RET,
+                   POP32, RET) == 0);
+        // Restored on both paths.
+        assert(FRM(P, 0, PUSH32, SAVE_D, SET_D8, CBZ4, LOAD_D, POP32, RET,
+                   LOAD_D, POP32, RET) == 0);
+        // Never saved: perhaps a fragment of a function that did.
+        assert(FRM(P, 0, PUSH32, SET_D8, CBZ2, NOP, POP32, RET) == 0);
+        // Saved singly and by a structure store through a pointer,
+        // as hand-written code does: str d8, [sp, #16], and st1
+        // {v8.8b-v11.8b}, [x9], #32.
+        assert(FRM(P, 0, PUSH32, 0xfd000be8u, SET_D8, CBZ2, NOP, POP32,
+                   RET) == 1);
+        assert(FRM(P, 0, PUSH32, 0xfd000be8u, SET_D8, CBZ2, NOP,
+                   0xfd400be8u, POP32, RET) == 0);
+        assert(FRM(P, 0, PUSH32, 0x0c9f2128u, SET_D8, CBZ2, NOP, POP32,
+                   RET) == 1);
+        // v9 through the same store: fmov d9, d0.
+        assert(FRM(P, 0, PUSH32, 0x0c9f2128u, 0x1e604009u, CBZ2, NOP, POP32,
+                   RET) == 1);
+        assert(strstr(seen.last.detail, "writes v9") != NULL);
+        // A vector write counts: movi v8.16b, #0.
+        assert(FRM(P, 0, PUSH32, SAVE_D, 0x4f00e408u, CBZ2, NOP, POP32,
+                   RET) == 1);
+        // What has 8 in the destination field and writes no vector
+        // register does not: fcmp d0, #0.0 keeps opcode bits there,
+        // and fcvtzs x8, d0 writes x8.
+        assert(FRM(P, 0, PUSH32, SAVE_D, 0x1e602008u, CBZ2, NOP, POP32,
+                   RET) == 0);
+        assert(FRM(P, 0, PUSH32, SAVE_D, 0x9e780008u, CBZ2, NOP, POP32,
+                   RET) == 0);
+        // v16..v31 and v0..v7 are the caller's to lose: fmov d16, d0.
+        assert(FRM(P, 0, PUSH32, SAVE_D, 0x1e604010u, CBZ2, NOP, POP32,
+                   RET) == 0);
+        // A fragment that restores for its caller: f is push32 ; stp
+        // d ; fmov ; cbz ; mov ; bl +12 ; ret, the callee at 28 ldp
+        // d8, d9, [sp, #16] ; add sp, sp, #32 ; ret.
+        assert(FRM(P, 28, PUSH32, SAVE_D, SET_D8, CBZ2, MOV1, 0x94000002u,
+                   RET, LOAD_D, 0x910083ffu, RET) == 0);
+    }
+
     // Signed, and one return skips the authentication.
     assert(FRM(C, 0, PACIASP, PUSH16, CBZ4, POP16, AUTIASP, RET, POP16,
                RET) == 1);

@@ -5055,7 +5055,9 @@ pointer and register findings also need `-m aapcs64`.*
     its value at entry.
   * "callee-saved register not restored before return (-m aapcs64)":
     x19-x29 stored to the stack, then written, and not loaded again on
-    any path to the return.
+    any path to the return. The same for d8-d15, the halves of v8-v15
+    a callee keeps: `stp d8, d9, [sp, #16] ; fmov d8, d0` and a return
+    with no `ldp d8, d9` before it.
   * "return through a signed return address that was not
     authenticated": `paciasp` and then a plain `ret` with no `autiasp`,
     `retaa` or `xpaclri` on the way (the B-key and zero-modifier forms
@@ -5087,7 +5089,12 @@ pointer and register findings also need `-m aapcs64`.*
   a function that did save it, so that is not reported; neither is a
   write on some paths only. Any load into the register counts as its
   restore, wherever from, which is what `longjmp` and context switches
-  need.
+  need. A write to v8-v15 is a SIMD&FP data-processing instruction
+  that names the register as its destination and that the decoder
+  agrees writes it (`fcmp d0, #0.0` has 8 in those bits and
+  `fcvtzs x8, d0` writes x8), or a literal load; a save is a store
+  through sp or x29, or a structure store (`st1`) through any pointer,
+  which is how hand-written code saves them.
 * Three things stand in for what a stripped binary does not say:
   * *Calls that do not return.* The function after `bl abort` often
     has no symbol, and reads as the caller returning with its frame
@@ -5116,7 +5123,7 @@ pointer and register findings also need `-m aapcs64`.*
   is never reported, nor anything in a function with no branch.
   `mov x29, #0` in `_start` and the like need no rule of their own,
   since nothing saved x29 first.
-* Not checked: d8-d15; x18; a tail call (`b`) made with the frame
+* Not checked: x18; a tail call (`b`) made with the frame
   still built; code reached only through an indirect branch, a
   switch's cases among it; and, in an object file, any function that
   begins with a relocated instruction, where the walk stops.
@@ -5147,7 +5154,9 @@ pointer and register findings also need `-m aapcs64`.*
 
   The stack, register and return-address findings are silent on all
   of it, so what they find is shown by the unit tests and the
-  `frame_consistency` fixture, not by a corpus.
+  `frame_consistency` fixture, not by a corpus. For d8-d15 that
+  silence covers 31,976 judged returns in the Debian corpus, and
+  19,678 in the Mach-O one, of functions that saved one.
 * No rewrite: the fix is in the prologue or epilogue that does not
   match.
 

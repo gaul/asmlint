@@ -1065,8 +1065,8 @@ bool check_exclusive_pair(armlint_state *state, const cs_insn *insn,
 // "return with the stack pointer not restored (-m aapcs64)" and
 // "callee-saved register not restored before return (-m aapcs64)":
 // at a RET, sp is not where the function's entry found it, or one of
-// x19..x29 was stored to the stack, then written, and not loaded
-// again on any path here. "return through a signed return address
+// x19..x29 or d8..d15 was stored to the stack, then written, and not
+// loaded again on any path here. "return through a signed return address
 // that was not authenticated": PACIASP (or the B-key, zero-modifier
 // or PACIA x30, sp forms) and a plain RET with no authentication or
 // strip between. "return address authenticated at another stack

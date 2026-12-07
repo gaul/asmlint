@@ -29345,6 +29345,7 @@ enum { FRM_PAC_NONE, FRM_PAC_SIGNED, FRM_PAC_UNK };
 enum {
     FRM_HIT_PAC = 1, FRM_HIT_PAC_SP, FRM_HIT_SP, FRM_HIT_REG,
     FRM_HIT_CFA, FRM_HIT_RA, FRM_HIT_RA_STATE, FRM_HIT_REG_SLOT,
+    FRM_HIT_VREG,
 };
 
 // sp and fp are the stack pointer and x29 less the stack pointer's
@@ -29369,6 +29370,9 @@ typedef struct {
     int32_t slot[11], slot2[11];
     uint16_t reloaded;
     uint16_t saved, dirty;
+    // saved and dirty again for d8..d15, the halves of v8..v15 a
+    // callee keeps: bit v - 8.
+    uint8_t vsaved, vdirty;
     uint8_t pac;
     uint8_t pushed;
     uint8_t raw;
@@ -29518,6 +29522,42 @@ static bool frm_writes_sp(uint32_t op)
         return true;
     }
     return (op & 0xBE800000u) == 0x0C800000u && ((op >> 5) & 0x1Fu) == 31u;
+}
+
+// A load or store of SIMD&FP registers: *regs is a mask of the ones
+// transferred and *load says which way. Pairs, single registers in
+// every addressing mode, and the structure forms (ld1/st1 and their
+// kin, whose registers follow one another). The literal load is not
+// here: it brings a constant, not a saved value.
+static bool frm_vreg_access(uint32_t op, uint32_t *regs, bool *load)
+{
+    unsigned rt = op & 0x1Fu;
+    *load = ((op >> 22) & 1u) != 0;
+    if ((op & 0x3E000000u) == 0x2C000000u) {
+        *regs = (1u << rt) | (1u << ((op >> 10) & 0x1Fu));
+        return true;
+    }
+    if ((op & 0x3F000000u) == 0x3D000000u
+            || (op & 0x3F000000u) == 0x3C000000u) {
+        *regs = 1u << rt;
+        return true;
+    }
+    if ((op & 0xBF200000u) == 0x0C000000u) {
+        static const uint8_t count[16] = {
+            4, 0, 4, 0, 3, 0, 3, 1, 2, 0, 2, 0, 0, 0, 0, 0,
+        };
+        unsigned n = count[(op >> 12) & 0xFu];
+        *regs = 0;
+        for (unsigned k = 0; k < n; k++) {
+            *regs |= 1u << ((rt + k) & 31u);
+        }
+        return n != 0;
+    }
+    if ((op & 0xBF000000u) == 0x0D000000u && *load) {
+        *regs = 1u << rt;               // one lane, or replicated
+        return true;
+    }
+    return false;
 }
 
 // A store of one or two 64-bit general registers: stp/stnp x, x or
@@ -29677,6 +29717,34 @@ static void frm_step(const cs_insn *insn, uint32_t op, frm_fact *f)
             f->dirty |= (uint16_t)(1u << (r - 19));
         }
     }
+
+    // d8..d15. A store through sp or x29 (or a structure store
+    // through anything, as hand-written code does with a moving
+    // pointer) saves one that is still the caller's; a load restores;
+    // a SIMD&FP data-processing word whose destination field names it
+    // and which the decoder agrees writes it, or a literal load,
+    // dirties. FCMP and FCCMP keep flag bits in that field.
+    uint32_t vregs;
+    bool vload;
+    if (frm_vreg_access(op, &vregs, &vload)) {
+        uint8_t m = (uint8_t)((vregs >> 8) & 0xFFu);
+        if (vload) {
+            f->vdirty &= (uint8_t)~m;
+        } else if (rn == 31u || rn == 29u
+                || (op & 0xBF200000u) == 0x0C000000u) {
+            f->vsaved |= (uint8_t)(m & ~f->vdirty);
+        }
+    } else if (rd >= 8u && rd <= 15u) {
+        bool literal = (op & 0x3F000000u) == 0x1C000000u;
+        bool reads = false, writes = false;
+        if ((cls & 7u) == 7u && (op & 0x5F203C00u) != 0x1E202000u
+                && (op & 0x5F200C00u) != 0x1E200400u) {
+            insn_vreg_access(insn, (int)rd, &reads, &writes);
+        }
+        if (literal || writes) {
+            f->vdirty |= (uint8_t)(1u << (rd - 8));
+        }
+    }
 }
 
 // Meet `in` into the fact held for a slot; true when that changed it.
@@ -29708,6 +29776,8 @@ static bool frm_meet(frm_fact *held, const frm_fact *in)
     held->reloaded |= in->reloaded;
     held->dirty &= in->dirty;
     held->saved &= in->saved;
+    held->vdirty &= in->vdirty;
+    held->vsaved &= in->vsaved;
     held->pushed &= in->pushed;
     held->raw |= in->raw;
     if (held->pac != in->pac) {
@@ -29793,6 +29863,7 @@ typedef struct {
     int32_t net;
     uint32_t stored, touched;
     bool pac;
+    uint32_t vstored, vtouched;
 } frm_effect;
 
 // Walk the straight line from `callee` into `e`; false when it is not
@@ -29832,12 +29903,13 @@ static bool frm_fragment(const armlint_state *state, size_t callee,
         bool with_sp;
         size_t target;
         if ((op & 0xFC000000u) == 0x94000000u) {
-            frm_effect inner = { 0, 0, 0, false };
+            frm_effect inner = { 0, 0, 0, false, 0, 0 };
             if (depth < 3 && frm_branch(op, callee + i, slots, &target)
                     && frm_fragment(state, target, depth + 1, &inner)) {
                 e->net = e->net == FRM_UNK || inner.net == FRM_UNK
                     ? FRM_UNK : e->net + inner.net;
                 e->touched |= inner.touched & ~e->stored;
+                e->vtouched |= inner.vtouched & ~e->vstored;
                 e->pac |= inner.pac;
             }
             continue;
@@ -29868,13 +29940,26 @@ static bool frm_fragment(const armlint_state *state, size_t callee,
         } else if ((cls & 0xEu) == 0x8u || (cls & 7u) == 5u
                 || (cls & 7u) == 7u) {
             e->touched |= (1u << rd) & ~e->stored;
+            if ((cls & 7u) == 7u) {
+                e->vtouched |= (1u << rd) & ~e->vstored;
+            }
+        }
+        // The SIMD&FP registers the same way.
+        uint32_t vregs;
+        bool vload;
+        if (frm_vreg_access(op, &vregs, &vload)) {
+            if (vload) {
+                e->vtouched |= vregs & ~e->vstored;
+            } else {
+                e->vstored |= vregs;
+            }
         }
     }
 }
 
 static void frm_call(const armlint_state *state, size_t callee, frm_fact *f)
 {
-    frm_effect e = { 0, 0, 0, false };
+    frm_effect e = { 0, 0, 0, false, 0, 0 };
     if (!frm_fragment(state, callee, 0, &e)) {
         return;
     }
@@ -29904,6 +29989,8 @@ static void frm_call(const armlint_state *state, size_t callee, frm_fact *f)
     if ((e.stored >> 30) & 1u) {
         f->lr = FRM_UNK;
     }
+    f->vdirty &= (uint8_t)~((e.vtouched >> 8) & 0xFFu);
+    f->vsaved &= (uint8_t)~((e.vtouched >> 8) & 0xFFu);
     for (unsigned r = 19; r <= 29; r++) {
         if ((e.stored >> r) & 1u) {
             f->slot[r - 19] = FRM_UNK;
@@ -30063,7 +30150,7 @@ static void frm_unwind(armlint_state *state, const frm_fact *facts,
         // prologue, which the table describes only once it is done;
         // nothing unwinds through a fragment that cannot throw.
         size_t target;
-        frm_effect ignored = { 0, 0, 0, false };
+        frm_effect ignored = { 0, 0, 0, false, 0, 0 };
         if ((op & 0xFC000000u) == 0x94000000u
                 && frm_branch(op, first + i, state->unp_reach_slots, &target)
                 && frm_fragment(state, target, 0, &ignored)) {
@@ -30247,6 +30334,13 @@ static bool frm_function(armlint_state *state, csh handle, cs_insn *insn,
                 && (f->sp < 0 || (f->sp > 0 && !tail && f->pushed))) {
             frm_add_hit(state, cap, first + i, first, FRM_HIT_SP, 0,
                 f->sp, 0);
+        } else if ((ret || reta) && pcs && (f->vdirty & f->vsaved) != 0
+                && (f->dirty & f->saved) == 0) {
+            unsigned v = 8;
+            while ((((f->vdirty & f->vsaved) >> (v - 8)) & 1u) == 0) {
+                v++;
+            }
+            frm_add_hit(state, cap, first + i, first, FRM_HIT_VREG, v, 0, 0);
         } else if ((ret || reta) && pcs && (f->dirty & f->saved) != 0) {
             unsigned r = 19;
             while ((((f->dirty & f->saved) >> (r - 19)) & 1u) == 0) {
@@ -30478,6 +30572,14 @@ bool check_frame_consistency(armlint_state *state, const cs_insn *insn,
                 "sp is %d bytes %s where the entry at 0x%zx found it",
                 hit->a < 0 ? -hit->a : hit->a,
                 hit->a < 0 ? "below" : "above", entry);
+            break;
+        case FRM_HIT_VREG:
+            name = "callee-saved register not restored before return "
+                "(-m aapcs64)";
+            snprintf(detail, sizeof(detail),
+                "every path here from the entry at 0x%zx writes v%u and "
+                "none reloads d%u, the half a callee keeps", entry,
+                hit->reg, hit->reg);
             break;
         default:
             name = "callee-saved register not restored before return "

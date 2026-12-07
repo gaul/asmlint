@@ -61,6 +61,22 @@ _saved:
 1:  ldp     x29, x30, [sp], #32
     ret                         // flagged
 
+    .globl  _vector
+_vector:
+    // d8 is saved, written, and restored on one path only. The
+    // compare against zero in between has 8 where a destination
+    // would be and writes nothing.
+    stp     x29, x30, [sp, #-32]!
+    stp     d8, d9, [sp, #16]
+    fcmp    d9, #0.0
+    fmov    d8, d0
+    cbz     x0, 1f
+    ldp     d8, d9, [sp, #16]
+    ldp     x29, x30, [sp], #32
+    ret
+1:  ldp     x29, x30, [sp], #32
+    ret                         // flagged
+
     .globl  _signed
 _signed:
     // One return skips the authentication.
