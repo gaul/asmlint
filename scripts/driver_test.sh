@@ -788,7 +788,8 @@ fi
 # and an .eh_frame with a CIE (CFA = sp, x30 the return register) and
 # its FDE. The options change what the FDE says: cfa=N the CFA offset
 # after the push (32 is right), ra=N the factored offset of x30's slot
-# (3, for CFA - 24, is right), expr=N x30's slot as the expression
+# (3, for CFA - 24, is right), fp=N the same for x29's (4 is right),
+# expr=N x30's slot as the expression
 # DW_OP_breg31 N (8 is right), signed a DW_CFA_AARCH64_negate_ra_state
 # the code has no PACIASP for, late the whole prologue described only
 # after the call (an unwind table that is simply wrong there), and
@@ -801,6 +802,7 @@ def opt(name, default):
     return next((int(o[len(name) + 1:]) for o in opts
                  if o.startswith(name + "=")), default)
 cfa, ra, expr = opt("cfa", 32), opt("ra", 3), opt("expr", None)
+fp = opt("fp", 4)
 words = [0xa9be7bfd, 0x910003fd, 0xb4000040, 0xd503201f, 0xd63f0100,
          0xa8c27bfd, 0xd65f03c0]
 text = b"".join(struct.pack("<I", w) for w in words)
@@ -809,7 +811,7 @@ text_off = 0x100
 eh_off = 0x200
 cie = struct.pack("<II", 16, 0) + bytes([1]) + b"zR\0" + bytes(
     [4, 0x78, 30, 1, 0x1b, 0x0c, 31, 0])
-push = bytes([0x0e, cfa, 0x9d, 4])
+push = bytes([0x0e, cfa, 0x9d, fp])
 push += bytes([0x10, 30, 2, 0x8f, expr]) if expr is not None \
     else bytes([0x9e, ra])
 if "signed" in opts:
@@ -881,6 +883,10 @@ if command -v python3 >/dev/null 2>&1; then
     mkunw unw_expr_ok.so expr=8
     run 0 -a correctness unw_expr_ok.so
     reject 'unwind information'
+    # x29, which the function goes on to write, in the wrong slot.
+    mkunw unw_fp.so fp=2
+    run 1 -v -a correctness unw_fp.so
+    expect '^unwind information finds a callee-saved register where the code did not store it at offset: 0x10 .*: the table has x29 at CFA-16, the code saved it at CFA-32 '
     # Signed in the table, never signed in the code.
     mkunw unw_signed.so signed
     run 1 -v -a correctness unw_signed.so

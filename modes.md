@@ -373,8 +373,9 @@ authenticated at another stack pointer, and any instruction that moves
 the stack pointer off 16-byte alignment; see [frame not as the caller
 left it](analyses.md#frame-not-as-the-caller-left-it--a-correctness).
 The fifth reads the `.eh_frame` of a linked ELF binary and reports a
-call at which the unwind table has the frame, the saved return address
-or its signing somewhere other than the code does; see [unwind
+call at which the unwind table has the frame, the saved return
+address, a saved callee-saved register or the signing somewhere other
+than the code does; see [unwind
 information that does not match the
 code](analyses.md#unwind-information-that-does-not-match-the-code--a-correctness).
 

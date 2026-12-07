@@ -5161,30 +5161,41 @@ ELF binary with an `.eh_frame`.*
   call frame information: where the canonical frame address (CFA) is,
   where x30 was saved, and whether it was signed. If the table is
   wrong, the function still runs; an exception thrown through it, a
-  backtrace, a profiler's stack walk or a debugger does not. Three
-  findings, each at a call:
+  backtrace, a profiler's stack walk or a debugger does not. Four
+  findings, at a call unless said otherwise:
   * "unwind information places the frame where the code does not": the
     table's CFA, as sp or x29 plus an offset, is not sp as the entry
     found it.
   * "unwind information finds the return address where the code did
     not store it": the table has x30 at a slot other than the one the
     prologue stored it in, or still in the register.
+  * "unwind information finds a callee-saved register where the code
+    did not store it": the same for x19-x29, each against the slot the
+    code stored it in while it still held the caller's value. An
+    unwinder that gets this wrong hands the caller's frame a wrong
+    register, which shows as wrong locals in a debugger and as a
+    wrong value after an exception is caught.
   * "unwind information and the code disagree on whether the return
     address is signed": `DW_CFA_AARCH64_negate_ra_state` says one
     thing and the `paciasp`/`autiasp` the path ran say the other.
 * The driver runs the call frame instructions of every FDE, the CIE's
   first, into rows; the library compares each row with what
   [the frame pass](#frame-not-as-the-caller-left-it--a-correctness)
-  worked out for the function the FDE starts at. Only a row's CFA
-  (when it is a register plus an offset), its rule for x30 and the
-  signed state are kept. An FDE with an instruction the reader does
+  worked out for the function the FDE starts at. Kept of a row are
+  its CFA (when it is a register plus an offset), its rules for
+  x19-x30 and the signed state. An FDE with an instruction the reader does
   not know, or of a signal frame, gives no rows.
 * Only calls are compared. A return address is what an unwinder looks
   up, and a table built for exceptions need be right nowhere else:
   LLVM without asynchronous tables describes a whole prologue at its
   end, and comparing every instruction gave 3,736 CFA findings on the
   Debian corpus, nearly all in Rust and LLVM binaries. One finding a
-  function, the first call that disagrees.
+  function, the first call that disagrees. The exception is a rule
+  given as an offset from sp (`DW_CFA_expression` with
+  `DW_OP_breg31`), which is compared at every instruction: no compiler
+  writes one, a hand-written directive sits after the instruction it
+  describes, and the rule is wrong from the next push on whether or
+  not the function ever calls.
 * What is not judged:
   * A function whose table does not open with the CFA at sp. That is
     a handler entered with a frame already pushed, or a function
@@ -5202,19 +5213,41 @@ ELF binary with an `.eh_frame`.*
     1,072 findings, 808 of them in libtsan's interceptors.
   * The save of x30 is its first store. x30 is a general register
     afterwards, and taking a later spill for the save gave 1,061.
+  * For x19-x29, a call through a TLS descriptor (`ldr xN, [x0,
+    #lo12] ; add x0, x0, #lo12 ; blr xN`): GCC treats the sequence as
+    one instruction and brings the table up to date only at the next
+    real call (47 findings).
+  * A register whose slot the table does give in some other row of
+    the function. The table then disagrees with the pass about which
+    code runs when, not about the frame: the call is in an exception's
+    landing pad, which the pass reaches by falling through from
+    `_Unwind_Resume`, or in the other arm of a function whose saves
+    GCC wrapped separately. That was 141 of the 148 findings left
+    after the TLS rule, and leaves a wrong or missing directive as
+    what is reported.
+  * "Still in the register" for a register the function stores and
+    never writes, which is true (libitm's `_ITM_beginTransaction`
+    stores x19-x28 into a buffer), and a slot that is one of the two
+    places the code put the caller's value (GCC sometimes stores it
+    elsewhere before the save proper).
 * Measured on 2026-12-07.
 
   | Corpus | Calls compared | With x30's slot known | With signing known | Findings |
   |---|---|---|---|---|
-  | 3,952 ELF files from Debian 13 on a Raspberry Pi 5 | 13,650,580 | 12,654,959 | 12,939,780 | 11 |
+  | 3,952 ELF files from Debian 13 on a Raspberry Pi 5 | 13,650,580 | 12,654,959 | 12,939,780 | 13 |
   | Firefox `libxul.so` (ELF) | 1,891,098 | 1,752,813 | 1,885,725 | 1 |
   | SpiderMonkey and V8 JIT dumps | 0 | 0 | 0 | 0 |
 
-  Five are a bug in libgcrypt 1.11's hand-written AArch64 code. Five
-  functions push `x29`/`x30`, give x30's slot as `DW_OP_breg31 +8`,
-  an offset from sp, and then push `d8`-`d15` with only the CFA
-  adjusted; from then on sp + 8 holds a vector register, and the table
-  has the return address at CFA-72 where the code stored it at CFA-8.
+  Seven are a bug in libgcrypt 1.11's hand-written AArch64 code,
+  reported upstream on 2026-12-07. Five SM4 functions push `x29`/`x30`,
+  give x30's slot as `DW_OP_breg31 +8`, an offset from sp, and then
+  push `d8`-`d15` with only the CFA adjusted; from then on sp + 8
+  holds a vector register, and the table has the return address 64
+  bytes from where the code stored it. The SM3 transform and the
+  ChaCha20-Poly1305 function do the same with successive pushes of
+  x19-x28, so that every pair is described as living at sp + 0 and
+  sp + 8 at once. Those two make no calls and are found by the
+  every-instruction comparison of sp-relative rules alone.
   Five are the child of a `clone` in the sanitizer runtimes'
   `internal_clone` (libasan, libtsan, liblsan, libubsan, libhwasan),
   and the one in libxul has the same shape: inline assembly pops the

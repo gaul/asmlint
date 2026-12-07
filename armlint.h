@@ -1100,12 +1100,20 @@ bool check_exclusive_pair(armlint_state *state, const cs_insn *insn,
 // the return address where the code did not store it" (the row's slot
 // for x30 is not that of the first store of x30, or the row has it in
 // the register still) and "unwind information and the code disagree
-// on whether the return address is signed". Only calls are compared,
-// since a table built for exceptions need be right nowhere else; one
-// finding a function. Not compared: a function whose first row is not
-// CFA = sp, a call into an outlined fragment, a rule for x30 that is
-// another register or an unread expression, and the signing after
-// XPACLRI.
+// on whether the return address is signed". A fourth, "unwind
+// information finds a callee-saved register where the code did not
+// store it", is the second for x19..x29: the row's slot is neither of
+// the first two places the code stored the register while it held
+// the caller's value, no other row of the FDE gives the register
+// that place (a call in a landing pad or in a separately wrapped arm
+// is not a wrong table), and "still in the register" counts only
+// once the function has written it. Only calls are compared, since a
+// table built for exceptions need be right nowhere else, except that
+// a rule given as an offset from sp is compared at every
+// instruction; one finding a function. Not compared: a function
+// whose first row is not CFA = sp, a call into an outlined fragment
+// or through a TLS descriptor, a rule that is another register or an
+// unread expression, and the signing after XPACLRI.
 bool check_frame_consistency(armlint_state *state, const cs_insn *insn,
                              size_t offset, armlint_finding *out);
 
@@ -4484,6 +4492,11 @@ typedef struct {
     uint8_t cfa_reg;            // 31 is sp
     uint8_t ra_rule;
     uint8_t ra_signed;          // DW_CFA_AARCH64_negate_ra_state is in effect
+    // The rules for the callee-saved x19..x29: two bits each of
+    // reg_rules, an ARMLINT_UNWIND_RA_* value for x(19 + i) in bits
+    // 2i and 2i + 1, and its offset where the rule has one.
+    int16_t reg_offset[11];
+    uint32_t reg_rules;
 } armlint_unwind_row;
 
 // Install unwind rows on a summary for the correctness audit's

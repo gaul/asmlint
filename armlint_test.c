@@ -22134,6 +22134,18 @@ static const char *const kUnwRa =
 static const char *const kUnwSigned =
     "unwind information and the code disagree on whether the return "
     "address is signed";
+static const char *const kUnwReg =
+    "unwind information finds a callee-saved register where the code did "
+    "not store it";
+
+// Give a row the rule "x<reg> is at CFA + offset" (reg 19..29).
+static void unw_reg(armlint_unwind_row *row, unsigned reg, unsigned rule,
+                    int offset)
+{
+    row->reg_rules &= ~(3u << (2 * (reg - 19)));
+    row->reg_rules |= (uint32_t)rule << (2 * (reg - 19));
+    row->reg_offset[reg - 19] = (int16_t)offset;
+}
 
 static void unw_cb(void *ctx, const armlint_finding *f, uint64_t vaddr,
                    const uint8_t *bytes)
@@ -22143,7 +22155,8 @@ static void unw_cb(void *ctx, const armlint_finding *f, uint64_t vaddr,
     unp_seen *seen = ctx;
     observed(f);
     if (strcmp(f->name, kUnwCfa) == 0 || strcmp(f->name, kUnwRa) == 0
-            || strcmp(f->name, kUnwSigned) == 0) {
+            || strcmp(f->name, kUnwSigned) == 0
+            || strcmp(f->name, kUnwReg) == 0) {
         seen->count++;
         seen->last = *f;
     }
@@ -22188,6 +22201,7 @@ static void test_unwind_rows(void)
         { 0x1010, 0x1000, 0, 0, 31, SAME, 0 },
         { 0x1014, 0, 0, 0, 0, 0, 0 },
     };
+    unw_reg(&rows[1], 29, OFFSET, -32);
     assert(unw_scan(f, 5, rows, 4, &seen) == 0);
     // No rows, no comparison.
     assert(unw_scan(f, 5, NULL, 0, &seen) == 0);
@@ -22240,6 +22254,8 @@ static void test_unwind_rows(void)
             { 0x1008, 0x1000, 48, 8, 31, ARMLINT_UNWIND_RA_SP_OFFSET, 0 },
             { 0x1018, 0, 0, 0, 0, 0, 0 },
         };
+        unw_reg(&moved[1], 29, OFFSET, -32);
+        unw_reg(&moved[2], 29, OFFSET, -32);
         assert(unw_scan(g, 6, moved, 4, &seen) == 1);
         assert(strcmp(seen.last.name, kUnwRa) == 0);
         assert(strcmp(seen.last.detail,
@@ -22261,6 +22277,8 @@ static void test_unwind_rows(void)
             { 0x1018, 0x1000, 0, 0, 31, SAME, 0 },
             { 0x101c, 0, 0, 0, 0, 0, 0 },
         };
+        unw_reg(&fp[1], 29, OFFSET, -32);
+        unw_reg(&fp[2], 29, OFFSET, -32);
         assert(unw_scan(g, 7, fp, 5, &seen) == 0);
         fp[2].cfa_offset = 16;
         assert(unw_scan(g, 7, fp, 5, &seen) == 1);
@@ -22281,6 +22299,7 @@ static void test_unwind_rows(void)
             { 0x1014, 0x1000, 0, 0, 31, SAME, 0 },
             { 0x1018, 0, 0, 0, 0, 0, 0 },
         };
+        unw_reg(&pac[2], 29, OFFSET, -32);
         assert(unw_scan(g, 6, pac, 6, &seen) == 0);
         pac[2].ra_signed = 0;
         assert(unw_scan(g, 6, pac, 6, &seen) == 1);
@@ -22288,6 +22307,94 @@ static void test_unwind_rows(void)
         assert(strcmp(seen.last.detail,
             "at this call the table has x30 unsigned and the code has it "
             "signed (entry at 0x0)") == 0);
+    }
+
+    // The callee-saved registers: push ; stp x19, x20, [sp, #16] ;
+    // mov x20, x0 ; blr ; ldp x19, x20, [sp, #16] ; pop ; ret, with
+    // x19 at CFA - 16 and x20 at CFA - 8.
+    {
+        uint32_t g[] = { PUSH32, 0xa90153f3u, 0xaa0003f4u, BLR_X8,
+                         0xa94153f3u, POP32, RET };
+        armlint_unwind_row sv[] = {
+            { 0x1000, 0x1000, 0, 0, 31, SAME, 0 },
+            { 0x1004, 0x1000, 32, -24, 31, OFFSET, 0 },
+            { 0x1008, 0x1000, 32, -24, 31, OFFSET, 0 },
+            { 0x1018, 0x1000, 0, 0, 31, SAME, 0 },
+            { 0x101c, 0, 0, 0, 0, 0, 0 },
+        };
+        unw_reg(&sv[1], 29, OFFSET, -32);
+        unw_reg(&sv[2], 29, OFFSET, -32);
+        unw_reg(&sv[2], 19, OFFSET, -16);
+        unw_reg(&sv[2], 20, OFFSET, -8);
+        assert(unw_scan(g, 7, sv, 5, &seen) == 0);
+        // x20 in x19's slot.
+        unw_reg(&sv[2], 20, OFFSET, -16);
+        assert(unw_scan(g, 7, sv, 5, &seen) == 1);
+        assert(strcmp(seen.last.name, kUnwReg) == 0);
+        assert(seen.last.start_offset == 12);
+        assert(strcmp(seen.last.detail,
+            "the table has x20 at CFA-16, the code saved it at CFA-8 (entry "
+            "at 0x0)") == 0);
+        // A slot the table gives it in some other row is a
+        // disagreement about which code runs when, as at a landing
+        // pad, and is not reported.
+        unw_reg(&sv[1], 20, OFFSET, -8);
+        assert(unw_scan(g, 7, sv, 5, &seen) == 0);
+        unw_reg(&sv[1], 20, SAME, 0);
+        // Not described at all.
+        unw_reg(&sv[2], 20, SAME, 0);
+        assert(unw_scan(g, 7, sv, 5, &seen) == 1);
+        assert(strcmp(seen.last.detail,
+            "the table has x20 still in the register at this call, the code "
+            "saved it at CFA-8 (entry at 0x0)") == 0);
+        // Stored and never written, x20 is still in the register as
+        // well, and a table that says so is right: nop for the mov.
+        g[2] = NOP;
+        assert(unw_scan(g, 7, sv, 5, &seen) == 0);
+        g[2] = 0xaa0003f4u;
+        // Given from sp, which is right here (sp + 24 is CFA - 8)...
+        unw_reg(&sv[2], 20, ARMLINT_UNWIND_RA_SP_OFFSET, 24);
+        assert(unw_scan(g, 7, sv, 5, &seen) == 0);
+        // ...and a rule this does not read is not judged.
+        unw_reg(&sv[2], 20, ARMLINT_UNWIND_RA_OTHER, 0);
+        assert(unw_scan(g, 7, sv, 5, &seen) == 0);
+        // A table that describes a save the code never made says
+        // nothing the code contradicts: x21.
+        unw_reg(&sv[2], 20, OFFSET, -8);
+        unw_reg(&sv[2], 21, OFFSET, -40);
+        assert(unw_scan(g, 7, sv, 5, &seen) == 0);
+        // The caller's value put somewhere else first, and the save
+        // after: str x20, [sp, #8] in place of the mov (and x20 at
+        // CFA - 8 still, from the stp before it... so store first).
+        g[1] = 0xf90007f4u;         // str x20, [sp, #8]
+        g[2] = 0xa90153f3u;         // stp x19, x20, [sp, #16]
+        unw_reg(&sv[2], 21, SAME, 0);
+        assert(unw_scan(g, 7, sv, 5, &seen) == 0);
+    }
+    // Successive pushes, each described from sp when it was made, as
+    // libgcrypt's AArch64 code does: stp x19, x20, [sp, #-16]! ; stp
+    // x21, x22, [sp, #-16]! ; blr ; ldp ; ldp ; ret. The first pair's
+    // rule is stale after the second push.
+    {
+        const uint32_t g[] = { 0xa9bf53f3u, 0xa9bf5bf5u, BLR_X8,
+                               0xa8c15bf5u, 0xa8c153f3u, RET };
+        armlint_unwind_row st[] = {
+            { 0x1000, 0x1000, 0, 0, 31, SAME, 0 },
+            { 0x1004, 0x1000, 16, 0, 31, SAME, 0 },
+            { 0x1008, 0x1000, 32, 0, 31, SAME, 0 },
+            { 0x1018, 0, 0, 0, 0, 0, 0 },
+        };
+        unw_reg(&st[1], 19, ARMLINT_UNWIND_RA_SP_OFFSET, 0);
+        unw_reg(&st[1], 20, ARMLINT_UNWIND_RA_SP_OFFSET, 8);
+        st[2].reg_rules = st[1].reg_rules;
+        memcpy(st[2].reg_offset, st[1].reg_offset, sizeof(st[2].reg_offset));
+        unw_reg(&st[2], 21, ARMLINT_UNWIND_RA_SP_OFFSET, 0);
+        unw_reg(&st[2], 22, ARMLINT_UNWIND_RA_SP_OFFSET, 8);
+        assert(unw_scan(g, 6, st, 4, &seen) == 1);
+        assert(strcmp(seen.last.name, kUnwReg) == 0);
+        assert(strcmp(seen.last.detail,
+            "the table has x19 at CFA-32 (given as an offset from sp), the "
+            "code saved it at CFA-16 (entry at 0x0)") == 0);
     }
 
     // Rows of another function's FDE, or a table that does not open
@@ -25183,6 +25290,8 @@ static const char *const kNoRewrite[] = {
     "store it",
     "unwind information and the code disagree on whether the return "
     "address is signed",
+    "unwind information finds a callee-saved register where the code did "
+    "not store it",
     NULL,
 };
 

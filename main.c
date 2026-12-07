@@ -939,13 +939,44 @@ static struct eh_cie eh_cie_parse(const uint8_t *buf, size_t size, size_t cie)
     return c;
 }
 
+// The rules kept: the CFA, and for x19..x30 (index register - 19,
+// x30 last) an ARMLINT_UNWIND_RA_* rule with its offset.
+#define EH_REGS 12
 struct eh_rules {
     int64_t cfa_offset;
-    int64_t ra_offset;
+    int64_t offset[EH_REGS];
+    uint8_t rule[EH_REGS];
     uint8_t cfa_reg;
-    uint8_t ra_rule;
     uint8_t ra_signed;
 };
+
+// A factored offset times the data alignment factor. A corrupt table
+// can make the product overflow; it wraps, and the row then fails the
+// range check that every offset gets.
+static int64_t eh_scale(int64_t value, int64_t factor)
+{
+    return (int64_t)((uint64_t)value * (uint64_t)factor);
+}
+
+static void eh_set(struct eh_rules *r, uint64_t reg, unsigned rule,
+                   int64_t offset)
+{
+    if (reg >= 19 && reg <= 30) {
+        r->rule[reg - 19] = (uint8_t)rule;
+        r->offset[reg - 19] = offset;
+    }
+}
+
+// DW_CFA_restore: back to what the CIE's instructions left.
+static void eh_restore(struct eh_rules *r, uint64_t reg,
+                       const struct eh_rules *initial)
+{
+    if (reg >= 19 && reg <= 30) {
+        eh_set(r, reg, initial != NULL ? initial->rule[reg - 19]
+                                       : ARMLINT_UNWIND_RA_SAME,
+               initial != NULL ? initial->offset[reg - 19] : 0);
+    }
+}
 
 struct eh_rows {
     armlint_unwind_row *v;
@@ -975,10 +1006,18 @@ static void eh_row(struct eh_rows *rows, uint64_t vaddr, uint64_t fde,
             && r->cfa_offset <= INT32_MAX / 2;
         row->cfa_reg = fits ? r->cfa_reg : ARMLINT_UNWIND_CFA_OTHER;
         row->cfa_offset = fits ? (int32_t)r->cfa_offset : 0;
-        fits = r->ra_offset >= INT32_MIN / 2 && r->ra_offset <= INT32_MAX / 2;
-        row->ra_rule = fits ? r->ra_rule : ARMLINT_UNWIND_RA_OTHER;
-        row->ra_offset = fits ? (int32_t)r->ra_offset : 0;
+        int64_t ra = r->offset[30 - 19];
+        fits = ra >= INT32_MIN / 2 && ra <= INT32_MAX / 2;
+        row->ra_rule = fits ? r->rule[30 - 19] : ARMLINT_UNWIND_RA_OTHER;
+        row->ra_offset = fits ? (int32_t)ra : 0;
         row->ra_signed = r->ra_signed;
+        for (unsigned i = 0; i < 11; i++) {
+            int64_t off = r->offset[i];
+            bool small = off >= INT16_MIN && off <= INT16_MAX;
+            unsigned rule = small ? r->rule[i] : ARMLINT_UNWIND_RA_OTHER;
+            row->reg_rules |= (uint32_t)rule << (2 * i);
+            row->reg_offset[i] = small ? (int16_t)off : 0;
+        }
     }
 }
 
@@ -1008,16 +1047,10 @@ static bool eh_run(const uint8_t *buf, size_t pos, size_t end,
             if (!eh_uleb(buf, end, &pos, &u)) {
                 return false;
             }
-            if (low == 30u) {
-                r->ra_rule = ARMLINT_UNWIND_RA_OFFSET;
-                r->ra_offset = (int64_t)u * cie->data_align;
-            }
+            eh_set(r, low, ARMLINT_UNWIND_RA_OFFSET,
+                   eh_scale((int64_t)u, cie->data_align));
         } else if (high == 0xC0u) {                     // restore
-            if (low == 30u) {
-                r->ra_rule = initial != NULL ? initial->ra_rule
-                                             : ARMLINT_UNWIND_RA_SAME;
-                r->ra_offset = initial != NULL ? initial->ra_offset : 0;
-            }
+            eh_restore(r, low, initial);
         } else {
             switch (op) {
             case 0x00:                                  // nop
@@ -1064,45 +1097,32 @@ static bool eh_run(const uint8_t *buf, size_t pos, size_t end,
                 } else if (!eh_sleb(buf, end, &pos, &sv)) {
                     return false;
                 }
-                if (u == 30u) {
-                    r->ra_rule = ARMLINT_UNWIND_RA_OFFSET;
-                    r->ra_offset = sv * cie->data_align;
-                }
+                eh_set(r, u, ARMLINT_UNWIND_RA_OFFSET, eh_scale(sv, cie->data_align));
                 break;
             case 0x06:                                  // restore_extended
                 if (!eh_uleb(buf, end, &pos, &u)) {
                     return false;
                 }
-                if (u == 30u) {
-                    r->ra_rule = initial != NULL ? initial->ra_rule
-                                                 : ARMLINT_UNWIND_RA_SAME;
-                    r->ra_offset = initial != NULL ? initial->ra_offset : 0;
-                }
+                eh_restore(r, u, initial);
                 break;
             case 0x07:                                  // undefined
                 if (!eh_uleb(buf, end, &pos, &u)) {
                     return false;
                 }
-                if (u == 30u) {
-                    r->ra_rule = ARMLINT_UNWIND_RA_OTHER;
-                }
+                eh_set(r, u, ARMLINT_UNWIND_RA_OTHER, 0);
                 break;
             case 0x08:                                  // same_value
                 if (!eh_uleb(buf, end, &pos, &u)) {
                     return false;
                 }
-                if (u == 30u) {
-                    r->ra_rule = ARMLINT_UNWIND_RA_SAME;
-                }
+                eh_set(r, u, ARMLINT_UNWIND_RA_SAME, 0);
                 break;
             case 0x09:                                  // register
                 if (!eh_uleb(buf, end, &pos, &u)
                         || !eh_uleb(buf, end, &pos, &u2)) {
                     return false;
                 }
-                if (u == 30u) {
-                    r->ra_rule = ARMLINT_UNWIND_RA_OTHER;
-                }
+                eh_set(r, u, ARMLINT_UNWIND_RA_OTHER, 0);
                 break;
             case 0x0a:                                  // remember_state
                 if (depth == sizeof(stack) / sizeof(stack[0])) {
@@ -1129,7 +1149,7 @@ static bool eh_run(const uint8_t *buf, size_t pos, size_t end,
                     if (!eh_sleb(buf, end, &pos, &sv)) {
                         return false;
                     }
-                    sv *= cie->data_align;
+                    sv = eh_scale(sv, cie->data_align);
                 }
                 r->cfa_reg = u < 32 ? (uint8_t)u : ARMLINT_UNWIND_CFA_OTHER;
                 r->cfa_offset = sv;
@@ -1153,7 +1173,7 @@ static bool eh_run(const uint8_t *buf, size_t pos, size_t end,
                 if (!eh_sleb(buf, end, &pos, &sv)) {
                     return false;
                 }
-                r->cfa_offset = sv * cie->data_align;
+                r->cfa_offset = eh_scale(sv, cie->data_align);
                 break;
             case 0x0f:                                  // def_cfa_expression
                 if (!eh_uleb(buf, end, &pos, &u) || u > end - pos) {
@@ -1168,17 +1188,17 @@ static bool eh_run(const uint8_t *buf, size_t pos, size_t end,
                         || u2 > end - pos) {
                     return false;
                 }
-                if (u == 30u) {
+                {
                     // DW_OP_breg31 <offset> alone: the slot is at an
                     // offset from sp as it is at unwind time.
                     size_t e = pos + 1;
                     int64_t off;
-                    r->ra_rule = ARMLINT_UNWIND_RA_OTHER;
                     if (op == 0x10 && u2 >= 2 && buf[pos] == 0x8fu
                             && eh_sleb(buf, pos + (size_t)u2, &e, &off)
                             && e == pos + (size_t)u2) {
-                        r->ra_rule = ARMLINT_UNWIND_RA_SP_OFFSET;
-                        r->ra_offset = off;
+                        eh_set(r, u, ARMLINT_UNWIND_RA_SP_OFFSET, off);
+                    } else {
+                        eh_set(r, u, ARMLINT_UNWIND_RA_OTHER, 0);
                     }
                 }
                 pos += (size_t)u2;
@@ -1189,9 +1209,7 @@ static bool eh_run(const uint8_t *buf, size_t pos, size_t end,
                                        : !eh_sleb(buf, end, &pos, &sv))) {
                     return false;
                 }
-                if (u == 30u) {
-                    r->ra_rule = ARMLINT_UNWIND_RA_OTHER;
-                }
+                eh_set(r, u, ARMLINT_UNWIND_RA_OTHER, 0);
                 break;
             case 0x2d:                  // AARCH64_negate_ra_state
                 r->ra_signed ^= 1u;
@@ -1298,7 +1316,6 @@ static armlint_unwind_row *elf_unwind_rows(FILE *f, const Elf64_Shdr *sh,
             cie = eh_cie_parse(buf, size, at);
             memset(&initial, 0, sizeof(initial));
             initial.cfa_reg = ARMLINT_UNWIND_CFA_OTHER;
-            initial.ra_rule = ARMLINT_UNWIND_RA_SAME;
             initial_ok = cie.ok && !cie.signal && cie.ra_reg == 30
                 && cie.code_align != 0
                 && eh_run(buf, cie.insns, cie.end, &cie, &initial, NULL,

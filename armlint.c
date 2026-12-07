@@ -29344,7 +29344,7 @@ enum { FRM_PAC_NONE, FRM_PAC_SIGNED, FRM_PAC_UNK };
 #define FRM_NONE INT32_MAX
 enum {
     FRM_HIT_PAC = 1, FRM_HIT_PAC_SP, FRM_HIT_SP, FRM_HIT_REG,
-    FRM_HIT_CFA, FRM_HIT_RA, FRM_HIT_RA_STATE,
+    FRM_HIT_CFA, FRM_HIT_RA, FRM_HIT_RA_STATE, FRM_HIT_REG_SLOT,
 };
 
 // sp and fp are the stack pointer and x29 less the stack pointer's
@@ -29361,6 +29361,13 @@ typedef struct {
     // Where x30 was last stored, as an offset from sp at entry;
     // FRM_NONE while it has not been, FRM_UNK when it cannot be said.
     int32_t lr;
+    // The same for the first two stores of each of x19..x29 made
+    // while it still held the caller's value: a compiler may put that
+    // value somewhere else before the save proper. reloaded has bit
+    // r - 19 set once something has loaded x<r> since, after which
+    // the slots may be history.
+    int32_t slot[11], slot2[11];
+    uint16_t reloaded;
     uint16_t saved, dirty;
     uint8_t pac;
     uint8_t pushed;
@@ -29436,6 +29443,7 @@ struct frm_hit {
     int32_t a, b;
     uint8_t kind;
     uint8_t reg;
+    uint8_t rule;
 };
 
 static bool frm_signs(uint32_t op, bool *with_sp)
@@ -29512,6 +29520,30 @@ static bool frm_writes_sp(uint32_t op)
     return (op & 0xBE800000u) == 0x0C800000u && ((op >> 5) & 0x1Fu) == 31u;
 }
 
+// A store of one or two 64-bit general registers: stp/stnp x, x or
+// str/stur x with an immediate. *disp is the offset of the first
+// from the base register as that is before the instruction.
+static bool frm_gpr_store(uint32_t op, int32_t *disp, bool *pair)
+{
+    if ((op & 0xFE400000u) == 0xA8000000u) {
+        *pair = true;
+        *disp = ((op >> 23) & 3u) == 1u ? 0
+            : ((int32_t)(((op >> 15) & 0x7Fu) ^ 0x40u) - 0x40) * 8;
+        return true;
+    }
+    *pair = false;
+    if ((op & 0xFFC00000u) == 0xF9000000u) {
+        *disp = (int32_t)((op >> 10) & 0xFFFu) * 8;
+        return true;
+    }
+    if ((op & 0xFFE00000u) == 0xF8000000u && ((op >> 10) & 3u) != 2u) {
+        *disp = ((op >> 10) & 3u) == 1u ? 0
+            : (int32_t)(((op >> 12) & 0x1FFu) ^ 0x100u) - 0x100;
+        return true;
+    }
+    return false;
+}
+
 static void frm_step(const cs_insn *insn, uint32_t op, frm_fact *f)
 {
     unsigned rd = op & 0x1Fu, rn = (op >> 5) & 0x1Fu;
@@ -29542,33 +29574,33 @@ static void frm_step(const cs_insn *insn, uint32_t op, frm_fact *f)
     if (((written >> 30) & 1u) != 0 && ((op >> 25) & 5u) == 4u) {
         f->raw = 0;                             // x30 reloaded
     }
-    // x30 stored: stp with it as either register, or str. The slot
-    // is known when the base is sp or x29 and that is.
+    // A register's save: x30's first store, and for x19..x29 the
+    // first store made while the register still holds what the caller
+    // left in it. x30 is a general register after its save, and a
+    // later store of any of them is a spill of something else. The
+    // slot is known when the base is sp or x29 and that is.
     {
-        bool stp = (op & 0xFE400000u) == 0xA8000000u
-            && ((op >> 23) & 3u) != 0
-            && (rd == 30u || ((op >> 10) & 0x1Fu) == 30u);
-        bool str_uns = (op & 0xFFC0001Fu) == 0xF900001Eu;
-        bool str_imm9 = (op & 0xFFE0001Fu) == 0xF800001Eu
-            && ((op >> 10) & 3u) != 2u;
-        // The first store is the save; x30 is a general register
-        // after it, and a later store is a spill of something else.
-        if ((stp || str_uns || str_imm9) && f->lr == FRM_NONE) {
+        int32_t disp;
+        bool pair;
+        if (frm_gpr_store(op, &disp, &pair)) {
             int32_t base = rn == 31u ? f->sp : rn == 29u ? f->fp : FRM_UNK;
-            int32_t disp;
-            if (stp) {
-                disp = ((op >> 23) & 3u) == 1u ? 0
-                    : ((int32_t)(((op >> 15) & 0x7Fu) ^ 0x40u) - 0x40) * 8;
-                if (rd != 30u) {
-                    disp += 8;
+            for (unsigned k = 0; k < (pair ? 2u : 1u); k++) {
+                unsigned r = k == 0 ? rd : (op >> 10) & 0x1Fu;
+                int32_t at = base == FRM_UNK ? FRM_UNK
+                                             : base + disp + (int32_t)k * 8;
+                if (r == 30u && f->lr == FRM_NONE) {
+                    f->lr = at;
+                } else if (r >= 19u && r <= 29u
+                        && ((f->dirty >> (r - 19)) & 1u) == 0) {
+                    if (f->slot[r - 19] == FRM_NONE) {
+                        f->slot[r - 19] = at;
+                    } else if (f->slot2[r - 19] == FRM_NONE) {
+                        f->slot2[r - 19] = at;
+                    } else {
+                        f->slot2[r - 19] = FRM_UNK;     // a third
+                    }
                 }
-            } else if (str_uns) {
-                disp = (int32_t)((op >> 10) & 0xFFFu) * 8;
-            } else {
-                disp = ((op >> 10) & 3u) == 1u ? 0
-                    : (int32_t)(((op >> 12) & 0x1FFu) ^ 0x100u) - 0x100;
             }
-            f->lr = base == FRM_UNK ? FRM_UNK : base + disp;
         }
     }
 
@@ -29635,6 +29667,9 @@ static void frm_step(const cs_insn *insn, uint32_t op, frm_fact *f)
         }
         if (load_store) {
             f->dirty &= (uint16_t)~(1u << (r - 19));
+            if (f->slot[r - 19] != FRM_NONE) {
+                f->reloaded |= (uint16_t)(1u << (r - 19));
+            }
             if (r == 29) {
                 f->raw = 0;
             }
@@ -29662,6 +29697,15 @@ static bool frm_meet(frm_fact *held, const frm_fact *in)
     if (held->lr != in->lr) {
         held->lr = FRM_UNK;
     }
+    for (unsigned k = 0; k < 11; k++) {
+        if (held->slot[k] != in->slot[k]) {
+            held->slot[k] = FRM_UNK;
+        }
+        if (held->slot2[k] != in->slot2[k]) {
+            held->slot2[k] = FRM_UNK;
+        }
+    }
+    held->reloaded |= in->reloaded;
     held->dirty &= in->dirty;
     held->saved &= in->saved;
     held->pushed &= in->pushed;
@@ -29733,6 +29777,7 @@ static void frm_add_hit(armlint_state *state, size_t *cap, size_t slot,
     hit->reg = (uint8_t)reg;
     hit->a = a;
     hit->b = b;
+    hit->rule = 0;
 }
 
 // What a direct call does to the caller's frame when its callee is
@@ -29859,6 +29904,14 @@ static void frm_call(const armlint_state *state, size_t callee, frm_fact *f)
     if ((e.stored >> 30) & 1u) {
         f->lr = FRM_UNK;
     }
+    for (unsigned r = 19; r <= 29; r++) {
+        if ((e.stored >> r) & 1u) {
+            f->slot[r - 19] = FRM_UNK;
+        }
+        if ((touched >> r) & 1u) {
+            f->reloaded |= (uint16_t)(1u << (r - 19));
+        }
+    }
 }
 
 static int frm_hit_cmp(const void *a, const void *b)
@@ -29884,6 +29937,89 @@ static const armlint_unwind_row *frm_row(const armlint_unwind_row *rows,
         }
     }
     return lo != 0 ? &rows[lo - 1] : NULL;
+}
+
+// Where a rule puts a register, as an offset from the CFA: a slot
+// there, a slot at an offset from sp as it now is, or FRM_NONE for
+// the register itself. False for a rule that is not judged (another
+// register, an expression) or that needs an sp that is not known.
+static bool frm_table_slot(unsigned rule, int32_t offset, int32_t sp,
+                           int32_t *slot)
+{
+    if (rule == ARMLINT_UNWIND_RA_OFFSET) {
+        *slot = offset;
+    } else if (rule == ARMLINT_UNWIND_RA_SP_OFFSET && sp != FRM_UNK) {
+        *slot = sp + offset;
+    } else if (rule == ARMLINT_UNWIND_RA_SAME) {
+        *slot = FRM_NONE;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+// True when some row of the FDE that starts at `row` has x(19 + k)
+// at CFA + slot. A table that describes the code's save somewhere
+// and not at the call in hand disagrees with this pass about which
+// code runs after which, not about the frame: the call is in an
+// exception's landing pad, reached here by falling through from a
+// call that does not return, or in the other arm of a function whose
+// saves the compiler wrapped separately.
+static bool frm_table_has(const armlint_unwind_row *row,
+                          const armlint_unwind_row *end, unsigned k,
+                          int32_t slot)
+{
+    uint64_t fde = row->fde;
+    for (; row < end && row->fde == fde; row++) {
+        if (((row->reg_rules >> (2 * k)) & 3u) == ARMLINT_UNWIND_RA_OFFSET
+                && row->reg_offset[k] == slot) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The callee-saved registers of one row against the facts at one
+// instruction: each where the code saved it and has not loaded it
+// since. With only_sp, the rules given as offsets from sp alone. True
+// when a hit was added.
+static bool frm_unwind_regs(armlint_state *state, const frm_fact *f,
+                            const armlint_unwind_row *row,
+                            const armlint_unwind_row *at,
+                            const armlint_unwind_row *end, bool only_sp,
+                            size_t slot_index, size_t first, size_t *cap)
+{
+    for (unsigned k = 0; k < 11; k++) {
+        unsigned rule = (row->reg_rules >> (2 * k)) & 3u;
+        int32_t slot;
+        if (only_sp && rule != ARMLINT_UNWIND_RA_SP_OFFSET) {
+            continue;
+        }
+        // "Still in the register" is wrong only once the function
+        // has written the register: one that stores x19..x28 into a
+        // buffer and never touches them (a transaction's or a
+        // coroutine's entry) has a table that is right to ignore the
+        // stores.
+        if (rule == ARMLINT_UNWIND_RA_SAME && ((f->dirty >> k) & 1u) == 0) {
+            continue;
+        }
+        if (f->slot[k] == FRM_UNK || f->slot[k] == FRM_NONE
+                || f->slot2[k] == FRM_UNK
+                || ((f->reloaded >> k) & 1u) != 0
+                || !frm_table_slot(rule, row->reg_offset[k], f->sp, &slot)
+                || slot == f->slot[k]
+                || (f->slot2[k] != FRM_NONE && slot == f->slot2[k])
+                || frm_table_has(at, end, k, f->slot[k])
+                || (f->slot2[k] != FRM_NONE
+                    && frm_table_has(at, end, k, f->slot2[k]))) {
+            continue;
+        }
+        frm_add_hit(state, cap, slot_index, first, FRM_HIT_REG_SLOT, 19 + k,
+            f->slot[k], slot);
+        state->frm_hits[state->frm_nhits - 1].rule = (uint8_t)rule;
+        return true;
+    }
+    return false;
 }
 
 // Compare a function's settled facts with its unwind rows, at its
@@ -29933,6 +30069,18 @@ static void frm_unwind(armlint_state *state, const frm_fact *facts,
                 && frm_fragment(state, target, 0, &ignored)) {
             continue;
         }
+        // Nor is a TLS descriptor call a call to the compiler: ldr
+        // xN, [x0, #lo12] ; add x0, x0, #lo12 ; blr xN is one pattern
+        // to GCC, which brings the table up to date only at the next
+        // real call, and the resolver keeps every register.
+        size_t off = (first + i) * 4;
+        if ((op & 0xFFFFFC1Fu) == 0xD63F0000u && off >= 8
+                && (buf_word_at(state->buf, off - 4) & 0xFFC003FFu)
+                    == 0x91000000u
+                && (buf_word_at(state->buf, off - 8) & 0xFFC003FFu)
+                    == (0xF9400000u | ((op >> 5) & 0x1Fu))) {
+            continue;
+        }
         int32_t code = row->cfa_reg == 31u ? f->sp
             : row->cfa_reg == 29u ? f->fp : FRM_UNK;
         if (call && code != FRM_UNK && row->cfa_offset - base != -code) {
@@ -29941,6 +30089,25 @@ static void frm_unwind(armlint_state *state, const frm_fact *facts,
             return;
         }
         if (!call) {
+            // Off a call only the rules given from sp are compared.
+            // No compiler writes those; they come from hand-written
+            // directives, placed after the instruction they describe,
+            // and they are wrong from the next push on wherever that
+            // is.
+            int32_t stale;
+            if (row->ra_rule == ARMLINT_UNWIND_RA_SP_OFFSET
+                    && f->lr != FRM_UNK && f->lr != FRM_NONE
+                    && frm_table_slot(row->ra_rule, row->ra_offset, f->sp,
+                                      &stale)
+                    && stale != f->lr) {
+                frm_add_hit(state, cap, first + i, first, FRM_HIT_RA,
+                    row->ra_rule, f->lr, stale);
+                return;
+            }
+            if (frm_unwind_regs(state, f, row, at, rows + nrows, true,
+                    first + i, first, cap)) {
+                return;
+            }
             continue;
         }
         if (f->pac != FRM_PAC_UNK
@@ -29953,23 +30120,16 @@ static void frm_unwind(armlint_state *state, const frm_fact *facts,
         // slot at an offset from sp as it now is, or the register
         // still. Any other rule (another register, an expression) is
         // not judged.
-        if (f->lr == FRM_UNK || f->lr == FRM_NONE) {
-            continue;
-        }
         int32_t slot;
-        if (row->ra_rule == ARMLINT_UNWIND_RA_OFFSET) {
-            slot = row->ra_offset + base;
-        } else if (row->ra_rule == ARMLINT_UNWIND_RA_SP_OFFSET
-                && f->sp != FRM_UNK) {
-            slot = f->sp + row->ra_offset;
-        } else if (row->ra_rule == ARMLINT_UNWIND_RA_SAME) {
-            slot = FRM_NONE;
-        } else {
-            continue;
-        }
-        if (slot != f->lr) {
+        if (f->lr != FRM_UNK && f->lr != FRM_NONE
+                && frm_table_slot(row->ra_rule, row->ra_offset, f->sp, &slot)
+                && slot != f->lr) {
             frm_add_hit(state, cap, first + i, first, FRM_HIT_RA,
                 row->ra_rule, f->lr, slot);
+            return;
+        }
+        if (frm_unwind_regs(state, f, row, at, rows + nrows, false,
+                first + i, first, cap)) {
             return;
         }
     }
@@ -29985,8 +30145,15 @@ static bool frm_function(armlint_state *state, csh handle, cs_insn *insn,
 {
     size_t n = end - first;
     memset(facts, 0, n * sizeof(*facts));
-    frm_fact at_entry = { 0, FRM_UNK, FRM_UNK, FRM_NONE, 0, 0, FRM_PAC_NONE,
-        0, 0, 0 };
+    frm_fact at_entry;
+    memset(&at_entry, 0, sizeof(at_entry));
+    at_entry.fp = FRM_UNK;
+    at_entry.pac_sp = FRM_UNK;
+    at_entry.lr = FRM_NONE;
+    for (unsigned k = 0; k < 11; k++) {
+        at_entry.slot[k] = FRM_NONE;
+        at_entry.slot2[k] = FRM_NONE;
+    }
     frm_meet(&facts[0], &at_entry);
     st->top = 0;
     unp_push(st, first);
@@ -30276,6 +30443,23 @@ bool check_frame_consistency(armlint_state *state, const cs_insn *insn,
                     "the table has x30 at CFA%+d%s, the code stored it at "
                     "CFA%+d (entry at 0x%zx)", hit->b,
                     hit->reg == ARMLINT_UNWIND_RA_SP_OFFSET
+                        ? " (given as an offset from sp)" : "",
+                    hit->a, entry);
+            }
+            break;
+        case FRM_HIT_REG_SLOT:
+            name = "unwind information finds a callee-saved register "
+                "where the code did not store it";
+            if (hit->rule == ARMLINT_UNWIND_RA_SAME) {
+                snprintf(detail, sizeof(detail),
+                    "the table has x%u still in the register at this "
+                    "call, the code saved it at CFA%+d (entry at 0x%zx)",
+                    hit->reg, hit->a, entry);
+            } else {
+                snprintf(detail, sizeof(detail),
+                    "the table has x%u at CFA%+d%s, the code saved it at "
+                    "CFA%+d (entry at 0x%zx)", hit->reg, hit->b,
+                    hit->rule == ARMLINT_UNWIND_RA_SP_OFFSET
                         ? " (given as an offset from sp)" : "",
                     hit->a, entry);
             }
