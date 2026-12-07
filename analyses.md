@@ -5039,6 +5039,119 @@ register findings also need `-m aapcs64`.*
 * No rewrite: the fix belongs in whatever expanded the loop.
 
 
+## frame not as the caller left it (`-a correctness`)
+
+*Correctness audit: reported only under `-a correctness`; the stack
+pointer and register findings also need `-m aapcs64`.*
+
+* What a function owes its caller at a return: the stack pointer
+  where it found it, the callee-saved registers as they were, and a
+  return address that has been authenticated if it was signed. A path
+  that skips part of the epilogue, or an epilogue that does not match
+  its prologue, breaks one of them. Five findings:
+  * "return with the stack pointer not restored (-m aapcs64)": `stp
+    x29, x30, [sp, #-16]! ; cbz x0, L ; ldp x29, x30, [sp], #16 ; ret
+    ; L: ret`, reported at the second `ret`, with how far sp is from
+    its value at entry.
+  * "callee-saved register not restored before return (-m aapcs64)":
+    x19-x29 stored to the stack, then written, and not loaded again on
+    any path to the return.
+  * "return through a signed return address that was not
+    authenticated": `paciasp` and then a plain `ret` with no `autiasp`,
+    `retaa` or `xpaclri` on the way (the B-key and zero-modifier forms
+    likewise). Where pointer authentication is enabled the return
+    faults; on a core without it the instructions are no-ops and the
+    bug is latent.
+  * "return address authenticated at another stack pointer than it was
+    signed at": `autiasp` or `retaa` while sp differs from what it was
+    at the `paciasp`. sp is the modifier, so the authentication fails.
+  * "stack pointer moved off 16-byte alignment": `sub sp, sp, #8`, or a
+    load or store that writes sp back by an amount that is not a
+    multiple of 16. An access through a misaligned sp faults wherever
+    the alignment check is on, as it is for Linux and macOS user code.
+    This one needs no path and is reported at the instruction.
+* The first four come from a pass over each function before the scan.
+  A function is the code from one entry (a function symbol, or an FDE
+  start) to the next. From its entry the pass follows fall-through and
+  the direct branches that stay inside it, and carries at each
+  instruction: sp and x29 as offsets from sp at entry, or unknown;
+  which of x19-x29 every path has saved and which every path has
+  written since; whether x30 is signed, and sp when it was. Where
+  paths join, what they disagree on becomes unknown, and unknown is
+  never reported. sp is known through `add`/`sub` immediates and
+  writeback, and through x29 (`mov x29, sp` ... `mov sp, x29`), so a
+  dynamic allocation makes it unknown only until the frame pointer
+  restores it.
+* The register finding asks for a save first, and for "every path". A
+  register written with no save may belong to an outlined fragment of
+  a function that did save it, so that is not reported; neither is a
+  write on some paths only. Any load into the register counts as its
+  restore, wherever from, which is what `longjmp` and context switches
+  need.
+* Three things stand in for what a stripped binary does not say:
+  * *Calls that do not return.* The function after `bl abort` often
+    has no symbol, and reads as the caller returning with its frame
+    still built. Of the first version's 1,909 findings on the Debian
+    corpus, 756 were the outlined code below and nearly all the rest
+    this. A direct call followed by another function's entry, by
+    padding or by the end of the section marks its callee as one that
+    never returns, for every call of it. And at any return reached
+    after a call with no part of an epilogue since (nothing moved sp,
+    reloaded x29 or x30, or authenticated), nothing is reported.
+  * *Outlined fragments.* LLVM's outliner moves pieces of prologues and
+    epilogues into fragments that callers `bl` to (`add sp, sp, #1,
+    lsl #12 ; ldp x20, x19, [sp, #32] ; ret`), and outlines again from
+    what it outlined. A direct call to straight-line code of at most
+    64 instructions that ends in a return takes that code's effect on
+    sp and on the callee-saved registers, through up to three levels.
+    A function that is itself such straight-line code is not judged.
+    Those 756 findings were all in `sqv`, a Rust binary built for
+    size.
+  * *Fragments entered with a frame built.* A function that a branch
+    from another function enters anywhere but at its start, such as
+    GCC's `.cold` halves, is not judged. sp above its entry value is
+    reported only when every path first went below it, and not for a
+    function another one jumps to.
+* The cost of those is recall: a return reached straight after a call
+  is never reported, nor anything in a function with no branch.
+  `mov x29, #0` in `_start` and the like need no rule of their own,
+  since nothing saved x29 first.
+* Not checked: d8-d15; x18; a tail call (`b`) made with the frame
+  still built; code reached only through an indirect branch, a
+  switch's cases among it; and, in an object file, any function that
+  begins with a relocated instruction, where the walk stops.
+* Measured on 2026-12-07, with `-m aapcs64` where the code is AAPCS64.
+  "Returns" is the returns reached with sp known and judged; "signed"
+  is the authentications reached with x30 signed, each one a pair the
+  modifier check compared.
+
+  | Corpus | Instructions | Functions | Returns | Signed | Findings |
+  |---|---|---|---|---|---|
+  | 3,952 ELF files from Debian 13 on a Raspberry Pi 5, `-m aapcs64` | 219.2M | 2,202,870 | 1,868,226 | 1,497,860 | 56 |
+  | `librustc_driver`, Xcode `clang`, Firefox `libxul.so` and `XUL`, `bash`, `ssh`, `vim`, `-m aapcs64` | 100.6M | 1,143,611 | 762,979 | 6,599 | 112 |
+  | SpiderMonkey, JetStream 3 (five dumps) | 82.7M | 74,598 | 512 | 0 | 0 |
+  | V8 JIT dump | 12.9M | 15,268 | 6,575 | 0 | 1 |
+  | Homebrew `go` | 1.7M | 16,258 | 14,535 | 0 | 0 |
+
+  Every finding is the alignment one. The 56 in Debian are pixman's
+  hand-written NEON compositing functions, which open with `sub sp,
+  sp, #232` (or 88); the two Firefox builds carry the same 56. In the
+  44 that use 232, nothing between that and the `mov sp, x29` that
+  undoes it accesses memory through sp or calls, so nothing faults.
+  V8's one is `str x0, [sp, #-8]!` in a builtin that fills stack slots
+  in a loop and pushes a last single slot when the count is odd.
+  SpiderMonkey keeps its own stack pointer in x28 and moves sp only to
+  follow it. The JIT dumps and Go are not AAPCS64 and get the
+  alignment and return-address findings only; neither signs return
+  addresses.
+
+  The stack, register and return-address findings are silent on all
+  of it, so what they find is shown by the unit tests and the
+  `frame_consistency` fixture, not by a corpus.
+* No rewrite: the fix is in the prologue or epilogue that does not
+  match.
+
+
 ## exclusive-monitor retry loop foldable into an LSE atomic (feature-gated: `-m lse`)
 
 * The Armv8.0 atomic read-modify-write is a retry loop around the

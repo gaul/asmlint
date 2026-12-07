@@ -21903,6 +21903,227 @@ static void test_exclusive_pair(void)
 }
 
 
+// The -a correctness audit's fourth check (check_frame_consistency):
+// what a function owes its caller at a return.
+static const char *const kFrmSp =
+    "return with the stack pointer not restored (-m aapcs64)";
+static const char *const kFrmReg =
+    "callee-saved register not restored before return (-m aapcs64)";
+static const char *const kFrmPac =
+    "return through a signed return address that was not authenticated";
+static const char *const kFrmPacSp =
+    "return address authenticated at another stack pointer than it was "
+    "signed at";
+static const char *const kFrmAlign =
+    "stack pointer moved off 16-byte alignment";
+
+static void frm_cb(void *ctx, const armlint_finding *f, uint64_t vaddr,
+                   const uint8_t *bytes)
+{
+    (void)vaddr;
+    (void)bytes;
+    unp_seen *seen = ctx;
+    observed(f);
+    if (strcmp(f->name, kFrmSp) == 0 || strcmp(f->name, kFrmReg) == 0
+            || strcmp(f->name, kFrmPac) == 0
+            || strcmp(f->name, kFrmPacSp) == 0
+            || strcmp(f->name, kFrmAlign) == 0) {
+        seen->count++;
+        seen->last = *f;
+    }
+}
+
+// Scan the words as one function, with a symbol at offset 0 and a
+// second at `second` when that is not 0.
+static unsigned frm_scan(const uint32_t *words, size_t n, unsigned features,
+                         size_t second, unp_seen *seen)
+{
+    uint8_t code[256];
+    assert(n * 4 <= sizeof(code));
+    for (size_t i = 0; i < n; i++) {
+        write_le32(&code[4 * i], words[i]);
+    }
+    const armlint_symbol syms[2] = { { 0, "f", 0 }, { second, "g", 0 } };
+    memset(seen, 0, sizeof(*seen));
+    check_instructions(g_handle, code, n * 4, 0, false, NULL, features,
+                       syms, second != 0 ? 2 : 1, frm_cb, seen);
+    return seen->count;
+}
+
+#define FRM(features, second, ...) \
+    frm_scan((const uint32_t[]){ __VA_ARGS__ }, \
+        sizeof((const uint32_t[]){ __VA_ARGS__ }) / sizeof(uint32_t), \
+        features, second, &seen)
+
+static void test_frame_consistency(void)
+{
+    enum {
+        PUSH16 = 0xa9bf7bfd,        // stp x29, x30, [sp, #-16]!
+        POP16 = 0xa8c17bfd,         // ldp x29, x30, [sp], #16
+        PUSH32 = 0xa9be7bfd, POP32 = 0xa8c27bfd,
+        SAVE19 = 0xf9000bf3,        // str x19, [sp, #16]
+        LOAD19 = 0xf9400bf3,        // ldr x19, [sp, #16]
+        SET19 = 0xaa0003f3,         // mov x19, x0
+        CBZ2 = 0xb4000040,          // cbz x0, +8
+        CBZ4 = 0xb4000080,          // cbz x0, +16
+        MOV1 = 0x52800020,          // mov w0, #1
+        PACIASP = 0xd503233f, AUTIASP = 0xd50323bf, RETAA = 0xd65f0bff,
+        RET = 0xd65f03c0, NOP = 0xd503201f, BLR_X8 = 0xd63f0100,
+    };
+    const unsigned C = ARMLINT_AUDIT_CORRECTNESS;
+    const unsigned P = ARMLINT_AUDIT_CORRECTNESS | ARMLINT_FEATURE_AAPCS64;
+    unp_seen seen;
+
+    // One return leaves the frame: push ; cbz +16 ; pop ; ret ; mov ;
+    // ret.
+    assert(FRM(P, 0, PUSH16, CBZ4, POP16, RET, NOP, MOV1, RET) == 1);
+    assert(strcmp(seen.last.name, kFrmSp) == 0);
+    assert(seen.last.start_offset == 24 && seen.last.insn_count == 1);
+    assert(strcmp(seen.last.detail,
+        "sp is 16 bytes below where the entry at 0x0 found it") == 0);
+    assert(strcmp(seen.last.lines[0], "ret") == 0);
+    // Under the standard only, and under the audit only.
+    assert(FRM(C, 0, PUSH16, CBZ4, POP16, RET, NOP, MOV1, RET) == 0);
+    assert(FRM(ARMLINT_FEATURE_AAPCS64, 0, PUSH16, CBZ4, POP16, RET, NOP,
+               MOV1, RET) == 0);
+    // Both returns balanced.
+    assert(FRM(P, 0, PUSH16, CBZ4, POP16, RET, NOP, POP16, RET) == 0);
+    // No branch in it: it may be a fragment the outliner made, which
+    // pushes for its caller.
+    assert(FRM(P, 0, PUSH16, MOV1, RET) == 0);
+    // Popped more than pushed.
+    assert(FRM(P, 0, PUSH16, CBZ2, MOV1, POP32, RET) == 1);
+    assert(strcmp(seen.last.name, kFrmSp) == 0);
+    assert(strcmp(seen.last.detail,
+        "sp is 16 bytes above where the entry at 0x0 found it") == 0);
+    // Popped without a push is a fragment entered with a frame built.
+    assert(FRM(P, 0, CBZ2, MOV1, POP16, RET) == 0);
+    // sub/add sp, and a frame pointer that brings sp back: push ; mov
+    // x29, sp ; sub sp, sp, #32 ; cbz ; nop ; mov sp, x29 ; pop ; ret.
+    assert(FRM(P, 0, PUSH16, 0x910003fdu, 0xd10083ffu, CBZ2, NOP,
+               0x910003bfu, POP16, RET) == 0);
+    // Without the mov sp, x29 the 32 bytes stay.
+    assert(FRM(P, 0, PUSH16, 0x910003fdu, 0xd10083ffu, CBZ2, NOP, POP16,
+               RET) == 1);
+    assert(strcmp(seen.last.detail,
+        "sp is 32 bytes below where the entry at 0x0 found it") == 0);
+    // A dynamic allocation (sub sp, sp, x1) leaves sp unknown, and
+    // nothing is claimed of it...
+    assert(FRM(P, 0, PUSH16, 0x910003fdu, 0xcb2163ffu, CBZ2, NOP, POP16,
+               RET) == 0);
+    // ...until the frame pointer restores it.
+    assert(FRM(P, 0, PUSH16, 0x910003fdu, 0xcb2163ffu, CBZ2, NOP,
+               0x910003bfu, POP16, RET) == 0);
+    // Paths that disagree at a join leave it unknown too: cbz +12 ;
+    // push ; nop ; ret.
+    assert(FRM(P, 0, 0xb4000060u, PUSH16, NOP, RET) == 0);
+    // After a call with nothing of an epilogue since, the call is
+    // taken not to return: push ; cbz +12 ; pop ; ret ; blr ; ret.
+    assert(FRM(P, 0, PUSH16, 0xb4000060u, POP16, RET, BLR_X8, RET) == 0);
+    // A call whose next word is another function never returns, and
+    // so no call of that callee does: f is push ; cbz +16 ; pop ; ret
+    // ; nop ; bl g ; add sp, sp, #32 ; ret, and g at 32 is nop ; bl g
+    // with the end of the buffer behind it. Where the callee is not
+    // known for that, the add after f's call makes the return one to
+    // judge.
+    assert(FRM(P, 0, PUSH16, CBZ4, POP16, RET, NOP, 0x94000004u,
+               0x910083ffu, RET, RET, RET) == 1);
+    assert(FRM(P, 32, PUSH16, CBZ4, POP16, RET, NOP, 0x94000003u,
+               0x910083ffu, RET, NOP, 0x97ffffffu) == 0);
+
+    // A callee-saved register saved, written, and restored on one
+    // path only.
+    assert(FRM(P, 0, PUSH32, SAVE19, SET19, CBZ4, LOAD19, POP32, RET,
+               POP32, RET) == 1);
+    assert(strcmp(seen.last.name, kFrmReg) == 0);
+    assert(seen.last.start_offset == 32);
+    assert(strcmp(seen.last.detail,
+        "every path here from the entry at 0x0 writes x19 and none "
+        "reloads it") == 0);
+    assert(FRM(C, 0, PUSH32, SAVE19, SET19, CBZ4, LOAD19, POP32, RET,
+               POP32, RET) == 0);
+    // Restored on both.
+    assert(FRM(P, 0, PUSH32, SAVE19, SET19, CBZ4, LOAD19, POP32, RET,
+               LOAD19, POP32, RET) == 0);
+    // Never saved: it may be a fragment of a function that did save
+    // it, so nothing is claimed.
+    assert(FRM(P, 0, PUSH32, SET19, CBZ2, NOP, POP32, RET) == 0);
+    // Written on one path only: not every path, no claim.
+    assert(FRM(P, 0, PUSH32, SAVE19, CBZ2, SET19, POP32, RET) == 0);
+    // x29 itself: push ; mov x29, sp ; cbz ; nop ; add sp, sp, #16 ;
+    // ret returns with the caller's frame pointer lost.
+    assert(FRM(P, 0, PUSH16, 0x910003fdu, CBZ2, NOP, 0x910043ffu,
+               RET) == 1);
+    assert(strcmp(seen.last.name, kFrmReg) == 0);
+    assert(strstr(seen.last.detail, "writes x29") != NULL);
+
+    // Signed, and one return skips the authentication.
+    assert(FRM(C, 0, PACIASP, PUSH16, CBZ4, POP16, AUTIASP, RET, POP16,
+               RET) == 1);
+    assert(strcmp(seen.last.name, kFrmPac) == 0);
+    assert(seen.last.start_offset == 28);
+    assert(strcmp(seen.last.detail,
+        "every path here from the entry at 0x0 signs x30 and none "
+        "authenticates it") == 0);
+    assert(FRM(0, 0, PACIASP, PUSH16, CBZ4, POP16, AUTIASP, RET, POP16,
+               RET) == 0);
+    // Both authenticate, one by RETAA.
+    assert(FRM(C, 0, PACIASP, PUSH16, CBZ4, POP16, AUTIASP, RET, POP16,
+               RETAA) == 0);
+    // Signed on one path only: unknown at the join.
+    assert(FRM(C, 0, CBZ2, PACIASP, NOP, RET) == 0);
+    // XPACLRI strips it, which is enough.
+    assert(FRM(C, 0, PACIASP, CBZ2, NOP, 0xd50320ffu, RET) == 0);
+
+    // Authenticated with the frame still pushed: paciasp ; push ; cbz
+    // ; nop ; ldp x29, x30, [sp] ; autiasp ; add sp, sp, #16 ; ret.
+    assert(FRM(C, 0, PACIASP, PUSH16, CBZ2, NOP, 0xa9407bfdu, AUTIASP,
+               0x910043ffu, RET) == 1);
+    assert(strcmp(seen.last.name, kFrmPacSp) == 0);
+    assert(seen.last.start_offset == 20);
+    assert(strcmp(seen.last.lines[0], "autiasp") == 0);
+    assert(strcmp(seen.last.detail,
+        "sp is the modifier, and it has moved by -16 bytes since x30 was "
+        "signed (entry at 0x0)") == 0);
+    // RETAA authenticates too.
+    assert(FRM(C, 0, PACIASP, PUSH16, CBZ2, NOP, 0xa9407bfdu, RETAA) == 1);
+    assert(strcmp(seen.last.name, kFrmPacSp) == 0);
+
+    // A call into a fragment takes the fragment's effect: f is push32
+    // ; save ; set ; cbz ; mov ; bl +12 ; ret, and the callee at 28 is
+    // ldr x19, [sp, #16] ; add sp, sp, #32 ; ret.
+    assert(FRM(P, 28, PUSH32, SAVE19, SET19, CBZ2, MOV1, 0x94000002u, RET,
+               LOAD19, 0x910083ffu, RET) == 0);
+    // A callee that only pops half leaves the rest: add sp, sp, #16.
+    assert(FRM(P, 28, PUSH32, SAVE19, SET19, CBZ2, MOV1, 0x94000002u, RET,
+               LOAD19, 0x910043ffu, RET) == 1);
+    assert(strcmp(seen.last.name, kFrmSp) == 0);
+    assert(seen.last.start_offset == 24);
+    // A fragment that calls a fragment: the callee at 28 is bl +8 ;
+    // ret, and the one at 36 pops.
+    assert(FRM(P, 28, PUSH32, SAVE19, SET19, CBZ2, MOV1, 0x94000002u, RET,
+               0x94000002u, RET, LOAD19, 0x910083ffu, RET) == 0);
+
+    // sp moved by something that is not a multiple of 16, under any
+    // convention: sub sp, sp, #8 ; str x0, [sp, #-8]! ; stp x0, x1,
+    // [sp, #-24]! ; ldr x0, [sp], #4.
+    static const uint32_t off[] = {
+        0xd10023ffu, 0xf81f8fe0u, 0xa9be87e0u, 0xf84047e0u,
+    };
+    for (size_t i = 0; i < sizeof(off) / sizeof(off[0]); i++) {
+        assert(FRM(C, 0, off[i], RET) == 1);
+        assert(strcmp(seen.last.name, kFrmAlign) == 0);
+        assert(seen.last.start_offset == 0);
+        assert(i != 3 || strcmp(seen.last.detail,
+            "sp moves by 4 bytes, and an access through a misaligned sp "
+            "faults") == 0);
+        assert(FRM(0, 0, off[i], RET) == 0);
+    }
+    // Multiples of 16, and other registers.
+    assert(FRM(C, 0, 0xd10043ffu, PUSH16, 0xd1002000u, 0xf81f8c20u,
+               RET) == 0);
+}
+
 static void test_pac_zero_disc(void)
 {
     uint8_t code[16];
@@ -24775,6 +24996,12 @@ static const char *const kNoRewrite[] = {
     "call between a load-exclusive and its store-exclusive",
     "store-exclusive does not match its load-exclusive",
     "store-exclusive with no load-exclusive before it",
+    "return with the stack pointer not restored (-m aapcs64)",
+    "callee-saved register not restored before return (-m aapcs64)",
+    "return through a signed return address that was not authenticated",
+    "return address authenticated at another stack pointer than it was "
+    "signed at",
+    "stack pointer moved off 16-byte alignment",
     NULL,
 };
 
@@ -24962,6 +25189,7 @@ int main(void)
     test_unpredictable_overlap();
     test_undefined_after_call();
     test_exclusive_pair();
+    test_frame_consistency();
     test_br_x30();
     test_branch_to_next();
     test_lse_rmw();

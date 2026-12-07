@@ -235,7 +235,10 @@ which read it the other way round: what the standard says a callee
 need not keep is undefined after the call, and a read of it is a
 suspect. Those are claimed after an indirect call only, because a
 compiler that can see a direct callee may know more than the standard
-promises.
+promises. It also arms the audit's
+[frame findings](analyses.md#frame-not-as-the-caller-left-it--a-correctness)
+that rest on the standard: a return with the stack pointer moved, or
+with a saved callee-saved register not restored.
 
 ## JSON output (`--json`)
 

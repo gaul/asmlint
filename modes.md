@@ -350,7 +350,7 @@ that materializes what it could have encoded surfaces as its constants;
 see [Constant audit (`-a const`)](#constant-audit--a-const---enable-const).
 `correctness` is different in kind: its findings say the code is
 suspected wrong, where every other finding says it is longer or slower
-than it need be. It holds three checks. One is the loads, stores and
+than it need be. It holds four checks. One is the loads, stores and
 store-exclusives that are UNPREDICTABLE because two of their register
 fields name one register (`ldr x0, [x0], #8`), which one core runs and
 another traps on; see [UNPREDICTABLE register
@@ -365,6 +365,13 @@ pairing rules: a memory access or a call between the two, a store of
 another size or to another address than the load, or a store with no
 load before it; see [exclusive pair broken or
 mismatched](analyses.md#exclusive-pair-broken-or-mismatched--a-correctness).
+The fourth follows each function from its entry to its returns and
+reports a return that leaves the stack pointer moved or a saved
+callee-saved register unrestored (both with `-m aapcs64`), one through
+a signed return address that was not authenticated or was
+authenticated at another stack pointer, and any instruction that moves
+the stack pointer off 16-byte alignment; see [frame not as the caller
+left it](analyses.md#frame-not-as-the-caller-left-it--a-correctness).
 
 ## Immediate-misfit audit (`-a imm`, `--enable imm`)
 

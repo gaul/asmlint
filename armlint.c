@@ -1606,6 +1606,12 @@ struct armlint_state {
     uint32_t und_vecs;
     size_t und_call;
 
+    // check_frame_consistency: what frm_analyze found, one entry per
+    // instruction slot in ascending order. Built by check_instructions
+    // under the correctness audit; heap-owned.
+    struct frm_hit *frm_hits;
+    size_t frm_nhits;
+
     // check_exclusive_pair: what is known of the exclusive monitor on
     // the straight line that leads here (EXC_*). While a
     // load-exclusive is open, exc_load is its offset and exc_size,
@@ -1894,9 +1900,12 @@ void armlint_state_set_buffer(armlint_state *state, const uint8_t *buf,
     // Nor does the old buffer's reach map describe the new one.
     free(state->unp_reach);
     free(state->unp_entry);
+    free(state->frm_hits);
     state->unp_reach = NULL;
     state->unp_entry = NULL;
     state->unp_reach_slots = 0;
+    state->frm_hits = NULL;
+    state->frm_nhits = 0;
     free(state->branch_targets);
     state->branch_targets = scan_branch_targets(buf, len, state->features,
         &state->branch_target_slots);
@@ -1913,6 +1922,7 @@ void armlint_state_destroy(armlint_state *state)
         free(state->branch_targets);
         free(state->unp_reach);
         free(state->unp_entry);
+        free(state->frm_hits);
     }
     free(state);
 }
@@ -1924,6 +1934,7 @@ void armlint_state_reset(armlint_state *state)
     free(state->branch_targets);
     free(state->unp_reach);
     free(state->unp_entry);
+    free(state->frm_hits);
     memset(state, 0, sizeof(*state));
 }
 
@@ -28289,6 +28300,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_unpredictable_overlap,
     check_undefined_after_call,
     check_exclusive_pair,
+    check_frame_consistency,
     check_and_lo32_mov,
     check_and_known_noop, // reads wzx_*: must precede its owner
     check_redundant_zext,
@@ -29306,6 +29318,786 @@ bool check_exclusive_pair(armlint_state *state, const cs_insn *insn,
     return false;
 }
 
+// === Frame consistency ===
+//
+// What a function owes its caller at a return: the stack pointer
+// where it found it, the callee-saved registers as they were, and a
+// return address that, if it was signed, has been authenticated. The
+// facts below are tracked from a function's entry along every path
+// the direct branches allow, met where paths join, and judged at each
+// return once they have settled.
+#define FRM_UNK INT32_MIN
+enum { FRM_PAC_NONE, FRM_PAC_SIGNED, FRM_PAC_UNK };
+enum { FRM_HIT_PAC = 1, FRM_HIT_PAC_SP, FRM_HIT_SP, FRM_HIT_REG };
+
+// sp and fp are the stack pointer and x29 less the stack pointer's
+// value at entry, or FRM_UNK. saved has bit r - 19 set when every
+// path here stored x<r> (19..29) to the stack before writing it, and
+// dirty when every path wrote it since by something other than a load
+// and has not loaded it again. pac says whether x30 was signed, and
+// pac_sp what sp was when it was. pushed is set when every path here
+// has had sp below its value at entry. raw is set when on some path a
+// call has returned and nothing since has moved sp, reloaded x29 or
+// x30, or authenticated: no part of an epilogue has run.
+typedef struct {
+    int32_t sp, fp, pac_sp;
+    uint16_t saved, dirty;
+    uint8_t pac;
+    uint8_t pushed;
+    uint8_t raw;
+    uint8_t seen;
+} frm_fact;
+
+// The targets of direct calls that do not return, as slot numbers
+// relative to the buffer (a PLT stub lies outside it): an open-
+// addressed set.
+typedef struct {
+    int64_t *keys;
+    size_t cap, count;
+} frm_set;
+
+#define FRM_SET_EMPTY INT64_MIN
+
+static bool frm_set_has(const frm_set *set, int64_t key)
+{
+    if (set->cap == 0) {
+        return false;
+    }
+    size_t i = (size_t)((uint64_t)key * 0x9E3779B97F4A7C15ull) & (set->cap - 1);
+    while (set->keys[i] != FRM_SET_EMPTY) {
+        if (set->keys[i] == key) {
+            return true;
+        }
+        i = (i + 1) & (set->cap - 1);
+    }
+    return false;
+}
+
+static void frm_set_add(frm_set *set, int64_t key)
+{
+    if (frm_set_has(set, key)) {
+        return;
+    }
+    if (2 * (set->count + 1) > set->cap) {
+        frm_set grown = { NULL, set->cap != 0 ? 2 * set->cap : 64, 0 };
+        grown.keys = malloc(grown.cap * sizeof(*grown.keys));
+        if (grown.keys == NULL) {
+            return;
+        }
+        for (size_t i = 0; i < grown.cap; i++) {
+            grown.keys[i] = FRM_SET_EMPTY;
+        }
+        for (size_t i = 0; i < set->cap; i++) {
+            if (set->keys[i] != FRM_SET_EMPTY) {
+                frm_set_add(&grown, set->keys[i]);
+            }
+        }
+        free(set->keys);
+        *set = grown;
+    }
+    size_t i = (size_t)((uint64_t)key * 0x9E3779B97F4A7C15ull) & (set->cap - 1);
+    while (set->keys[i] != FRM_SET_EMPTY) {
+        i = (i + 1) & (set->cap - 1);
+    }
+    set->keys[i] = key;
+    set->count++;
+}
+
+// The slot a BL at `slot` calls, wherever that is.
+static int64_t frm_callee(uint32_t op, size_t slot)
+{
+    return (int64_t)slot + ((int64_t)((op & 0x3FFFFFFu) ^ 0x2000000u)
+        - 0x2000000);
+}
+
+struct frm_hit {
+    uint32_t slot;
+    uint32_t entry;
+    int32_t a, b;
+    uint8_t kind;
+    uint8_t reg;
+};
+
+static bool frm_signs(uint32_t op, bool *with_sp)
+{
+    *with_sp = op == 0xD503233Fu || op == 0xD503237Fu       // paciasp/bsp
+        || op == 0xDAC103FEu || op == 0xDAC107FEu;          // pacia/b x30, sp
+    return *with_sp || op == 0xD503231Fu || op == 0xD503235Fu;  // paciaz/bz
+}
+
+static bool frm_authenticates(uint32_t op, bool *with_sp)
+{
+    *with_sp = op == 0xD50323BFu || op == 0xD50323FFu       // autiasp/bsp
+        || op == 0xDAC113FEu || op == 0xDAC117FEu           // autia/b x30, sp
+        || op == 0xD65F0BFFu || op == 0xD65F0FFFu;          // retaa/retab
+    return *with_sp || op == 0xD503239Fu || op == 0xD50323DFu   // autiaz/bz
+        || op == 0xD50320FFu                                // xpaclri
+        || op == 0xDAC143FEu || op == 0xDAC147FEu;          // xpaci/d x30
+}
+
+// The signed amount by which the instruction moves sp when it does so
+// by a constant: add/sub sp, sp, #imm and a load or store that writes
+// sp back. False when it leaves sp alone or sets it some other way.
+static bool frm_sp_step(uint32_t op, int32_t *step)
+{
+    unsigned rd = op & 0x1Fu, rn = (op >> 5) & 0x1Fu;
+    if ((op & 0xBF800000u) == 0x91000000u && rd == 31u && rn == 31u) {
+        int32_t imm = (int32_t)((op >> 10) & 0xFFFu);
+        if ((op >> 22) & 1u) {
+            imm <<= 12;
+        }
+        *step = ((op >> 30) & 1u) ? -imm : imm;
+        return true;
+    }
+    if (rn != 31u) {
+        return false;
+    }
+    if ((op & 0x3B200400u) == 0x38000400u) {
+        *step = (int32_t)(((op >> 12) & 0x1FFu) ^ 0x100u) - 0x100;
+        return true;
+    }
+    if ((op & 0x3A800000u) == 0x28800000u) {
+        unsigned opc = op >> 30;
+        int32_t scale;
+        if ((op >> 26) & 1u) {
+            if (opc == 3u) {
+                return false;
+            }
+            scale = 4 << opc;
+        } else if (opc == 2u) {
+            scale = 8;
+        } else if (opc == 0u || ((op >> 22) & 1u) != 0) {
+            scale = 4;                          // W pairs, ldpsw
+        } else {
+            return false;                       // stgp
+        }
+        *step = ((int32_t)(((op >> 15) & 0x7Fu) ^ 0x40u) - 0x40) * scale;
+        return true;
+    }
+    return false;
+}
+
+// Every encoding that can set sp: what insn_writes_sp knows, the
+// logical immediates (and sp, x9, #-16) and a SIMD structure load or
+// store that post-increments it.
+static bool frm_writes_sp(uint32_t op)
+{
+    if (insn_writes_sp(op)) {
+        return true;
+    }
+    if ((op & 0x1F800000u) == 0x12000000u && ((op >> 29) & 3u) != 3u
+            && (op & 0x1Fu) == 31u) {
+        return true;
+    }
+    return (op & 0xBE800000u) == 0x0C800000u && ((op >> 5) & 0x1Fu) == 31u;
+}
+
+static void frm_step(const cs_insn *insn, uint32_t op, frm_fact *f)
+{
+    unsigned rd = op & 0x1Fu, rn = (op >> 5) & 0x1Fu;
+    uint32_t written = insn_gpr_write_mask(insn);
+    bool fp_done = false;
+    int32_t step;
+    bool with_sp;
+
+    // The return address first: it is signed against sp as it is
+    // before this instruction.
+    if (frm_signs(op, &with_sp)) {
+        f->pac = FRM_PAC_SIGNED;
+        f->pac_sp = with_sp ? f->sp : FRM_UNK;
+    } else if (frm_authenticates(op, &with_sp)) {
+        f->pac = FRM_PAC_NONE;
+        f->raw = 0;
+    } else if (((written >> 30) & 1u) != 0 && ((op >> 25) & 5u) != 4u
+            && (op & 0xFC000000u) != 0x94000000u
+            && (op & 0xFE000000u) != 0xD6000000u) {
+        // x30 set by something other than a reload or a call.
+        f->pac = FRM_PAC_UNK;
+    }
+
+    if (((written >> 30) & 1u) != 0 && ((op >> 25) & 5u) == 4u) {
+        f->raw = 0;                             // x30 reloaded
+    }
+
+    if (frm_sp_step(op, &step)) {
+        if (f->sp != FRM_UNK) {
+            f->sp += step;
+        }
+    } else if ((op & 0xBF800000u) == 0x91000000u && (rd == 31u || rd == 29u)
+            && (rn == 31u || rn == 29u)) {
+        // add/sub between sp and x29: mov x29, sp ; add x29, sp, #16 ;
+        // mov sp, x29 ; sub sp, x29, #16.
+        int32_t imm = (int32_t)((op >> 10) & 0xFFFu);
+        if ((op >> 22) & 1u) {
+            imm <<= 12;
+        }
+        if ((op >> 30) & 1u) {
+            imm = -imm;
+        }
+        int32_t from = rn == 31u ? f->sp : f->fp;
+        int32_t to = from == FRM_UNK ? FRM_UNK : from + imm;
+        if (rd == 31u) {
+            f->sp = to;
+        } else {
+            f->fp = to;
+            fp_done = true;
+        }
+    } else if (frm_writes_sp(op)) {
+        f->sp = FRM_UNK;
+    }
+    if (!fp_done && ((written >> 29) & 1u) != 0) {
+        f->fp = FRM_UNK;
+    }
+    if (frm_writes_sp(op) || ((op & 0xBF800000u) == 0x91000000u && rd == 31u)) {
+        f->raw = 0;
+    }
+    if (f->sp != FRM_UNK && f->sp < 0) {
+        f->pushed = 1;
+    }
+
+    // The callee-saved registers. A load into one is taken for its
+    // restore, wherever from; a write is certain only when the
+    // register is the destination field of a data-processing word,
+    // since the access model errs toward more writes.
+    unsigned cls = (op >> 25) & 0xFu;
+    bool load_store = (cls & 5u) == 4u;
+    bool data = (cls & 0xEu) == 0x8u || (cls & 7u) == 5u || (cls & 7u) == 7u;
+    // A store of general registers through sp or x29: stp (bit 22
+    // clear in the pair class) or str (bits 23..22 clear).
+    bool pair = (op & 0x3E000000u) == 0x28000000u && ((op >> 22) & 1u) == 0;
+    bool single = (op & 0x3E000000u) == 0x38000000u
+        && ((op >> 22) & 3u) == 0 && (op >> 30) == 3u;
+    if ((pair || single) && (rn == 31u || rn == 29u)) {
+        unsigned rt2 = pair ? (op >> 10) & 0x1Fu : rd;
+        for (unsigned r = 19; r <= 29; r++) {
+            if ((rd == r || rt2 == r)
+                    && ((f->dirty >> (r - 19)) & 1u) == 0) {
+                f->saved |= (uint16_t)(1u << (r - 19));
+            }
+        }
+    }
+    for (unsigned r = 19; r <= 29; r++) {
+        if (((written >> r) & 1u) == 0) {
+            continue;
+        }
+        if (load_store) {
+            f->dirty &= (uint16_t)~(1u << (r - 19));
+            if (r == 29) {
+                f->raw = 0;
+            }
+        } else if (data && rd == r) {
+            f->dirty |= (uint16_t)(1u << (r - 19));
+        }
+    }
+}
+
+// Meet `in` into the fact held for a slot; true when that changed it.
+static bool frm_meet(frm_fact *held, const frm_fact *in)
+{
+    if (!held->seen) {
+        *held = *in;
+        held->seen = 1;
+        return true;
+    }
+    frm_fact was = *held;
+    if (held->sp != in->sp) {
+        held->sp = FRM_UNK;
+    }
+    if (held->fp != in->fp) {
+        held->fp = FRM_UNK;
+    }
+    held->dirty &= in->dirty;
+    held->saved &= in->saved;
+    held->pushed &= in->pushed;
+    held->raw |= in->raw;
+    if (held->pac != in->pac) {
+        held->pac = FRM_PAC_UNK;
+    } else if (held->pac_sp != in->pac_sp) {
+        held->pac_sp = FRM_UNK;
+    }
+    return memcmp(&was, held, sizeof(was)) != 0;
+}
+
+// True when some entry lies in slots (lo, hi].
+static bool frm_entry_within(const uint8_t *entry, size_t lo, size_t hi)
+{
+    for (size_t s = lo + 1; s <= hi; s++) {
+        if ((s & 7u) == 0 && s + 8 <= hi && entry[s >> 3] == 0) {
+            s += 7;
+            continue;
+        }
+        if ((entry[s >> 3] >> (s & 7u)) & 1u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The target slot of a direct branch, calls included; false for
+// anything else or a target outside the buffer.
+static bool frm_branch(uint32_t op, size_t slot, size_t slots, size_t *target)
+{
+    int64_t disp;
+    if ((op & 0x7C000000u) == 0x14000000u) {
+        disp = (int64_t)((op & 0x3FFFFFFu) ^ 0x2000000u) - 0x2000000;
+    } else if ((op & 0xFF000000u) == 0x54000000u
+            || (op & 0x7E000000u) == 0x34000000u) {
+        disp = (int64_t)(((op >> 5) & 0x7FFFFu) ^ 0x40000u) - 0x40000;
+    } else if ((op & 0x7E000000u) == 0x36000000u) {
+        disp = (int64_t)(((op >> 5) & 0x3FFFu) ^ 0x2000u) - 0x2000;
+    } else {
+        return false;
+    }
+    int64_t t = (int64_t)slot + disp;
+    if (t < 0 || (uint64_t)t >= slots) {
+        return false;
+    }
+    *target = (size_t)t;
+    return true;
+}
+
+static void frm_add_hit(armlint_state *state, size_t *cap, size_t slot,
+                        size_t entry, unsigned kind, unsigned reg,
+                        int32_t a, int32_t b)
+{
+    if (state->frm_nhits == *cap) {
+        size_t grown = *cap != 0 ? 2 * *cap : 64;
+        struct frm_hit *hits = realloc(state->frm_hits,
+            grown * sizeof(*hits));
+        if (hits == NULL) {
+            return;
+        }
+        state->frm_hits = hits;
+        *cap = grown;
+    }
+    struct frm_hit *hit = &state->frm_hits[state->frm_nhits++];
+    hit->slot = (uint32_t)slot;
+    hit->entry = (uint32_t)entry;
+    hit->kind = (uint8_t)kind;
+    hit->reg = (uint8_t)reg;
+    hit->a = a;
+    hit->b = b;
+}
+
+// What a direct call does to the caller's frame when its callee is
+// not a function but a fragment of one. LLVM's outliner moves runs of
+// instructions out of function bodies, pieces of prologues and
+// epilogues among them (add sp, sp, #1, lsl #12 ; ldp x20, x19, [sp,
+// #32] ; ret), and the caller's facts must take what the fragment
+// does. A fragment is straight-line code of at most 64 instructions;
+// one that leaves sp where it was and touches no callee-saved
+// register it has not first stored changes nothing, and that is every
+// ordinary small function too.
+typedef struct {
+    int32_t net;
+    uint32_t stored, touched;
+    bool pac;
+} frm_effect;
+
+// Walk the straight line from `callee` into `e`; false when it is not
+// a fragment that returns (it branches, runs on past 64 instructions
+// or into the next function, or ends in a jump). A fragment may call
+// another -- the outliner outlines from what it has already outlined
+// -- and takes that one's effect in turn.
+static bool frm_fragment(const armlint_state *state, size_t callee,
+                         unsigned depth, frm_effect *e)
+{
+    size_t slots = state->unp_reach_slots;
+    for (size_t i = 0; ; i++) {
+        if (i == 64 || callee + i >= slots) {
+            return false;
+        }
+        uint32_t op = buf_word_at(state->buf, (callee + i) * 4);
+        unsigned rd = op & 0x1Fu, rn = (op >> 5) & 0x1Fu;
+        unsigned rt2 = (op >> 10) & 0x1Fu;
+        if ((op & 0xFF000000u) == 0x54000000u
+                || (op & 0x7E000000u) == 0x34000000u
+                || (op & 0x7E000000u) == 0x36000000u) {
+            return false;                       // it branches: a function
+        }
+        if (i != 0 && und_bit(state->unp_entry, slots, (callee + i) * 4)) {
+            return false;                       // ran into the next one
+        }
+        if (unp_ends_flow(op)) {
+            // Only a return hands the frame back as the fragment left
+            // it; a jump leads to code this does not follow.
+            if (op == 0xD65F0BFFu || op == 0xD65F0FFFu) {
+                e->pac = true;                  // retaa, retab
+                return true;
+            }
+            return op == 0xD65F03C0u;
+        }
+        int32_t step;
+        bool with_sp;
+        size_t target;
+        if ((op & 0xFC000000u) == 0x94000000u) {
+            frm_effect inner = { 0, 0, 0, false };
+            if (depth < 3 && frm_branch(op, callee + i, slots, &target)
+                    && frm_fragment(state, target, depth + 1, &inner)) {
+                e->net = e->net == FRM_UNK || inner.net == FRM_UNK
+                    ? FRM_UNK : e->net + inner.net;
+                e->touched |= inner.touched & ~e->stored;
+                e->pac |= inner.pac;
+            }
+            continue;
+        }
+        if (frm_sp_step(op, &step)) {
+            if (e->net != FRM_UNK) {
+                e->net += step;
+            }
+        } else if (frm_writes_sp(op)
+                || ((op & 0xBF800000u) == 0x91000000u && rd == 31u)) {
+            e->net = FRM_UNK;
+        }
+        e->pac |= frm_signs(op, &with_sp) || frm_authenticates(op, &with_sp);
+        unsigned cls = (op >> 25) & 0xFu;
+        if ((op & 0x3E000000u) == 0x28000000u) {
+            uint32_t both = (1u << rd) | (1u << rt2);
+            if ((op >> 22) & 1u) {
+                e->touched |= both & ~e->stored;
+            } else if (rn == 31u || rn == 29u) {
+                e->stored |= both;
+            }
+        } else if ((op & 0x3E000000u) == 0x38000000u) {
+            if (((op >> 22) & 3u) != 0) {
+                e->touched |= (1u << rd) & ~e->stored;
+            } else if (rn == 31u || rn == 29u) {
+                e->stored |= 1u << rd;
+            }
+        } else if ((cls & 0xEu) == 0x8u || (cls & 7u) == 5u
+                || (cls & 7u) == 7u) {
+            e->touched |= (1u << rd) & ~e->stored;
+        }
+    }
+}
+
+static void frm_call(const armlint_state *state, size_t callee, frm_fact *f)
+{
+    frm_effect e = { 0, 0, 0, false };
+    if (!frm_fragment(state, callee, 0, &e)) {
+        return;
+    }
+    int32_t net = e.net;
+    uint32_t touched = e.touched;
+    bool pac = e.pac;
+    if (net != 0) {
+        f->sp = net == FRM_UNK || f->sp == FRM_UNK ? FRM_UNK : f->sp + net;
+        f->raw = 0;
+        if (f->sp != FRM_UNK && f->sp < 0) {
+            f->pushed = 1;
+        }
+    }
+    uint16_t mask = (uint16_t)((touched >> 19) & 0x7FFu);
+    f->dirty &= (uint16_t)~mask;
+    f->saved &= (uint16_t)~mask;
+    if ((touched >> 29) & 1u) {
+        f->fp = FRM_UNK;
+    }
+    if (((touched >> 29) & 3u) != 0) {
+        f->raw = 0;
+    }
+    if (pac) {
+        f->pac = FRM_PAC_UNK;
+        f->raw = 0;
+    }
+}
+
+// One function: slots [first, end). Returns false when the facts did
+// not settle within the work allowed, and then nothing is reported.
+static bool frm_function(armlint_state *state, csh handle, cs_insn *insn,
+                         size_t first, size_t end, frm_fact *facts,
+                         unp_stack *st, size_t *cap, const frm_set *noret,
+                         bool tail)
+{
+    size_t n = end - first;
+    memset(facts, 0, n * sizeof(*facts));
+    frm_fact at_entry = { 0, FRM_UNK, FRM_UNK, 0, 0, FRM_PAC_NONE, 0, 0, 0 };
+    frm_meet(&facts[0], &at_entry);
+    st->top = 0;
+    unp_push(st, first);
+    size_t budget = 24 * n + 256;
+    while (st->top > 0) {
+        size_t slot = st->slots[--st->top];
+        for (;;) {
+            if (budget-- == 0) {
+                return false;
+            }
+            size_t off = slot * 4;
+            if (!und_bit(state->unp_reach, state->unp_reach_slots, off)
+                    || v8pool_skip_bytes(state->features, state->buf + off,
+                        state->buf_len - off) != 0) {
+                break;
+            }
+            const uint8_t *code = state->buf + off;
+            size_t size = 4;
+            uint64_t address = off;
+            if (!cs_disasm_iter(handle, &code, &size, &address, insn)) {
+                break;
+            }
+            uint32_t op = buf_word_at(state->buf, off);
+            frm_fact out = facts[slot - first];
+            frm_step(insn, op, &out);
+            size_t target;
+            bool call = (op & 0xFC000000u) == 0x94000000u;
+            bool blr = (op & 0xFE000000u) == 0xD6000000u
+                && ((op >> 21) & 7u) == 1u;
+            if (call || blr) {
+                out.raw = 1;
+            }
+            if (call && frm_branch(op, slot, state->unp_reach_slots,
+                    &target)) {
+                frm_call(state, target, &out);
+            }
+            if (!call && frm_branch(op, slot, state->unp_reach_slots, &target)
+                    && target >= first && target < end
+                    && frm_meet(&facts[target - first], &out)) {
+                unp_push(st, target);
+            }
+            if (unp_ends_flow(op) || slot + 1 >= end
+                    || (call && frm_set_has(noret, frm_callee(op, slot)))
+                    || !frm_meet(&facts[slot + 1 - first], &out)) {
+                break;
+            }
+            slot++;
+        }
+    }
+
+    // A function with no branch in it and at most 64 instructions may
+    // itself be such a fragment, and is not judged.
+    size_t seen = 0;
+    bool branches = false;
+    for (size_t i = 0; i < n; i++) {
+        if (!facts[i].seen) {
+            continue;
+        }
+        seen++;
+        uint32_t op = buf_word_at(state->buf, (first + i) * 4);
+        size_t target;
+        branches |= (op & 0xFC000000u) != 0x94000000u
+            && (op & 0xFC000000u) != 0x14000000u
+            && frm_branch(op, first + i, state->unp_reach_slots, &target);
+    }
+    if (!branches && seen <= 64) {
+        return true;
+    }
+
+    bool pcs = (state->features & ARMLINT_FEATURE_AAPCS64) != 0;
+    for (size_t i = 0; i < n; i++) {
+        const frm_fact *f = &facts[i];
+        if (!f->seen || f->raw) {
+            continue;
+        }
+        uint32_t op = buf_word_at(state->buf, (first + i) * 4);
+        bool with_sp;
+        bool auth = frm_authenticates(op, &with_sp);
+        bool ret = op == 0xD65F03C0u;
+        bool reta = op == 0xD65F0BFFu || op == 0xD65F0FFFu;
+        if (auth && with_sp && f->pac == FRM_PAC_SIGNED
+                && f->pac_sp != FRM_UNK && f->sp != FRM_UNK
+                && f->pac_sp != f->sp) {
+            frm_add_hit(state, cap, first + i, first, FRM_HIT_PAC_SP, 0,
+                f->pac_sp, f->sp);
+        } else if (ret && f->pac == FRM_PAC_SIGNED) {
+            frm_add_hit(state, cap, first + i, first, FRM_HIT_PAC, 0, 0, 0);
+        } else if ((ret || reta) && pcs && f->sp != FRM_UNK
+                && (f->sp < 0 || (f->sp > 0 && !tail && f->pushed))) {
+            frm_add_hit(state, cap, first + i, first, FRM_HIT_SP, 0,
+                f->sp, 0);
+        } else if ((ret || reta) && pcs && (f->dirty & f->saved) != 0) {
+            unsigned r = 19;
+            while ((((f->dirty & f->saved) >> (r - 19)) & 1u) == 0) {
+                r++;
+            }
+            frm_add_hit(state, cap, first + i, first, FRM_HIT_REG, r, 0, 0);
+        }
+    }
+    return true;
+}
+
+// Analyze every function the reach walk found an entry for. A
+// function is the slots from one entry to the next. One that a branch
+// from another function enters anywhere but at its start is a
+// fragment of that other -- GCC's .cold halves, a shared tail -- and
+// arrives with a frame already built, so it is not judged.
+static void frm_analyze(armlint_state *state, csh handle)
+{
+    free(state->frm_hits);
+    state->frm_hits = NULL;
+    state->frm_nhits = 0;
+    size_t slots = state->unp_reach_slots;
+    const uint8_t *entry = state->unp_entry;
+    if (state->unp_reach == NULL || entry == NULL || slots == 0) {
+        return;
+    }
+    uint8_t *side = calloc((slots + 7) / 8, 1);
+    uint8_t *tail = calloc((slots + 7) / 8, 1);
+    cs_insn *insn = cs_malloc(handle);
+    frm_set noret = { NULL, 0, 0 };
+    if (side == NULL || tail == NULL || insn == NULL) {
+        free(side);
+        free(tail);
+        if (insn != NULL) {
+            cs_free(insn, 1);
+        }
+        return;
+    }
+    for (size_t slot = 0; slot < slots; slot++) {
+        if ((slot & 7u) == 0 && state->unp_reach[slot >> 3] == 0) {
+            slot += 7;
+            continue;
+        }
+        if (!und_bit(state->unp_reach, slots, slot * 4)) {
+            continue;
+        }
+        uint32_t op = buf_word_at(state->buf, slot * 4);
+        size_t target;
+        if ((op & 0xFC000000u) == 0x94000000u) {
+            // A call with nothing of its function after it -- the
+            // next function, padding, or the end -- does not return,
+            // and then no call of that callee does. Without this the
+            // function after `bl abort`, when it has no symbol, reads
+            // as the caller returning with its frame still built.
+            uint32_t next = slot + 1 < slots
+                ? buf_word_at(state->buf, (slot + 1) * 4) : 0;
+            if (slot + 1 >= slots || und_bit(entry, slots, (slot + 1) * 4)
+                    || (next & 0xFFFF0000u) == 0) {
+                frm_set_add(&noret, frm_callee(op, slot));
+            }
+            continue;
+        }
+        if (!frm_branch(op, slot, slots, &target)) {
+            continue;
+        }
+        bool crosses = target > slot ? frm_entry_within(entry, slot, target)
+            : frm_entry_within(entry, target, slot);
+        if (!crosses) {
+            continue;
+        }
+        if (und_bit(entry, slots, target * 4)) {
+            tail[target >> 3] |= (uint8_t)(1u << (target & 7u));
+        } else {
+            side[target >> 3] |= (uint8_t)(1u << (target & 7u));
+        }
+    }
+
+    frm_fact *facts = NULL;
+    size_t facts_cap = 0, hits_cap = 0;
+    unp_stack st = { NULL, 0, 0 };
+    size_t first = 0;
+    while (first < slots && !und_bit(entry, slots, first * 4)) {
+        first++;
+    }
+    while (first < slots) {
+        size_t end = first + 1;
+        bool entered = false;
+        while (end < slots && !und_bit(entry, slots, end * 4)) {
+            entered |= ((side[end >> 3] >> (end & 7u)) & 1u) != 0;
+            end++;
+        }
+        size_t n = end - first;
+        if (!entered && n <= ((size_t)1 << 18)) {
+            if (n > facts_cap) {
+                frm_fact *grown = realloc(facts, n * sizeof(*facts));
+                if (grown == NULL) {
+                    break;
+                }
+                facts = grown;
+                facts_cap = n;
+            }
+            size_t before = state->frm_nhits;
+            if (!frm_function(state, handle, insn, first, end, facts, &st,
+                    &hits_cap, &noret,
+                    ((tail[first >> 3] >> (first & 7u)) & 1u) != 0)) {
+                state->frm_nhits = before;
+            }
+        }
+        first = end;
+    }
+    free(facts);
+    free(st.slots);
+    free(side);
+    free(tail);
+    free(noret.keys);
+    cs_free(insn, 1);
+}
+
+bool check_frame_consistency(armlint_state *state, const cs_insn *insn,
+                             size_t offset, armlint_finding *out)
+{
+    if (insn->size != 4 || !(state->features & ARMLINT_AUDIT_CORRECTNESS)) {
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+    const char *name = NULL;
+    char detail[ARMLINT_FINDING_DETAIL_LEN];
+    int32_t step;
+
+    // The hits are in slot order, and so are the calls.
+    size_t lo = 0, hi = state->frm_nhits;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if ((size_t)state->frm_hits[mid].slot * 4 < offset) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo < state->frm_nhits
+            && (size_t)state->frm_hits[lo].slot * 4 == offset) {
+        const struct frm_hit *hit = &state->frm_hits[lo];
+        size_t entry = (size_t)hit->entry * 4;
+        switch (hit->kind) {
+        case FRM_HIT_PAC:
+            name = "return through a signed return address that was not "
+                "authenticated";
+            snprintf(detail, sizeof(detail),
+                "every path here from the entry at 0x%zx signs x30 and "
+                "none authenticates it", entry);
+            break;
+        case FRM_HIT_PAC_SP:
+            name = "return address authenticated at another stack pointer "
+                "than it was signed at";
+            snprintf(detail, sizeof(detail),
+                "sp is the modifier, and it has moved by %d bytes since "
+                "x30 was signed (entry at 0x%zx)", hit->b - hit->a, entry);
+            break;
+        case FRM_HIT_SP:
+            name = "return with the stack pointer not restored (-m aapcs64)";
+            snprintf(detail, sizeof(detail),
+                "sp is %d bytes %s where the entry at 0x%zx found it",
+                hit->a < 0 ? -hit->a : hit->a,
+                hit->a < 0 ? "below" : "above", entry);
+            break;
+        default:
+            name = "callee-saved register not restored before return "
+                "(-m aapcs64)";
+            snprintf(detail, sizeof(detail),
+                "every path here from the entry at 0x%zx writes x%u and "
+                "none reloads it", entry, hit->reg);
+            break;
+        }
+    } else if (frm_sp_step(op, &step) && (step & 15) != 0
+            && (state->unp_reach == NULL
+                || und_bit(state->unp_reach, state->unp_reach_slots,
+                    offset))) {
+        name = "stack pointer moved off 16-byte alignment";
+        snprintf(detail, sizeof(detail),
+            "sp moves by %d bytes, and an access through a misaligned sp "
+            "faults", step);
+    }
+    if (name == NULL) {
+        return false;
+    }
+    out->name = name;
+    out->start_offset = offset;
+    out->insn_count = 1;
+    clear_finding_strings(out);
+    snprintf(out->detail, sizeof(out->detail), "%s", detail);
+    snprintf(out->lines[0], sizeof(out->lines[0]), "%s%s%s",
+        insn->mnemonic, insn->op_str[0] != '\0' ? " " : "", insn->op_str);
+    return true;
+}
+
 // Stream the byte buffer one instruction at a time. cs_disasm would
 // require allocating a cs_insn for every instruction up front (5+ GB on
 // a 100 MB text section) and silently stops at the first undecodable
@@ -29348,6 +30140,7 @@ int check_instructions(csh handle, const uint8_t *inst, size_t len,
     bool correctness = (features & ARMLINT_AUDIT_CORRECTNESS) != 0;
     if (correctness) {
         unp_walk(state, base_addr, symbols, nsymbols);
+        frm_analyze(state, handle);
     }
 
     while (size >= 4) {

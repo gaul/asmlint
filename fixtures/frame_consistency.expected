@@ -1,0 +1,37 @@
+return with the stack pointer not restored (-m aapcs64) at offset: 0x4c <_stack+0x18>: sp is 16 bytes below where the entry at 0x34 found it (1 instructions)
+  ret
+
+return with the stack pointer not restored (-m aapcs64) at offset: 0x68 <_popped+0x10>: sp is 16 bytes above where the entry at 0x58 found it (1 instructions)
+  ret
+
+callee-saved register not restored before return (-m aapcs64) at offset: 0x8c <_saved+0x20>: every path here from the entry at 0x6c writes x19 and none reloads it (1 instructions)
+  ret
+
+return through a signed return address that was not authenticated at offset: 0xac <_signed+0x1c>: every path here from the entry at 0x90 signs x30 and none authenticates it (1 instructions)
+  ret
+
+return address authenticated at another stack pointer than it was signed at at offset: 0xc4 <_modifier+0x14>: sp is the modifier, and it has moved by -16 bytes since x30 was signed (entry at 0xb0) (1 instructions)
+  autiasp
+
+stack pointer moved off 16-byte alignment at offset: 0xf4 <_aligned>: sp moves by -8 bytes, and an access through a misaligned sp faults (1 instructions)
+  sub sp, sp, #8
+
+stack pointer moved off 16-byte alignment at offset: 0xf8 <_aligned+0x4>: sp moves by -8 bytes, and an access through a misaligned sp faults (1 instructions)
+  str x0, [sp, #-8]!
+
+Optimization opportunities by type:
+       2  return with the stack pointer not restored (-m aapcs64)
+       2  stack pointer moved off 16-byte alignment
+       1  callee-saved register not restored before return (-m aapcs64)
+       1  return address authenticated at another stack pointer than it was signed at
+       1  return through a signed return address that was not authenticated
+
+Optimization opportunities by function:
+       2  _aligned
+       1  _modifier
+       1  _popped
+       1  _saved
+       1  _signed
+       1  _stack
+
+7 optimization opportunities in 69 instructions

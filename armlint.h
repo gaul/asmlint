@@ -236,8 +236,9 @@ void armlint_state_reset(armlint_state *state);
 // checks: the memory accesses the architecture leaves UNPREDICTABLE
 // because two register fields overlap (check_unpredictable_overlap),
 // reads of what a call left undefined (check_undefined_after_call),
-// and load-exclusive/store-exclusive pairs that break the pairing
-// rules (check_exclusive_pair).
+// load-exclusive/store-exclusive pairs that break the pairing rules
+// (check_exclusive_pair), and returns that leave the frame wrong
+// (check_frame_consistency).
 #define ARMLINT_AUDIT_CORRECTNESS (1u << 19)
 
 // Enable ISA-extension-gated checks (a bitmask of ARMLINT_FEATURE_*).
@@ -1056,6 +1057,40 @@ bool check_undefined_after_call(armlint_state *state, const cs_insn *insn,
 // needs check_instructions. No rewrite.
 bool check_exclusive_pair(armlint_state *state, const cs_insn *insn,
                           size_t offset, armlint_finding *out);
+
+// Correctness audit, fourth check: what a function owes its caller at
+// a return. Five findings.
+//
+// "return with the stack pointer not restored (-m aapcs64)" and
+// "callee-saved register not restored before return (-m aapcs64)":
+// at a RET, sp is not where the function's entry found it, or one of
+// x19..x29 was stored to the stack, then written, and not loaded
+// again on any path here. "return through a signed return address
+// that was not authenticated": PACIASP (or the B-key, zero-modifier
+// or PACIA x30, sp forms) and a plain RET with no authentication or
+// strip between. "return address authenticated at another stack
+// pointer than it was signed at": AUTIASP or RETAA with sp moved since
+// the signing. "stack pointer moved off 16-byte alignment": ADD/SUB
+// sp, sp, #imm or a writeback through sp by an amount that is not a
+// multiple of 16, reported at the instruction with no path needed.
+//
+// The first four are computed by check_instructions before the scan
+// (frm_analyze) and only reported here, so a caller that drives the
+// registry itself gets the alignment finding alone. A function is
+// the code from one entry of the reach walk to the next; the pass
+// follows fall-through and in-function direct branches, tracking sp
+// and x29 as offsets from sp at entry, the saved and written
+// callee-saved registers, and the signing of x30, with disagreement
+// at a join becoming unknown and unknown never reported. A direct
+// call followed by another entry, padding or the end marks its callee
+// as not returning; a return reached after a call with no part of an
+// epilogue since is not judged; a direct call to straight-line code
+// of at most 64 instructions (an outlined fragment) applies that
+// code's effect on sp and the registers; and a function that is such
+// code itself, or that another function branches into the middle of,
+// is not judged at all. No rewrite.
+bool check_frame_consistency(armlint_state *state, const cs_insn *insn,
+                             size_t offset, armlint_finding *out);
 
 // Detect a producer that provably zeros bits 63..P of its destination,
 // followed -- directly or after instructions that leave the register
