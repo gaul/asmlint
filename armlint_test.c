@@ -21484,6 +21484,202 @@ static void test_unpredictable_overlap(void)
     assert(seen.last.start_offset == 8);
 }
 
+// The -a correctness audit's second check
+// (check_undefined_after_call): a read of what the last call left
+// undefined.
+static const char *const kUndFlags =
+    "condition flags read after a call left them undefined";
+static const char *const kUndReg =
+    "scratch register read after an indirect call left it undefined "
+    "(-m aapcs64)";
+static const char *const kUndVec =
+    "upper half of a callee-saved vector register read after an indirect "
+    "call (-m aapcs64)";
+
+static void und_cb(void *ctx, const armlint_finding *f, uint64_t vaddr,
+                   const uint8_t *bytes)
+{
+    (void)vaddr;
+    (void)bytes;
+    unp_seen *seen = ctx;
+    observed(f);
+    if (strcmp(f->name, kUndFlags) == 0 || strcmp(f->name, kUndReg) == 0
+            || strcmp(f->name, kUndVec) == 0) {
+        seen->count++;
+        seen->last = *f;
+    }
+}
+
+static unsigned und_scan(const uint32_t *words, size_t n, unsigned features,
+                         const armlint_symbol *symbols, size_t nsymbols,
+                         unp_seen *seen)
+{
+    uint8_t code[64];
+    assert(n * 4 <= sizeof(code));
+    for (size_t i = 0; i < n; i++) {
+        write_le32(&code[4 * i], words[i]);
+    }
+    memset(seen, 0, sizeof(*seen));
+    check_instructions(g_handle, code, n * 4, 0, false, NULL, features,
+                       symbols, nsymbols, und_cb, seen);
+    return seen->count;
+}
+
+#define UND(features, ...) \
+    und_scan((const uint32_t[]){ __VA_ARGS__ }, \
+        sizeof((const uint32_t[]){ __VA_ARGS__ }) / sizeof(uint32_t), \
+        features, NULL, 0, &seen)
+
+static void test_undefined_after_call(void)
+{
+    enum {
+        BLR_X8 = 0xd63f0100, BLR_X9 = 0xd63f0120, BL_FAR = 0x94000100,
+        B_EQ = 0x54000040, RET = 0xd65f03c0, NOP = 0xd503201f,
+        CMP_X0_0 = 0xf100001f, CMP_X0_X1 = 0xeb01001f,
+    };
+    const unsigned C = ARMLINT_AUDIT_CORRECTNESS;
+    const unsigned P = ARMLINT_AUDIT_CORRECTNESS | ARMLINT_FEATURE_AAPCS64;
+    unp_seen seen;
+
+    // The flags, after either kind of call, read by anything that
+    // acts on them.
+    static const struct {
+        uint32_t word;
+        const char *line;
+    } readers[] = {
+        { 0x54000040u, "b.eq 0xc" },
+        { 0x9a821020u, "csel x0, x1, x2, ne" },
+        { 0x1a9fa7e0u, "cset w0, lt" },
+        { 0xfa410000u, "ccmp x0, x1, #0, eq" },
+        { 0x9a020020u, "adc x0, x1, x2" },
+        { 0x1e62cc20u, "fcsel d0, d1, d2, gt" },
+        { 0x1e614400u, "fccmp d0, d1, #0, mi" },
+    };
+    for (size_t i = 0; i < sizeof(readers) / sizeof(readers[0]); i++) {
+        assert(UND(C, BLR_X8, readers[i].word) == 1);
+        assert(strcmp(seen.last.name, kUndFlags) == 0);
+        assert(seen.last.start_offset == 4 && seen.last.insn_count == 1);
+        assert(strcmp(seen.last.detail,
+            "nothing has set the flags since the call at 0x0") == 0);
+        // The line is the decoder's, whose spelling of an immediate
+        // differs between Capstone 5 and 6: the mnemonic is enough.
+        assert(strncmp(seen.last.lines[0], readers[i].line,
+                       strcspn(readers[i].line, " ")) == 0);
+        assert(UND(C, BL_FAR, readers[i].word) == 1);
+        assert(UND(0, BLR_X8, readers[i].word) == 0);
+        // A setter in between defines them.
+        assert(UND(C, BLR_X8, CMP_X0_0, readers[i].word) == 0);
+    }
+    // One finding per call, not one per reader.
+    assert(UND(C, BLR_X8, 0x1a9fa7e0u, 0x1a9fa7e0u) == 1);
+    // AL reads no flag, and MRS saves them rather than acting on them.
+    assert(UND(C, BLR_X8, 0x9a82e020u) == 0);
+    assert(UND(C, BLR_X8, 0xd53b4200u) == 0);
+    // No call, no claim.
+    assert(UND(C, NOP, B_EQ) == 0);
+    // CBZ falls through with the flags as they were: the reader at 8.
+    assert(UND(C, BLR_X8, 0xb4000060u, B_EQ, NOP, RET) == 1);
+    assert(seen.last.start_offset == 8);
+    // A join: cbz x0, +12 ; blr x8 ; nop ; b.eq. The other path may
+    // have set them.
+    assert(UND(C, 0xb4000060u, BLR_X8, NOP, B_EQ) == 0);
+    // A function symbol is an entry: what follows a call that does
+    // not return is another function.
+    const armlint_symbol sym = { 4, "f", 0 };
+    assert(und_scan((const uint32_t[]){ BLR_X8, B_EQ }, 2, C, &sym, 1,
+                    &seen) == 0);
+    // A return ends it.
+    assert(UND(C, BLR_X8, RET, B_EQ) == 0);
+    // A direct call to a straight-line fragment, as the outliner
+    // makes: bl +12 ; b.eq ; ret ; cmp x0, x1 ; ret. Its flags are
+    // the caller's.
+    assert(UND(C, 0x94000003u, B_EQ, RET, CMP_X0_X1, RET) == 0);
+    // The fragment may itself call: bl +12 ; b.eq ; ret ;
+    // blr x8 ; cmp x0, x1 ; ret.
+    assert(UND(C, 0x94000003u, B_EQ, RET, BLR_X8, CMP_X0_X1, RET) == 0);
+    // A callee with a branch in it is a function.
+    assert(UND(C, 0x94000003u, B_EQ, RET, 0xb4000040u, RET, RET) == 1);
+    assert(seen.last.start_offset == 4);
+
+    // Scratch registers: an indirect call under the standard only.
+    assert(UND(P, BLR_X8, 0x91000520u) == 1);       // add x0, x9, #1
+    assert(strcmp(seen.last.name, kUndReg) == 0);
+    assert(strcmp(seen.last.detail,
+        "nothing has written x9 since the call at 0x0") == 0);
+    assert(strncmp(seen.last.lines[0], "add x0, x9, ", 12) == 0);
+    assert(UND(C, BLR_X8, 0x91000520u) == 0);
+    assert(UND(P, BL_FAR, 0x91000520u) == 0);
+    assert(UND(P, BLR_X8, 0x9b022420u) == 1);       // madd x0, x1, x2, x9
+    assert(UND(P, BLR_X8, 0x2a0903e0u) == 1);       // mov w0, w9
+    assert(UND(P, BLR_X8, 0xf240013fu) == 1);       // tst x9, #1
+    assert(UND(P, BLR_X8, 0xf8696820u) == 1);       // ldr x0, [x1, x9]
+    assert(UND(P, BLR_X8, 0xf90003eau) == 1);       // str x10, [sp]
+    assert(UND(P, BLR_X8, 0xb400004bu) == 1);       // cbz x11
+    assert(UND(P, BLR_X8, BLR_X9) == 1);            // the next callee
+    assert(UND(P, BLR_X8, 0xaa0803e0u) == 0);       // mov x0, x8
+    // A write defines it: mov x9, #1 ; add x0, x9, #1.
+    assert(UND(P, BLR_X8, 0xd2800029u, 0x91000520u) == 0);
+    // Capstone 5 calls this destination a read and not a write:
+    // adds w9, w29, #1 ; csinv w29, w9, wzr, lo.
+    assert(UND(P, BLR_X8, 0x310007a9u, 0x5a9f313du) == 0);
+    // Valgrind's preamble: ror x12, x12, #3 ; orr x10, x10, x10.
+    assert(UND(P, BLR_X8, 0x93cc0d8cu, 0xaa0a014au) == 0);
+    // A TLS descriptor call keeps the registers:
+    // ldr x1, [x0, #8] ; add x0, x0, #8 ; blr x1 ; mov x2, x9.
+    assert(UND(P, 0xf9400401u, 0x91002000u, 0xd63f0020u, 0xaa0903e2u) == 0);
+    // But not the flags.
+    assert(UND(P, 0xf9400401u, 0x91002000u, 0xd63f0020u, B_EQ) == 1);
+    assert(strcmp(seen.last.name, kUndFlags) == 0);
+    // So does Mach-O's thread-local getter, a call through the first
+    // word of the descriptor: ldr x8, [x0] ; blr x8 ; add x0, x9, #1,
+    // and with the descriptor elsewhere and the call scheduled later:
+    // ldr x9, [x8] ; nop ; mov x0, x8 ; blr x9 ; mov x2, x9.
+    assert(UND(P, 0xf9400008u, BLR_X8, 0x91000520u) == 0);
+    assert(UND(P, 0xf9400109u, NOP, 0xaa0803e0u, BLR_X9, 0xaa0903e2u) == 0);
+    // Without the descriptor in x0 it is not the getter:
+    // ldr x9, [x8] ; blr x9 ; mov x2, x9.
+    assert(UND(P, 0xf9400109u, BLR_X9, 0xaa0903e2u) == 1);
+    // arm64e's call of an import through its signed GOT slot names
+    // its callee: ldr x16, [x17] ; blraa x16, x17 ; mov x2, x9.
+    assert(UND(P, 0xf9400230u, 0xd73f0a11u, 0xaa0903e2u) == 0);
+    // Nor is a virtual call, whose first load is the vtable:
+    // ldr x8, [x0] ; ldr x8, [x8, #8] ; blr x8 ; add x0, x9, #1.
+    assert(UND(P, 0xf9400008u, 0xf9400508u, BLR_X8, 0x91000520u) == 1);
+    // A load at any other offset is an ordinary pointer:
+    // ldr x8, [x0, #8] ; blr x8 ; add x0, x9, #1.
+    assert(UND(P, 0xf9400408u, BLR_X8, 0x91000520u) == 1);
+    // An atomic reads Rs and writes Rt: ldadd x9, x20, [x8] reads x9,
+    // ldadd x20, x9, [x8] does not.
+    assert(UND(P, BLR_X8, 0xf8290114u) == 1);
+    assert(UND(P, BLR_X8, 0xf8340109u) == 0);
+    // A store reads its data, a load does not: str x9 / ldr x9.
+    assert(UND(P, BLR_X8, 0xf90003e9u) == 1);
+    assert(UND(P, BLR_X8, 0xf94003e9u, 0x91000520u) == 0);
+
+    // The upper halves of v8..v15.
+    assert(UND(P, BLR_X8, 0x3d8003e8u) == 1);       // str q8, [sp]
+    assert(strcmp(seen.last.name, kUndVec) == 0);
+    assert(strcmp(seen.last.detail, "nothing has written v8 since the call "
+        "at 0x0, which keeps only d8") == 0);
+    assert(UND(P, BLR_X8, 0x3c9f03e8u) == 1);       // stur q8, [sp, #-16]
+    assert(UND(P, BLR_X8, 0xad012be9u) == 1);       // stp q9, q10
+    assert(UND(P, BLR_X8, 0x4e218500u) == 1);       // add v0.16b, v8, v1
+    assert(UND(P, BLR_X8, 0x4ea91d20u) == 1);       // mov v0.16b, v9.16b
+    assert(UND(C, BLR_X8, 0x3d8003e8u) == 0);
+    assert(UND(P, BL_FAR, 0x3d8003e8u) == 0);
+    // The low half survives the call.
+    assert(UND(P, BLR_X8, 0x1e604100u) == 0);       // fmov d0, d8
+    assert(UND(P, BLR_X8, 0xfd0003e8u) == 0);       // str d8, [sp]
+    assert(UND(P, BLR_X8, 0x1e612900u) == 0);       // fadd d0, d8, d1
+    // Any mention of the register ends the claim, a narrow read too.
+    assert(UND(P, BLR_X8, 0x1e604100u, 0x3d8003e8u) == 0);
+    assert(UND(P, BLR_X8, 0x4f00e408u, 0x3d8003e8u) == 0);  // movi
+    assert(UND(P, BLR_X8, 0x3dc003e8u, 0x3d8003e8u) == 0);  // ldr q8
+    // v16..v31 and v0..v7 are not claimed.
+    assert(UND(P, BLR_X8, 0x3d8003f0u) == 0);       // str q16, [sp]
+    assert(UND(P, BLR_X8, 0x3d8003e0u) == 0);       // str q0, [sp]
+}
+
 static void test_pac_zero_disc(void)
 {
     uint8_t code[16];
@@ -24347,6 +24543,11 @@ static const char *const kNoRewrite[] = {
     "store with writeback of its own base (UNPREDICTABLE)",
     "load pair into one register twice (UNPREDICTABLE)",
     "store-exclusive status overlaps an operand (UNPREDICTABLE)",
+    "condition flags read after a call left them undefined",
+    "scratch register read after an indirect call left it undefined "
+    "(-m aapcs64)",
+    "upper half of a callee-saved vector register read after an indirect "
+    "call (-m aapcs64)",
     NULL,
 };
 
@@ -24532,6 +24733,7 @@ int main(void)
     test_imm_audit();
     test_const_audit();
     test_unpredictable_overlap();
+    test_undefined_after_call();
     test_br_x30();
     test_branch_to_next();
     test_lse_rmw();

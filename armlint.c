@@ -1593,6 +1593,18 @@ struct armlint_state {
     // otherwise, and then every word counts as reached. Heap-owned.
     uint8_t *unp_reach;
     size_t unp_reach_slots;
+    // The slots of that map that are entries, where a walk started.
+    uint8_t *unp_entry;
+
+    // check_undefined_after_call: what the last call left undefined
+    // and nothing since has written. und_nzcv is the condition flags,
+    // und_regs a mask of general registers and und_vecs one of vector
+    // registers, whose upper halves are meant; und_call is the call's
+    // offset.
+    bool und_nzcv;
+    uint32_t und_regs;
+    uint32_t und_vecs;
+    size_t und_call;
 
     // Pending ADR awaiting an adjacent single use of the materialised
     // address: a zero-offset load through it (foldable to LDR
@@ -1856,7 +1868,9 @@ void armlint_state_set_buffer(armlint_state *state, const uint8_t *buf,
     state->kv_seen = false;
     // Nor does the old buffer's reach map describe the new one.
     free(state->unp_reach);
+    free(state->unp_entry);
     state->unp_reach = NULL;
+    state->unp_entry = NULL;
     state->unp_reach_slots = 0;
     free(state->branch_targets);
     state->branch_targets = scan_branch_targets(buf, len, state->features,
@@ -1873,6 +1887,7 @@ void armlint_state_destroy(armlint_state *state)
     if (state != NULL) {
         free(state->branch_targets);
         free(state->unp_reach);
+        free(state->unp_entry);
     }
     free(state);
 }
@@ -1883,6 +1898,7 @@ void armlint_state_reset(armlint_state *state)
     // branch-target map goes with it.
     free(state->branch_targets);
     free(state->unp_reach);
+    free(state->unp_entry);
     memset(state, 0, sizeof(*state));
 }
 
@@ -2813,6 +2829,9 @@ static bool dw_emit(armlint_state *state, armlint_finding *out);
 
 bool armlint_flush(armlint_state *state, armlint_finding *out)
 {
+    state->und_nzcv = false;
+    state->und_regs = 0;
+    state->und_vecs = 0;
     // The shift, CMP, and TST checks never produce a finding from flush
     // alone -- an isolated shift, CMP, or TST is not actionable -- but
     // their state must be cleared so a new region starts fresh. Any
@@ -5483,6 +5502,12 @@ static uint32_t insn_gpr_write_mask(const cs_insn *insn)
         if (rm != 31u && rm != ((op >> 5) & 0x1Fu)) {
             mask &= ~(1u << rm);
         }
+    }
+    // Capstone 5 flags the destination of the 32-bit ADDS immediate
+    // as read and leaves it out of the write set (`adds w9, w29, #1`
+    // reads w9 and w29 and writes only NZCV); 6 has it right.
+    if ((op & 0xFF800000u) == 0x31000000u && (op & 0x1Fu) != 31u) {
+        mask |= 1u << (op & 0x1Fu);
     }
     // FEAT_MOPS stages advance their pointers and count in place: CPY*
     // writes Xd, Xs and Xn, SET* (bits 23..22 = 11) writes Xd and Xn.
@@ -28236,6 +28261,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_pac_raw_indirect,
     check_pac_zero_disc_indirect,
     check_unpredictable_overlap,
+    check_undefined_after_call,
     check_and_lo32_mov,
     check_and_known_noop, // reads wzx_*: must precede its owner
     check_redundant_zext,
@@ -28561,14 +28587,19 @@ static void unp_walk(armlint_state *state, uint64_t base_addr,
                      const armlint_symbol *symbols, size_t nsymbols)
 {
     free(state->unp_reach);
+    free(state->unp_entry);
     state->unp_reach = NULL;
+    state->unp_entry = NULL;
     state->unp_reach_slots = 0;
     size_t slots = state->buf_len / 4;
     if (state->buf == NULL || slots == 0) {
         return;
     }
     uint8_t *map = calloc((slots + 7) / 8, 1);
-    if (map == NULL) {
+    uint8_t *entry = calloc((slots + 7) / 8, 1);
+    if (map == NULL || entry == NULL) {
+        free(map);
+        free(entry);
         return;
     }
     unp_stack st = { NULL, 0, 0 };
@@ -28578,7 +28609,9 @@ static void unp_walk(armlint_state *state, uint64_t base_addr,
         uint64_t vaddr = symbols[i - 1].vaddr;
         if (vaddr >= base_addr && ((vaddr - base_addr) & 3u) == 0
                 && (vaddr - base_addr) / 4 < slots) {
-            unp_push(&st, (size_t)((vaddr - base_addr) / 4));
+            size_t slot = (size_t)((vaddr - base_addr) / 4);
+            unp_push(&st, slot);
+            entry[slot >> 3] |= (uint8_t)(1u << (slot & 7u));
         }
     }
     unp_push(&st, 0);
@@ -28618,6 +28651,7 @@ static void unp_walk(armlint_state *state, uint64_t base_addr,
     }
     free(st.slots);
     state->unp_reach = map;
+    state->unp_entry = entry;
     state->unp_reach_slots = slots;
 }
 
@@ -28665,6 +28699,356 @@ bool check_unpredictable_overlap(armlint_state *state, const cs_insn *insn,
         return false;
     }
     return unp_check_word(state, insn_word(insn), offset, out);
+}
+
+// === reads of what a call left undefined (-a correctness) ===
+
+static bool und_bit(const uint8_t *map, size_t slots, size_t offset)
+{
+    size_t slot = offset / 4u;
+    return map != NULL && slot < slots
+        && ((map[slot >> 3] >> (slot & 7u)) & 1u) != 0;
+}
+
+// True when the instruction acts on the condition flags: a
+// conditional branch, select, compare or FP twin of one under a
+// condition that reads a flag, or an add or subtract with carry.
+// MRS of NZCV saves the flags rather than acting on them and is not
+// one.
+static bool und_acts_on_flags(uint32_t op)
+{
+    unsigned cond;
+    if ((op & 0xFF000000u) == 0x54000000u) {
+        cond = op & 0xFu;                       // B.cond, BC.cond
+    } else if ((op & 0x1FE00000u) == 0x1A800000u    // CSEL family
+            || (op & 0x1FE00000u) == 0x1A400000u    // CCMN, CCMP
+            || (op & 0xFF200C00u) == 0x1E200C00u    // FCSEL
+            || (op & 0xFF200C00u) == 0x1E200400u) { // FCCMP, FCCMPE
+        cond = (op >> 12) & 0xFu;
+    } else {
+        return (op & 0x1FE0FC00u) == 0x1A000000u;   // ADC, SBC
+    }
+    return cond < 14;       // AL and NV read nothing
+}
+
+// Whether the callee of a direct call is a fragment rather than a
+// function: straight-line code of at most 64 instructions that ends
+// in a return or a jump. LLVM's outliner makes these, calls inside
+// them included, and the flags they leave, or leave alone, belong to
+// the caller.
+static bool und_callee_is_fragment(const armlint_state *state, size_t offset,
+                                   uint32_t op)
+{
+    int64_t disp = (int64_t)((op & 0x3FFFFFFu) ^ 0x2000000u) - 0x2000000;
+    int64_t target = (int64_t)offset + disp * 4;
+    if (state->buf == NULL || target < 0) {
+        return false;
+    }
+    for (unsigned i = 0; i < 64; i++) {
+        uint64_t at = (uint64_t)target + 4u * i;
+        if (at + 4 > state->buf_len) {
+            return false;
+        }
+        uint32_t w = buf_word_at(state->buf, (size_t)at);
+        if ((w & 0xFC000000u) == 0x14000000u
+                || ((w & 0xFE000000u) == 0xD6000000u
+                    && ((w >> 21) & 7u) != 1u)) {
+            return true;        // b, br, ret
+        }
+        if ((w & 0xFF000000u) == 0x54000000u
+                || (w & 0x7E000000u) == 0x34000000u
+                || (w & 0x7E000000u) == 0x36000000u
+                || (w & 0xFFFF0000u) == 0 || w == 0xFFFFFFFFu) {
+            return false;
+        }
+    }
+    return false;
+}
+
+// Whether the instruction certainly reads GPR reg. insn_reg_access
+// errs toward a read, which is the safe side for the deadness proofs
+// it serves and the wrong one here: Capstone 5 flags the destination
+// of the 32-bit ADDS immediate as read, and the register an atomic
+// loads into carries no flag at all and counts as one. So the
+// register must also sit in a field of the word that its class reads.
+static bool und_reads_reg(const cs_insn *insn, uint32_t op, unsigned reg)
+{
+    bool reads, writes;
+    insn_reg_access(insn, (int)reg, &reads, &writes);
+    if (!reads) {
+        return false;
+    }
+    bool rt = (op & 0x1Fu) == reg;              // also Rd
+    bool rn = ((op >> 5) & 0x1Fu) == reg;
+    bool ra = ((op >> 10) & 0x1Fu) == reg;      // also Rt2
+    bool rm = ((op >> 16) & 0x1Fu) == reg;      // also Rs
+    unsigned top = (op >> 25) & 0xFu;
+    if (top == 0x8u || top == 0x9u) {
+        // Data processing, immediate: Rn, EXTR's Rm, and the
+        // destination of the ones that keep some of it (MOVK, BFM).
+        // Valgrind's client-request preamble rotates x12 through a
+        // full turn, on whatever it holds.
+        bool extr = ((op >> 23) & 7u) == 7u;
+        if (extr && rt && rn && rm) {
+            return false;
+        }
+        return rn || (extr && rm) || (rt && insn_reads_gpr_dest(op));
+    }
+    if ((top & 7u) == 5u) {
+        // Data processing, register. The preamble's other half is
+        // orr x10, x10, x10.
+        if (rt && rn && rm && (op & 0x7F20FC00u) == 0x2A000000u) {
+            return false;
+        }
+        bool three = ((op >> 24) & 0x1Fu) == 0x1Bu;     // madd family
+        bool one = (op & 0x5FE00000u) == 0x5AC00000u;   // one source
+        bool ccmp_imm = (op & 0x1FE00800u) == 0x1A400800u;
+        return rn || (rm && !one && !ccmp_imm) || (three && ra)
+            || (rt && insn_reads_gpr_dest(op));
+    }
+    if ((top & 5u) == 4u) {
+        // Loads and stores. A literal load reads no register; the
+        // base is always read; the rest depends on the form.
+        if ((op & 0x3B000000u) == 0x18000000u) {
+            return false;
+        }
+        if (rn) {
+            return true;
+        }
+        bool vec = (op & 0x04000000u) != 0;
+        if ((op & 0x3F000000u) == 0x08000000u) {
+            // Exclusive, ordered and compare-and-swap: a store reads
+            // its data, CAS its comparand and its new value.
+            bool load = (op & 0x00400000u) != 0;
+            bool cas = (op & 0x00A00000u) == 0x00A00000u;
+            return cas ? rt || rm : !load && (rt || ra);
+        }
+        if ((op & 0x3A000000u) == 0x28000000u) {
+            return !vec && (op & 0x00400000u) == 0 && (rt || ra);
+        }
+        if ((op & 0x3A000000u) == 0x38000000u) {
+            if (!vec && (op & 0x3F200C00u) == 0x38200000u) {
+                return rm;              // atomics: Rs in, Rt out
+            }
+            bool regoff = (op & 0x01200C00u) == 0x00200800u;
+            bool store = !vec && ((op >> 22) & 3u) == 0;
+            return (regoff && rm) || (store && rt);
+        }
+        // Vector structure loads and stores read a post-index
+        // register; what remains (the tag stores) is not judged.
+        return (op & 0xBF800000u) == 0x0C800000u && rm;
+    }
+    if ((top & 7u) == 7u) {
+        return rn;      // FP and SIMD take a general source in Rn
+    }
+    if ((top & 0xEu) == 0xAu) {
+        return rt || rn;        // branches, system: Rt, Rn, a modifier
+    }
+    return false;       // SVE, SME, unallocated
+}
+
+// A certain read of all 128 bits of a vector register: a store of
+// Qt, or a three-register vector operation at full width. Sets a bit
+// per register so read.
+static uint32_t und_reads_q(uint32_t op)
+{
+    unsigned rt = op & 0x1Fu;
+    unsigned rn = (op >> 5) & 0x1Fu;
+    if ((op & 0xFFC00000u) == 0x3D800000u           // str q, unsigned
+            || (op & 0xFFC00000u) == 0x3C800000u) { // stur, indexed
+        return 1u << rt;
+    }
+    if ((op & 0xFE400000u) == 0xAC000000u) {        // stp, stnp q
+        return (1u << rt) | (1u << ((op >> 10) & 0x1Fu));
+    }
+    if ((op & 0xDF200400u) == 0x4E200400u) {        // three-same, Q = 1
+        return (1u << rn) | (1u << ((op >> 16) & 0x1Fu));
+    }
+    return 0;
+}
+
+// The vector registers the word may name at all, as a mask. It errs
+// toward naming one, since what it names stops being tracked: any of
+// the four register fields of an FP/SIMD instruction or of a
+// load/store of one, and every register for SVE and SME.
+static uint32_t und_names_vecs(uint32_t op)
+{
+    unsigned top = (op >> 25) & 0xFu;
+    if (top == 0x2u || top == 0x0u) {
+        return ~0u;                             // SVE, SME
+    }
+    bool fp = (top & 7u) == 7u;
+    bool ldst = (top & 5u) == 4u && (op & 0x04000000u) != 0;
+    if (!fp && !ldst) {
+        return 0;
+    }
+    return (1u << (op & 0x1Fu)) | (1u << ((op >> 5) & 0x1Fu))
+        | (1u << ((op >> 10) & 0x1Fu)) | (1u << ((op >> 16) & 0x1Fu));
+}
+
+bool check_undefined_after_call(armlint_state *state, const cs_insn *insn,
+                                size_t offset, armlint_finding *out)
+{
+    if (!(state->features & ARMLINT_AUDIT_CORRECTNESS)) {
+        return false;
+    }
+    if (insn->size != 4) {
+        state->und_nzcv = false;
+        state->und_regs = 0;
+        state->und_vecs = 0;
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+    // A join or an entry: other paths arrive with other state.
+    if (offset_is_branch_target(state, offset)
+            || und_bit(state->unp_entry, state->unp_reach_slots, offset)) {
+        state->und_nzcv = false;
+        state->und_regs = 0;
+        state->und_vecs = 0;
+    }
+    // The call must be code, and so must its reader: the walk that
+    // keeps data from the UNPREDICTABLE check keeps it from this one.
+    bool reached = state->unp_reach == NULL
+        || und_bit(state->unp_reach, state->unp_reach_slots, offset);
+    const char *name = NULL;
+    char what[8] = "";
+
+    if (state->und_nzcv && und_acts_on_flags(op)) {
+        state->und_nzcv = false;
+        name = "condition flags read after a call left them undefined";
+    }
+    for (unsigned r = 9; r <= 17 && state->und_regs != 0; r++) {
+        if (((state->und_regs >> r) & 1u) == 0) {
+            continue;
+        }
+        if (und_reads_reg(insn, op, r)) {
+            state->und_regs &= ~(1u << r);
+            if (name == NULL) {
+                name = "scratch register read after an indirect call "
+                    "left it undefined (-m aapcs64)";
+                snprintf(what, sizeof(what), "x%u", r);
+            }
+        } else if (insn_writes_reg(insn, (int)r)) {
+            state->und_regs &= ~(1u << r);
+        }
+    }
+    if (state->und_vecs != 0) {
+        uint32_t q = und_reads_q(op) & state->und_vecs;
+        if (q != 0 && name == NULL) {
+            unsigned v = 8;
+            while (((q >> v) & 1u) == 0) {
+                v++;
+            }
+            name = "upper half of a callee-saved vector register read "
+                "after an indirect call (-m aapcs64)";
+            snprintf(what, sizeof(what), "v%u", v);
+        }
+        state->und_vecs &= ~und_names_vecs(op);
+    }
+    bool found = name != NULL && reached;
+    if (found) {
+        out->name = name;
+        out->start_offset = offset;
+        out->insn_count = 1;
+        clear_finding_strings(out);
+        if (what[0] == 'x') {
+            snprintf(out->detail, sizeof(out->detail),
+                "nothing has written %s since the call at 0x%zx", what,
+                state->und_call);
+        } else if (what[0] == 'v') {
+            snprintf(out->detail, sizeof(out->detail),
+                "nothing has written %s since the call at 0x%zx, which "
+                "keeps only d%s", what, state->und_call, what + 1);
+        } else {
+            snprintf(out->detail, sizeof(out->detail),
+                "nothing has set the flags since the call at 0x%zx",
+                state->und_call);
+        }
+        snprintf(out->lines[0], sizeof(out->lines[0]), "%s %s",
+            insn->mnemonic, insn->op_str);
+    }
+
+    // What this instruction leaves for the next.
+    bool bl = (op & 0xFC000000u) == 0x94000000u;
+    bool blr = (op & 0xFE000000u) == 0xD6000000u && ((op >> 21) & 7u) == 1u;
+    if (bl || blr) {
+        state->und_call = offset;
+        state->und_nzcv = reached
+            && !(bl && und_callee_is_fragment(state, offset, op));
+        // The registers are claimed only for an indirect call under
+        // the standard. A compiler that sees the callee of a direct
+        // call may know what it leaves alone (GCC's -fipa-ra), and
+        // hand-written callers of hand-written callees keep private
+        // conventions; neither can know that of a pointer.
+        bool pcs = blr && reached
+            && (state->features & ARMLINT_FEATURE_AAPCS64) != 0;
+        // A thread-local access is the exception: its resolver keeps
+        // every register but x0. ELF's TLS descriptor call is
+        //   ldr xN, [x0, #lo12] ; add x0, x0, #lo12 ; blr xN
+        // and Mach-O's thread-local variable getter, called through
+        // the first word of its descriptor with the descriptor in x0
+        //   ldr xN, [x0] ; ... ; blr xN
+        //   ldr xN, [xM] ; ... ; mov x0, xM ; ... ; blr xN
+        // with up to seven instructions the compiler scheduled in
+        // between. That is also how C spells p->fn(p) with fn the
+        // first member, a call this then does not judge.
+        if (pcs && state->buf != NULL && offset + 4 <= state->buf_len) {
+            unsigned rn = (op >> 5) & 0x1Fu;
+            if (offset >= 8
+                    && (buf_word_at(state->buf, offset - 4) & 0xFFC003FFu)
+                        == 0x91000000u
+                    && (buf_word_at(state->buf, offset - 8) & 0xFFC003FFu)
+                        == (0xF9400000u | rn)) {
+                pcs = false;
+            }
+            for (unsigned back = 4; back <= 32 && back <= offset; back += 4) {
+                // Only the load that set the register counts: in
+                // ldr x8, [x0] ; ldr x8, [x8, #24] ; blr x8, a virtual
+                // call, the first is the vtable and not the callee.
+                uint32_t w = buf_word_at(state->buf, offset - back);
+                if ((w & 0xFFC0001Fu) != (0xF9400000u | rn)) {
+                    continue;
+                }
+                if ((w & 0x003FFC00u) != 0) {
+                    break;
+                }
+                // The getter takes its descriptor in x0: loaded from
+                // there, or moved there before the call.
+                // Or the slot is the modifier of an authenticated
+                // call, arm64e's call of an imported function through
+                // its signed GOT slot: the callee is known after all,
+                // and ___chkstk_darwin, reached this way, keeps every
+                // register.
+                unsigned desc = (w >> 5) & 0x1Fu;
+                bool passed = desc == 0
+                    || ((op & 0xFFFFF800u) == 0xD73F0800u
+                        && (op & 0x1Fu) == desc);
+                for (unsigned mid = 4; mid < back; mid += 4) {
+                    passed |= buf_word_at(state->buf, offset - mid)
+                        == (0xAA0003E0u | (desc << 16));
+                }
+                if (passed) {
+                    pcs = false;
+                }
+                break;
+            }
+        }
+        state->und_regs = pcs ? 0x3FE00u : 0;       // x9..x17
+        state->und_vecs = pcs ? 0xFF00u : 0;        // v8..v15
+    } else if (unp_ends_flow(op)) {
+        state->und_nzcv = false;
+        state->und_regs = 0;
+        state->und_vecs = 0;
+    } else if (state->und_nzcv && classify_liveness(op) != LIV_UNKNOWN
+            && (op & 0xFF000000u) != 0x54000000u
+            && (op & 0x7E000000u) != 0x34000000u
+            && (op & 0x7E000000u) != 0x36000000u) {
+        // Anything that writes a flag, or that the liveness scan
+        // cannot vouch for, ends the claim; a conditional branch
+        // falls through with the flags as they were.
+        state->und_nzcv = false;
+    }
+    return found;
 }
 
 // Stream the byte buffer one instruction at a time. cs_disasm would

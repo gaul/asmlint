@@ -350,11 +350,16 @@ that materializes what it could have encoded surfaces as its constants;
 see [Constant audit (`-a const`)](#constant-audit--a-const---enable-const).
 `correctness` is different in kind: its findings say the code is
 suspected wrong, where every other finding says it is longer or slower
-than it need be. It holds one check so far, the loads, stores and
+than it need be. It holds two checks. One is the loads, stores and
 store-exclusives that are UNPREDICTABLE because two of their register
 fields name one register (`ldr x0, [x0], #8`), which one core runs and
 another traps on; see [UNPREDICTABLE register
 overlap](analyses.md#unpredictable-register-overlap--a-correctness).
+The other is a read of something the call before it does not preserve:
+the condition flags after any call, and with `-m aapcs64` a scratch
+register or the upper half of `v8`-`v15` after an indirect one; see
+[read of what a call left
+undefined](analyses.md#read-of-what-a-call-left-undefined--a-correctness).
 
 ## Immediate-misfit audit (`-a imm`, `--enable imm`)
 

@@ -4857,6 +4857,112 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   `set*`), of `ldiapp`/`stilp`, and SVE's `movprfx` pairing rules,
   which are UNPREDICTABLE in the same sense.
 
+## read of what a call left undefined (`-a correctness`)
+
+*Correctness audit: reported only under `-a correctness`; the two
+register findings also need `-m aapcs64`.*
+
+* A call, and then a read of something the procedure call standard
+  does not carry across it, with nothing in between having written
+  it. The reader acts on whatever the callee happened to leave, which
+  is the mark of a code generator that lost track of a clobber. Three
+  findings:
+  * "condition flags read after a call left them undefined": `bl f ;
+    b.eq`, or `blr x8 ; cset w0, lt`. The readers are `b.cond`, the
+    `csel` family, `ccmp`/`ccmn`, `fcsel`, `fccmp` (under any condition
+    but `al`/`nv`) and `adc`/`sbc`. `mrs x0, nzcv` saves the flags
+    rather than acting on them and is not one.
+  * "scratch register read after an indirect call left it undefined
+    (-m aapcs64)": `blr x8 ; add x0, x0, x9`, for x9-x17.
+  * "upper half of a callee-saved vector register read after an
+    indirect call (-m aapcs64)": `blr x8 ; str q8, [sp]`. A callee
+    keeps d8-d15 and nothing above them, so the read is a store of
+    q8-q15 or a full-width three-register vector operation on one.
+    `fmov d0, d8` is not.
+* The claim is straight-line and ends where it stops being certain: at
+  any write of the thing tracked, at a branch target or a function
+  symbol (another path may arrive with it set), at an unconditional
+  branch or a return, and at a word that does not decode. It survives
+  the fall-through of a conditional branch, so `blr x8 ; cbz x0, L ;
+  b.eq M` is found. Call and reader must both be code the
+  [UNPREDICTABLE check's walk](#unpredictable-register-overlap--a-correctness)
+  reaches.
+* The flags are claimed after every call, under no assertion: no
+  convention armlint has met returns a result in NZCV. The one
+  exception is found in the callee. LLVM's outliner moves a repeated
+  run of instructions into a fragment its callers `bl` to, and the run
+  may end in the compare whose branch stayed behind, or sit between a
+  compare and its branch. So a direct call is skipped when its callee
+  is straight-line code of at most 64 instructions ending in a return
+  or a jump, calls inside it allowed (the outliner saves x30 around
+  them). Before the rule allowed those calls, Apple's `clang` binary
+  gave 3,235 findings, the one disassembled being `bl
+  _OUTLINED_FUNCTION_4 ; b.eq`; with it, none. A small leaf function
+  looks the same as a fragment and is skipped with them.
+* The registers are claimed only under `-m aapcs64`, since a JIT and
+  Go keep conventions of their own, and only after an *indirect*
+  call. A compiler that sees the callee of a direct call may know
+  which registers it leaves alone and keep values in them across the
+  call, as GCC does under `-fipa-ra` (on at `-O2`); hand-written
+  assembly does the same by agreement, as glibc's `__rawmemchr`
+  returns through x15 after a `bl`. Claiming direct calls
+  too gave 93,005 findings on the Debian corpus below, and an indirect
+  call to a pointer is the case where neither can know. Three indirect
+  calls are not that case and are exempt. Two are thread-local
+  accesses, whose resolvers keep every register but x0: ELF's TLS
+  descriptor sequence (`ldr xN, [x0, #lo12] ; add x0, x0, #lo12 ; blr
+  xN`), and Mach-O's getter, matched as a call through a pointer
+  loaded within the eight instructions before it from offset 0 of
+  what x0 holds at the call (`ldr x9, [x8] ; mov x0, x8 ; blr x9`).
+  That also exempts `p->fn(p)` with `fn` the first member. The third
+  is arm64e's call of an imported function through its signed GOT slot
+  (`ldr x16, [x17] ; blraa x16, x17`), where the callee is known after
+  all: `ssh` and `bash` reach `___chkstk_darwin` that way, which keeps
+  every register.
+* A read has to be certain, and the access model the deadness proofs
+  use errs toward one. Capstone 5 flags the destination of a 32-bit
+  `adds` immediate as read and not written, and gives the register an
+  atomic loads into no flag at all. The check therefore also requires
+  the register in a field its instruction class reads, decoded from
+  the word. Two reads are real and deliberate: Valgrind's
+  client-request preamble rotates x12 through a full turn and ORs x10
+  with itself on whatever they hold (five sites in Mesa's drivers
+  follow a `blr`), and both are skipped.
+* Measured on 2026-12-06, the registers with `-m aapcs64` where it
+  applies. "Followed" is the calls the walk reached; "to a setter" is
+  how many of those the scan followed to an instruction that wrote
+  the flags, which is the evidence that a clean result is not a scan
+  that never ran.
+
+  | Corpus | Instructions | Calls followed | To a flag setter | Findings |
+  |---|---|---|---|---|
+  | 3,952 ELF files from Debian 13 on a Raspberry Pi 5, `-m aapcs64` | 219.2M | 15,118,250 | 2,253,043 | 0 |
+  | `librustc_driver`, Xcode `clang`, Firefox `libxul.so`, `bash`, `ssh`, `vim`, `-m aapcs64` | 69.6M | 4,688,275 | 638,088 | 1 |
+  | SpiderMonkey, JetStream 3: Baseline | 34.1M | 2,510,812 | 141,633 | 0 |
+  | SpiderMonkey, JetStream 3: Ion | 16.0M | 215,881 | 47,438 | 0 |
+  | SpiderMonkey, JetStream 3: Wasm | 31.7M | 56,576 | 641 | 0 |
+  | SpiderMonkey, JetStream 3: RegExp | 0.9M | 14,080 | 1,279 | 0 |
+  | V8 JIT dump | 12.9M | 884,087 | 95,220 | 0 |
+
+  Of the Debian corpus's calls, 1,287,730 went to a callee short
+  enough to be skipped for the flags, and 733,806 were indirect, of
+  which 21,963 matched one of the exempt shapes.
+
+  The one finding is a false positive, in `llvm::get_threadid` inside
+  `librustc_driver`: the thread-local getter's address is kept in x20
+  across an earlier call and reached by `blr x20`, with no load near
+  it to recognize it by. Mach-O is where the register findings need
+  reading with that in mind; the ELF corpus has none.
+
+  The JIT dumps are not AAPCS64 code and were scanned without the
+  assertion. An early version that claimed the registers there anyway
+  gave 14,056 findings in Ion alone, two thirds of them `cmp x11, #1`
+  or `ldr x9, [x12]` after a `blr`, which is why the assertion is
+  required and why `-m v8` and `-m spidermonkey` refuse it.
+* Not covered: v16-v31 and the SVE state, which a call also leaves
+  undefined; x0-x8, where results come back; a read on a path that
+  joins another; and a callee reached with `b` as a tail call.
+
 ## exclusive-monitor retry loop foldable into an LSE atomic (feature-gated: `-m lse`)
 
 * The Armv8.0 atomic read-modify-write is a retry loop around the

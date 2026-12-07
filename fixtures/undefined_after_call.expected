@@ -1,0 +1,27 @@
+condition flags read after a call left them undefined at offset: 0x8 <_flags+0x8>: nothing has set the flags since the call at 0x4 (1 instructions)
+  b.eq #0x2c
+
+condition flags read after a call left them undefined at offset: 0x10 <_flags+0x10>: nothing has set the flags since the call at 0xc (1 instructions)
+  cset w0, lt
+
+scratch register read after an indirect call left it undefined (-m aapcs64) at offset: 0x40 <_regs+0x8>: nothing has written x9 since the call at 0x3c (1 instructions)
+  add x0, x0, x9
+
+upper half of a callee-saved vector register read after an indirect call (-m aapcs64) at offset: 0x48 <_regs+0x10>: nothing has written v8 since the call at 0x44, which keeps only d8 (1 instructions)
+  str q8, [sp, #-0x10]!
+
+MOV + ADD/SUB foldable to immediate form at offset: 0x50 <_regs+0x18>: -> add x0, x0, #0x1 (2 instructions)
+  movz x9, #0x1
+  add x0, x0, x9
+
+Optimization opportunities by type:
+       2  condition flags read after a call left them undefined
+       1  MOV + ADD/SUB foldable to immediate form
+       1  scratch register read after an indirect call left it undefined (-m aapcs64)
+       1  upper half of a callee-saved vector register read after an indirect call (-m aapcs64)
+
+Optimization opportunities by function:
+       3  _regs
+       2  _flags
+
+5 optimization opportunities in 36 instructions

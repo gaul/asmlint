@@ -229,6 +229,14 @@ convention, such as Windows' `__chkstk` (x15) or the Linux kernel's
 ftrace call sites (x9). librustc_driver gains 7,565 findings under it
 (6.7%), Firefox's libxul 4,738, clang 2,406.
 
+The same assertion arms two findings of the
+[correctness audit](analyses.md#read-of-what-a-call-left-undefined--a-correctness),
+which read it the other way round: what the standard says a callee
+need not keep is undefined after the call, and a read of it is a
+suspect. Those are claimed after an indirect call only, because a
+compiler that can see a direct callee may know more than the standard
+promises.
+
 ## JSON output (`--json`)
 
 The README shows the document's outline; this is what its fields mean.

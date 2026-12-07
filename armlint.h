@@ -232,10 +232,11 @@ void armlint_state_reset(armlint_state *state);
 // as its constants. See check_const_audit.
 #define ARMLINT_AUDIT_CONST (1u << 18)
 // Correctness audit (-a correctness): findings that say the code is
-// suspected wrong rather than longer or slower than it need be. So
-// far that is one check, the memory accesses the architecture leaves
-// UNPREDICTABLE because two register fields overlap. See
-// check_unpredictable_overlap.
+// suspected wrong rather than longer or slower than it need be. Two
+// checks: the memory accesses the architecture leaves UNPREDICTABLE
+// because two register fields overlap (check_unpredictable_overlap),
+// and reads of what a call left undefined
+// (check_undefined_after_call).
 #define ARMLINT_AUDIT_CORRECTNESS (1u << 19)
 
 // Enable ISA-extension-gated checks (a bitmask of ARMLINT_FEATURE_*).
@@ -978,6 +979,49 @@ bool check_const_audit(armlint_state *state, const cs_insn *insn,
 // overlaps an operand (UNPREDICTABLE)".
 bool check_unpredictable_overlap(armlint_state *state, const cs_insn *insn,
                                  size_t offset, armlint_finding *out);
+
+// Correctness audit, second check: a read of something the procedure
+// call standard does not carry across the call before it, with
+// nothing in between having written it. Three findings.
+//
+// "condition flags read after a call left them undefined": after BL
+// or BLR, a B.cond, CSEL-family, CCMP/CCMN, FCSEL, FCCMP (under a
+// condition other than AL/NV) or ADC/SBC before any flag setter.
+// Reported for every convention armlint knows of -- none returns a
+// result in NZCV -- with one exception: a direct call whose callee is
+// a straight-line fragment of at most 64 instructions ending in a
+// return or a jump. LLVM's outliner makes such fragments out of code
+// that sets the flags for its caller, or that sits between a compare
+// and its branch.
+//
+// "scratch register read after an indirect call left it undefined (-m
+// aapcs64)": after BLR, a read of x9..x17. "upper half of a
+// callee-saved vector register read after an indirect call (-m
+// aapcs64)": after BLR, a store of q8..q15 or a full-width
+// three-register vector operation on one; the callee keeps d8..d15
+// only. Both need ARMLINT_FEATURE_AAPCS64, since a JIT or Go keeps
+// other conventions, and both are claimed for an indirect call only:
+// a compiler that sees the callee of a direct call may know which
+// registers it leaves alone and keep values in them (GCC's -fipa-ra,
+// 93,005 such reads in Debian 13's binaries), and hand-written
+// callers of hand-written callees do the same by agreement. A
+// thread-local access is an indirect call that keeps every register;
+// its two shapes are exempt (ELF's TLS descriptor sequence, and a
+// call through a pointer loaded, within the eight instructions
+// before, from offset 0 of what x0 then holds, which is Mach-O's
+// getter and its descriptor), and so is arm64e's call of an import
+// through its signed GOT slot, whose callee the compiler knows.
+//
+// The claim is straight-line: it ends at a write, at a branch target
+// or function symbol (another path may arrive with the value set), at
+// an unconditional branch or return, and at a word that does not
+// decode; it survives the fall-through of a conditional branch. Reads
+// are certain reads, decoded from the word's fields, because
+// insn_reg_access errs toward a read. Call and reader must both be
+// reached by the walk check_unpredictable_overlap describes. No
+// rewrite: the fix is the instruction that should have set the value.
+bool check_undefined_after_call(armlint_state *state, const cs_insn *insn,
+                                size_t offset, armlint_finding *out);
 
 // Detect a producer that provably zeros bits 63..P of its destination,
 // followed -- directly or after instructions that leave the register
