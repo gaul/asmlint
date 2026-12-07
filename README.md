@@ -480,12 +480,14 @@ Commits that credit armlint, by project:
 
 ## References
 
+* [Analyzing AArch64 and x86-64 machine code with armlint and x86lint](https://gaul.org/talks/analyzing-aarch64-and-x86-64-machine-code.pdf) - LLVM Developers' Meeting talk
+* [riscvlint](https://github.com/gaul/armlint) - RISC-V equivalent of x86lint
+* [x86lint](https://github.com/gaul/x86lint) - x86-64 equivalent of armlint
 * [Arm A-profile A64 Instruction Set Architecture](https://developer.arm.com/documentation/ddi0602/latest/) - per-instruction reference, including alias conditions
 * [Arm Cortex-A optimization guides](https://developer.arm.com/documentation) - per-microarchitecture tuning notes
 * [Apple Silicon CPU Optimization Guide](https://developer.apple.com/documentation/apple-silicon/cpu-optimization-guide) - Apple M-series tuning notes
 * [Encoding of immediate values on AArch64](https://dinfuehr.com/blog/encoding-of-immediate-values-on-aarch64/) - the bitmask-immediate scheme explained
 * [Capstone disassembly framework](https://www.capstone-engine.org/) - library to parse instructions
-* [x86lint](https://github.com/gaul/x86lint) - x86-64 equivalent of armlint
 
 ## License
 
