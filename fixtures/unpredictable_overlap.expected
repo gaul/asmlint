@@ -46,11 +46,26 @@ store-exclusive status overlaps an operand (UNPREDICTABLE) at offset: 0x38 <_mai
 store-exclusive status overlaps an operand (UNPREDICTABLE) at offset: 0x3c <_main+0x3c>: the status register w1 is also the base (1 instructions)
   stxr w1, x0, [x1]
 
+store-exclusive with no load-exclusive before it at offset: 0x3c <_main+0x3c>: nothing on the way here armed the monitor; the store cannot be relied on to succeed (1 instructions)
+  stxr w1, x0, [x1]
+
 store-exclusive status overlaps an operand (UNPREDICTABLE) at offset: 0x40 <_main+0x40>: the status register w1 is also the base (1 instructions)
+  stlxr w1, w2, [x1]
+
+store-exclusive with no load-exclusive before it at offset: 0x40 <_main+0x40>: nothing on the way here armed the monitor; the store cannot be relied on to succeed (1 instructions)
   stlxr w1, w2, [x1]
 
 store-exclusive status overlaps an operand (UNPREDICTABLE) at offset: 0x44 <_main+0x44>: the status register w0 is also the value stored (1 instructions)
   stxp w0, x0, x2, [x1]
+
+store-exclusive with no load-exclusive before it at offset: 0x44 <_main+0x44>: nothing on the way here armed the monitor; the store cannot be relied on to succeed (1 instructions)
+  stxp w0, x0, x2, [x1]
+
+store-exclusive with no load-exclusive before it at offset: 0x5c <_main+0x5c>: nothing on the way here armed the monitor; the store cannot be relied on to succeed (1 instructions)
+  stxr w0, x1, [sp]
+
+store-exclusive with no load-exclusive before it at offset: 0x60 <_main+0x60>: nothing on the way here armed the monitor; the store cannot be relied on to succeed (1 instructions)
+  stxp w0, x1, x1, [x2]
 
 load with writeback into its own base (UNPREDICTABLE) at offset: 0x70 <_second>: x0 is the written-back base and the register loaded (1 instructions)
   ldr x0, [x0], #8
@@ -61,13 +76,14 @@ load with writeback into its own base (UNPREDICTABLE) at offset: 0x7c <_second+0
 Optimization opportunities by type:
        8  load with writeback into its own base (UNPREDICTABLE)
        6  load pair into one register twice (UNPREDICTABLE)
+       5  store-exclusive with no load-exclusive before it
        4  store-exclusive status overlaps an operand (UNPREDICTABLE)
        2  store with writeback of its own base (UNPREDICTABLE)
 
 Optimization opportunities by function:
-      18  _main
+      23  _main
        2  _second
 
 68 bytes skipped unlinted (undecodable words, V8 constant pools, relocated words, or bytes outside the function symbols)
 
-20 optimization opportunities in 16 instructions
+25 optimization opportunities in 16 instructions

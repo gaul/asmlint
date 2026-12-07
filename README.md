@@ -121,6 +121,7 @@ not yet implemented live in [TODO.md](TODO.md).
 | [`mov` chain + `cmp`/`tst`/`ccmp`/`ldr` whose immediate form the value fits, the register not proven dead](analyses.md#constant-audit--a-const) | audit-only review items, every site tallied by value (`-a const`) |
 | [a load, store or store-exclusive whose register fields overlap: `ldr x0, [x0], #8`, `ldp x1, x1, [sp]`, `stxr w0, x0, [x1]`](analyses.md#unpredictable-register-overlap--a-correctness) | audit-only review items: the encoding is UNPREDICTABLE, and cores differ on it (`-a correctness`) |
 | [a call, then a read of what it does not preserve: the flags (`bl f ; b.eq`), or after `blr` a scratch register or the upper half of `v8`-`v15`](analyses.md#read-of-what-a-call-left-undefined--a-correctness) | audit-only review items: the value read is whatever the callee left (`-a correctness`; the registers also need `-m aapcs64`) |
+| [a load-exclusive and store-exclusive that break the pairing rules: a memory access or call between them (`ldxr x1, [x0] ; str x1, [sp] ; stxr w2, x1, [x0]`), another size or address, or no load at all](analyses.md#exclusive-pair-broken-or-mismatched--a-correctness) | audit-only review items: the loop may never make progress, or the store is not exclusive (`-a correctness`) |
 | [`ldxr`/`stxr` fetch-op retry loop](analyses.md#exclusive-monitor-retry-loop-foldable-into-an-lse-atomic-feature-gated--m-lse) | `ldadd`/`ldset`/`ldeor`/`ldclr` (+ `mvn`/`neg`/`mov` pre-op) (`-m lse`) |
 | [`ldxr`/`stxr` exchange retry loop](analyses.md#exclusive-monitor-retry-loop-foldable-into-an-lse-atomic-feature-gated--m-lse) | `swp` (`-m lse`) |
 | [`ldxr` + `cmp` + `b.ne` + `stxr` CAS retry loop](analyses.md#exclusive-monitor-retry-loop-foldable-into-an-lse-atomic-feature-gated--m-lse) | `mov` + `cas` + `cmp` (`-m lse`) |
@@ -176,7 +177,7 @@ described in [modes.md](modes.md):
 | [`-a pac`](modes.md#audits--a---enable) | return addresses spilled unsigned and unauthenticated or zero-discriminator indirect branches |
 | [`-a imm`](modes.md#immediate-misfit-audit--a-imm---enable-imm) | materialized constants that miss their consumer's immediate encoding, by value: the renumbering worklist |
 | [`-a const`](modes.md#constant-audit--a-const---enable-const) | materialized constants their consumer could have taken as an immediate, by value |
-| [`-a correctness`](modes.md#audits--a---enable) | code suspected wrong: memory accesses that are UNPREDICTABLE because two register fields name one register, and reads of flags or registers a call left undefined |
+| [`-a correctness`](modes.md#audits--a---enable) | code suspected wrong: memory accesses that are UNPREDICTABLE because two register fields name one register, reads of flags or registers a call left undefined, and load-exclusive/store-exclusive pairs that break the pairing rules |
 | [`-d`, `--duplicates`](modes.md#duplicate-code--d---duplicates) | functions that copy one another, exactly and up to constants |
 | [`-c`, `--constants`](modes.md#constant-chains--c---constants) | the constants `MOVZ`/`MOVK` chains build, and what they cost |
 

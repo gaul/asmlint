@@ -4963,6 +4963,82 @@ register findings also need `-m aapcs64`.*
   undefined; x0-x8, where results come back; a read on a path that
   joins another; and a callee reached with `b` as a tail call.
 
+## exclusive pair broken or mismatched (`-a correctness`)
+
+*Correctness audit: reported only under `-a correctness`.*
+
+* A load-exclusive (`ldxr`, `ldaxr`, `ldxp`, at any size) arms a
+  monitor, and the store-exclusive that follows succeeds only if the
+  monitor is still armed. The architecture promises that the loop
+  makes progress only when nothing between the two touches memory or
+  leaves the loop, and leaves a store-exclusive of another size or to
+  another address than its load CONSTRAINED UNPREDICTABLE. Code that
+  breaks the rules may work on one core and spin forever, or store
+  without exclusivity, on another. Four findings, each reported at the
+  store-exclusive:
+  * "memory access between a load-exclusive and its store-exclusive":
+    `ldxr x1, [x0] ; str x1, [sp, #8] ; add x1, x1, #1 ; stxr w2, x1,
+    [x0]`. Any load, store or prefetch counts, the atomics among them.
+    This is what a register allocator makes when it runs over a loop
+    that was expanded before it and spills inside it, which is why
+    LLVM expands compare-and-swap after register allocation at `-O0`.
+  * "call between a load-exclusive and its store-exclusive": `bl`,
+    `blr` or `svc` in between. The callee's return is itself an
+    indirect branch, which the rules forbid.
+  * "store-exclusive does not match its load-exclusive": another size
+    (`ldxrb` then `stxr`, `ldxr` then `stxp`), or another address.
+  * "store-exclusive with no load-exclusive before it": the store is
+    the first thing after a function's entry, a call, a `clrex` or
+    another store-exclusive, with no join in between. Its status
+    result is then all it can be relied on for.
+* The pairing is straight-line. A load-exclusive opens a region, and
+  the next store-exclusive within 64 instructions closes it, unless an
+  unconditional branch, a return, an undecodable word or another
+  load-exclusive comes first. A conditional branch out of the region
+  does not end it, since a compare-and-swap leaves that way and the
+  path that stays is one the processor takes. Both instructions must
+  be code the
+  [UNPREDICTABLE check's walk](#unpredictable-register-overlap--a-correctness)
+  reaches: a table of code addresses decodes as `stxp` after `stxp`.
+* Another address is claimed only when proven. Compilers compute the
+  address twice, into whatever register is free: GCC emits `add x0,
+  sp, #128 ; ldaxr w0, [x0] ; cbnz w0, L ; add x2, sp, #128 ; stlxr
+  w0, w1, [x2]`, and a first version that compared register numbers
+  gave seven findings on the Debian corpus, all of that shape. So the
+  store's base must have been set, since the load, by a 64-bit
+  `add`/`sub` immediate that either takes the same source as the one
+  just before the load with a different offset, or advances the
+  load's own base by a nonzero amount. Anything else, a base copied
+  into another register before the load among it, is taken as the
+  same address.
+* "No load-exclusive" is claimed only where the line from a known
+  starting point to the store is unbroken: a branch target in between
+  means another path may arrive with the monitor armed. The start of
+  a buffer is not such a point unless a function symbol sits there.
+* Not checked: system register writes, cache maintenance and other
+  exception-generating instructions between the pair, which the rules
+  also exclude; stores to `sp`-relative addresses moved by a change of
+  `sp`; and anything reached only through a join or an indirect
+  branch.
+* Measured on 2026-12-07. "Pairs" is the store-exclusives the scan
+  matched to an open load-exclusive and judged.
+
+  | Corpus | Instructions | Pairs | Findings |
+  |---|---|---|---|
+  | 3,952 ELF files from Debian 13 on a Raspberry Pi 5 | 219.2M | 2,739 | 0 |
+  | `librustc_driver`, Xcode `clang`, Firefox `libxul.so` and `XUL`, `bash`, `ssh`, `vim`, two `go` binaries | 103.9M | 2,895 | 0 |
+  | SpiderMonkey (JetStream 3) and V8 JIT dumps | 95.6M | 0 | 0 |
+
+  The JIT dumps say nothing either way: their atomics are the LSE
+  instructions, and the 385 load-exclusive words in them are data the
+  walk does not reach. Debian's pairs are spread over 605 files, the
+  most in `rpi-connect` (228), `libatomic` (180) and the static
+  `rpi-imager` (86); Homebrew's `go` holds 1,316 of the second row's.
+  clang at `-O0`, `-O1` and `-O2` without LSE is clean on a file of
+  C11 atomics.
+* No rewrite: the fix belongs in whatever expanded the loop.
+
+
 ## exclusive-monitor retry loop foldable into an LSE atomic (feature-gated: `-m lse`)
 
 * The Armv8.0 atomic read-modify-write is a retry loop around the

@@ -21680,6 +21680,229 @@ static void test_undefined_after_call(void)
     assert(UND(P, BLR_X8, 0x3d8003e0u) == 0);       // str q0, [sp]
 }
 
+// The -a correctness audit's third check (check_exclusive_pair): what
+// lies between a load-exclusive and its store-exclusive, and whether
+// the two belong together.
+static const char *const kExcAccess =
+    "memory access between a load-exclusive and its store-exclusive";
+static const char *const kExcCall =
+    "call between a load-exclusive and its store-exclusive";
+static const char *const kExcMatch =
+    "store-exclusive does not match its load-exclusive";
+static const char *const kExcAlone =
+    "store-exclusive with no load-exclusive before it";
+
+static void exc_cb(void *ctx, const armlint_finding *f, uint64_t vaddr,
+                   const uint8_t *bytes)
+{
+    (void)vaddr;
+    (void)bytes;
+    unp_seen *seen = ctx;
+    observed(f);
+    if (strcmp(f->name, kExcAccess) == 0 || strcmp(f->name, kExcCall) == 0
+            || strcmp(f->name, kExcMatch) == 0
+            || strcmp(f->name, kExcAlone) == 0) {
+        seen->count++;
+        seen->last = *f;
+    }
+}
+
+static unsigned exc_scan(const uint32_t *words, size_t n, unsigned features,
+                         const armlint_symbol *symbols, size_t nsymbols,
+                         unp_seen *seen)
+{
+    uint8_t code[512];
+    assert(n * 4 <= sizeof(code));
+    for (size_t i = 0; i < n; i++) {
+        write_le32(&code[4 * i], words[i]);
+    }
+    memset(seen, 0, sizeof(*seen));
+    check_instructions(g_handle, code, n * 4, 0, false, NULL, features,
+                       symbols, nsymbols, exc_cb, seen);
+    return seen->count;
+}
+
+#define EXC(features, ...) \
+    exc_scan((const uint32_t[]){ __VA_ARGS__ }, \
+        sizeof((const uint32_t[]){ __VA_ARGS__ }) / sizeof(uint32_t), \
+        features, NULL, 0, &seen)
+
+static void test_exclusive_pair(void)
+{
+    enum {
+        LDXR = 0xc85f7c01,          // ldxr x1, [x0]
+        STXR = 0xc8027c01,          // stxr w2, x1, [x0]
+        LDXR_W = 0x885f7c01, STXR_W = 0x88027c01,
+        LDXRB = 0x085f7c01,
+        LDXP = 0xc87f1001,          // ldxp x1, x4, [x0]
+        STXP = 0xc8221001,          // stxp w2, x1, x4, [x0]
+        INC = 0x91000421,           // add x1, x1, #1
+        RETRY2 = 0x35ffffc2,        // cbnz w2, -8
+        RETRY3 = 0x35ffffa2,        // cbnz w2, -12
+        RET = 0xd65f03c0, NOP = 0xd503201f,
+        BLR_X8 = 0xd63f0100, BL_FAR = 0x94000100,
+    };
+    const unsigned C = ARMLINT_AUDIT_CORRECTNESS;
+    unp_seen seen;
+
+    // The loop a compiler emits, at each size and as a pair. NOP
+    // comes first so that the load is not offset 0, an entry.
+    assert(EXC(C, NOP, LDXR, INC, STXR, RETRY3, RET) == 0);
+    assert(EXC(C, NOP, LDXR_W, 0x11000421u, STXR_W, RETRY3, RET) == 0);
+    assert(EXC(C, NOP, LDXP, STXP, RETRY2, RET) == 0);
+    assert(EXC(C, NOP, 0x885ffc01u, 0x8802fc01u, RETRY2, RET) == 0);
+
+    // Anything that reads or writes memory in between.
+    static const struct {
+        uint32_t word;
+        const char *mnemonic;
+    } accesses[] = {
+        { 0xf90007e1u, "str" },     // str x1, [sp, #8]
+        { 0xf94000c5u, "ldr" },     // ldr x5, [x6]
+        { 0xa9001be5u, "stp" },     // stp x5, x6, [sp]
+        { 0xf98000c0u, "prfm" },    // prfm pldl1keep, [x6]
+        { 0x58000045u, "ldr" },     // ldr x5, literal
+        { 0x3d8003e0u, "str" },     // str q0, [sp]
+        { 0xc8dffcc5u, "ldar" },    // ldar x5, [x6]
+        { 0xf8e500c7u, "ldaddal" }, // ldaddal x5, x7, [x6]
+    };
+    for (size_t i = 0; i < sizeof(accesses) / sizeof(accesses[0]); i++) {
+        assert(EXC(C, NOP, LDXR, accesses[i].word, STXR, RETRY3, RET) == 1);
+        assert(strcmp(seen.last.name, kExcAccess) == 0);
+        assert(seen.last.start_offset == 12 && seen.last.insn_count == 1);
+        assert(strncmp(seen.last.lines[0], "stxr w2, x1, [x0]", 17) == 0);
+        assert(strncmp(seen.last.detail, accesses[i].mnemonic,
+                       strlen(accesses[i].mnemonic)) == 0);
+        assert(strstr(seen.last.detail,
+            " at 0x8 follows the load-exclusive at 0x4") != NULL);
+        assert(EXC(0, NOP, LDXR, accesses[i].word, STXR, RETRY3, RET) == 0);
+    }
+    // The first is the one named, and the store is reported once.
+    assert(EXC(C, NOP, LDXR, 0xf90007e1u, 0xf94000c5u, STXR, RET) == 1);
+    assert(strncmp(seen.last.detail, "str ", 4) == 0);
+    // An access before the load or after the store is nobody's.
+    assert(EXC(C, 0xf94000c5u, LDXR, INC, STXR, 0xf90007e1u, RET) == 0);
+
+    // A call, direct, indirect or to the kernel.
+    assert(EXC(C, NOP, LDXR, BLR_X8, STXR, RET) == 1);
+    assert(strcmp(seen.last.name, kExcCall) == 0);
+    assert(strncmp(seen.last.detail, "blr x8 at 0x8 follows", 21) == 0);
+    assert(EXC(C, NOP, LDXR, BL_FAR, STXR, RET) == 1);
+    assert(strcmp(seen.last.name, kExcCall) == 0);
+    assert(EXC(C, NOP, LDXR, 0xd4000001u, STXR, RET) == 1);
+    assert(strcmp(seen.last.name, kExcCall) == 0);
+
+    // A compare-and-swap leaves between the two, and the path that
+    // stays is still judged: cmp ; b.ne +12 ; str ; stxr.
+    assert(EXC(C, NOP, LDXR, 0xeb05003fu, 0x54000061u, STXR, RETRY3,
+               RET) == 0);
+    assert(EXC(C, NOP, LDXR, 0xeb05003fu, 0x54000061u, 0xf90007e1u, STXR,
+               RET) == 1);
+    // An unconditional branch ends the line: the store after it
+    // belongs to some other path.
+    assert(EXC(C, NOP, LDXR, 0xf90007e1u, 0x14000010u, STXR, RET) == 0);
+    // So does a second load, which opens anew.
+    assert(EXC(C, NOP, LDXR, 0xf90007e1u, LDXR, STXR, RET) == 0);
+    // And a load 65 instructions back is not this store's.
+    {
+        uint32_t far[72];
+        size_t n = 0;
+        far[n++] = NOP;
+        far[n++] = LDXR;
+        far[n++] = 0xf90007e1u;
+        while (n < 2 + 65) {
+            far[n++] = NOP;
+        }
+        far[n++] = STXR;
+        far[n++] = RET;
+        assert(exc_scan(far, n, C, NULL, 0, &seen) == 0);
+        far[3] = STXR;          // within reach, and then a second
+        assert(exc_scan(far, n, C, NULL, 0, &seen) == 2);
+    }
+
+    // Size: a byte loaded and a word stored, one register loaded and
+    // two stored.
+    assert(EXC(C, NOP, LDXRB, STXR_W, RET) == 1);
+    assert(strcmp(seen.last.name, kExcMatch) == 0);
+    assert(strcmp(seen.last.detail,
+        "the load-exclusive at 0x4 is of another size") == 0);
+    assert(EXC(C, NOP, LDXR, STXP, RET) == 1);
+    assert(strcmp(seen.last.name, kExcMatch) == 0);
+    assert(EXC(C, NOP, LDXR_W, STXR, RET) == 1);
+    // Address: add x3, sp, #128 ; ldxr w1, [x3] ; add x4, sp, #132 ;
+    // stxr w2, w1, [x4].
+    assert(EXC(C, 0x910203e3u, 0x885f7c61u, 0x910213e4u, 0x88027c81u,
+               RET) == 1);
+    assert(strcmp(seen.last.name, kExcMatch) == 0);
+    assert(strcmp(seen.last.detail,
+        "the load-exclusive at 0x4 is from another address") == 0);
+    // The same offset recomputed into another register, as GCC does,
+    // is the same address...
+    assert(EXC(C, 0x910203e3u, 0x885f7c61u, 0x910203e4u, 0x88027c81u,
+               RET) == 0);
+    // ...and so it is into the base the load overwrote: add x0, sp,
+    // #128 ; ldxr w0, [x0] ; add x0, sp, #128 ; stxr w2, w1, [x0].
+    assert(EXC(C, 0x910203e0u, 0x885f7c00u, 0x910203e0u, 0x88027c01u,
+               RET) == 0);
+    // Another register with nothing known of it proves nothing:
+    // ldxr x1, [x0] ; stxr w2, x1, [x3].
+    assert(EXC(C, NOP, LDXR, 0xc8027c61u, RET) == 0);
+    // Nor do offsets from different sources: add x3, x5, #8 ; ldxr
+    // w1, [x3] ; add x4, x6, #16 ; stxr w2, w1, [x4].
+    assert(EXC(C, 0x910020a3u, 0x885f7c61u, 0x910040c4u, 0x88027c81u,
+               RET) == 0);
+    // Nor once the source has moved: ... ; add x5, x5, #8 ; add x4,
+    // x5, #16 ; stxr.
+    assert(EXC(C, 0x910020a3u, 0x885f7c61u, 0x910020a5u, 0x910040a4u,
+               0x88027c81u, RET) == 0);
+    // The base advanced: ldxr x1, [x0] ; add x0, x0, #8 ; stxr.
+    assert(EXC(C, NOP, LDXR, 0x91002000u, STXR, RET) == 1);
+    assert(strcmp(seen.last.name, kExcMatch) == 0);
+    // Advanced and brought back proves nothing: add #8 ; sub #8.
+    assert(EXC(C, NOP, LDXR, 0x91002000u, 0xd1002000u, STXR, RET) == 0);
+    // A mismatch is reported in place of what lies between.
+    assert(EXC(C, NOP, LDXRB, 0xf90007e1u, STXR_W, RET) == 1);
+    assert(strcmp(seen.last.name, kExcMatch) == 0);
+
+    // No load: at a function's entry, after a store used the monitor
+    // up, after a call, after CLREX.
+    {
+        const armlint_symbol sym = { 0, "f", 0 };
+        const uint32_t words[] = { STXR, RET };
+        assert(exc_scan(words, 2, C, &sym, 1, &seen) == 1);
+        assert(strcmp(seen.last.name, kExcAlone) == 0);
+        assert(seen.last.start_offset == 0);
+        // The start of a buffer with no symbol there is not known to
+        // be one.
+        assert(EXC(C, STXR, RET) == 0);
+    }
+    assert(EXC(C, NOP, LDXR, STXR, STXR, RET) == 1);
+    assert(strcmp(seen.last.name, kExcAlone) == 0);
+    assert(seen.last.start_offset == 12);
+    assert(EXC(C, NOP, BLR_X8, STXR, RET) == 1);
+    assert(strcmp(seen.last.name, kExcAlone) == 0);
+    assert(EXC(C, NOP, 0xd5033f5fu, STXR, RET) == 1);
+    assert(EXC(0, STXR, RET) == 0);
+    // A join after the store: the other path may bring a load.
+    // cbz x0, +16 ; ldxr ; stxr ; nop ; stxr.
+    assert(EXC(C, 0xb4000080u, LDXR, STXR, NOP, STXR, RET) == 0);
+    // A function symbol is an entry wherever it is.
+    {
+        const armlint_symbol sym = { 8, "f", 0 };
+        const uint32_t words[] = { 0xb4000060u, RET, STXR, RET };
+        assert(exc_scan(words, 4, C, &sym, 1, &seen) == 1);
+        assert(seen.last.start_offset == 8);
+    }
+    // Words the walk does not reach are data: ret ; stxr ; stxr.
+    assert(EXC(C, RET, STXR, STXR) == 0);
+    // CASP shares the pair's bits under size 0x and is an access, not
+    // a store-exclusive: casp x2, x3, x4, x5, [x0].
+    assert(EXC(C, 0x48227c04u, RET) == 0);
+    assert(EXC(C, NOP, LDXR, 0x48227c04u, STXR, RET) == 1);
+    assert(strcmp(seen.last.name, kExcAccess) == 0);
+}
+
+
 static void test_pac_zero_disc(void)
 {
     uint8_t code[16];
@@ -24548,6 +24771,10 @@ static const char *const kNoRewrite[] = {
     "(-m aapcs64)",
     "upper half of a callee-saved vector register read after an indirect "
     "call (-m aapcs64)",
+    "memory access between a load-exclusive and its store-exclusive",
+    "call between a load-exclusive and its store-exclusive",
+    "store-exclusive does not match its load-exclusive",
+    "store-exclusive with no load-exclusive before it",
     NULL,
 };
 
@@ -24734,6 +24961,7 @@ int main(void)
     test_const_audit();
     test_unpredictable_overlap();
     test_undefined_after_call();
+    test_exclusive_pair();
     test_br_x30();
     test_branch_to_next();
     test_lse_rmw();

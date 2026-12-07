@@ -1,0 +1,33 @@
+memory access between a load-exclusive and its store-exclusive at offset: 0x3c <_access+0xc>: str x1, [sp, #8] at 0x34 follows the load-exclusive at 0x30 (1 instructions)
+  stxr w2, x1, [x0]
+
+call between a load-exclusive and its store-exclusive at offset: 0x4c <_access+0x1c>: blr x8 at 0x48 follows the load-exclusive at 0x44 (1 instructions)
+  stxr w2, x1, [x0]
+
+store-exclusive does not match its load-exclusive at offset: 0x5c <_mismatch+0x4>: the load-exclusive at 0x58 is of another size (1 instructions)
+  stxr w2, w1, [x0]
+
+store-exclusive does not match its load-exclusive at offset: 0x70 <_mismatch+0x18>: the load-exclusive at 0x68 is from another address (1 instructions)
+  stxr w2, w1, [x4]
+
+store-exclusive does not match its load-exclusive at offset: 0x80 <_mismatch+0x28>: the load-exclusive at 0x78 is from another address (1 instructions)
+  stxr w2, x1, [x0]
+
+store-exclusive with no load-exclusive before it at offset: 0x8c <_alone>: nothing on the way here armed the monitor; the store cannot be relied on to succeed (1 instructions)
+  stxr w2, x1, [x0]
+
+store-exclusive with no load-exclusive before it at offset: 0x98 <_alone+0xc>: nothing on the way here armed the monitor; the store cannot be relied on to succeed (1 instructions)
+  stxr w3, x1, [x0]
+
+Optimization opportunities by type:
+       3  store-exclusive does not match its load-exclusive
+       2  store-exclusive with no load-exclusive before it
+       1  call between a load-exclusive and its store-exclusive
+       1  memory access between a load-exclusive and its store-exclusive
+
+Optimization opportunities by function:
+       3  _mismatch
+       2  _access
+       2  _alone
+
+7 optimization opportunities in 40 instructions

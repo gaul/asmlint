@@ -232,11 +232,12 @@ void armlint_state_reset(armlint_state *state);
 // as its constants. See check_const_audit.
 #define ARMLINT_AUDIT_CONST (1u << 18)
 // Correctness audit (-a correctness): findings that say the code is
-// suspected wrong rather than longer or slower than it need be. Two
+// suspected wrong rather than longer or slower than it need be. Three
 // checks: the memory accesses the architecture leaves UNPREDICTABLE
 // because two register fields overlap (check_unpredictable_overlap),
-// and reads of what a call left undefined
-// (check_undefined_after_call).
+// reads of what a call left undefined (check_undefined_after_call),
+// and load-exclusive/store-exclusive pairs that break the pairing
+// rules (check_exclusive_pair).
 #define ARMLINT_AUDIT_CORRECTNESS (1u << 19)
 
 // Enable ISA-extension-gated checks (a bitmask of ARMLINT_FEATURE_*).
@@ -1022,6 +1023,39 @@ bool check_unpredictable_overlap(armlint_state *state, const cs_insn *insn,
 // rewrite: the fix is the instruction that should have set the value.
 bool check_undefined_after_call(armlint_state *state, const cs_insn *insn,
                                 size_t offset, armlint_finding *out);
+
+// Correctness audit, third check: a load-exclusive and the
+// store-exclusive that follows it. The architecture promises that
+// such a loop makes progress only if nothing between the two
+// accesses memory or branches indirectly, and leaves a store of
+// another size or to another address than the load CONSTRAINED
+// UNPREDICTABLE. Four findings, each at the store-exclusive.
+//
+// "memory access between a load-exclusive and its store-exclusive":
+// any load, store or prefetch in between, the spill of a register
+// allocator run over an already expanded loop. "call between a
+// load-exclusive and its store-exclusive": BL, BLR or SVC in between.
+// "store-exclusive does not match its load-exclusive": another access
+// size, a pair against a single, or another address. "store-exclusive
+// with no load-exclusive before it": the store follows a function
+// symbol, a call, a CLREX or another store-exclusive on an unbroken
+// line with no branch target in it.
+//
+// The pairing is straight-line: a load-exclusive opens a region that
+// the next store-exclusive within 64 instructions closes, and that an
+// unconditional branch, a return, an undecodable word or another
+// load-exclusive abandons; a conditional branch out of it (the exit
+// of a compare-and-swap) does not. Another address is claimed only
+// when proven, because compilers recompute the address into whatever
+// register is free (add x0, sp, #128 ; ldaxr w0, [x0] ; ... ; add x2,
+// sp, #128 ; stlxr w0, w1, [x2]): the store's base must have been set
+// since the load by a 64-bit ADD/SUB immediate that takes the same
+// source as the one just before the load with another offset, or
+// that advances the load's own base. Load and store must both be
+// reached by the walk check_unpredictable_overlap describes, which
+// needs check_instructions. No rewrite.
+bool check_exclusive_pair(armlint_state *state, const cs_insn *insn,
+                          size_t offset, armlint_finding *out);
 
 // Detect a producer that provably zeros bits 63..P of its destination,
 // followed -- directly or after instructions that leave the register

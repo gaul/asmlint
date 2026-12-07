@@ -1606,6 +1606,31 @@ struct armlint_state {
     uint32_t und_vecs;
     size_t und_call;
 
+    // check_exclusive_pair: what is known of the exclusive monitor on
+    // the straight line that leads here (EXC_*). While a
+    // load-exclusive is open, exc_load is its offset and exc_size,
+    // exc_pair and exc_base its access size, whether it is a pair,
+    // and its base register. exc_written is the registers written
+    // since, and exc_def[r] the word that last wrote r when that was
+    // a 64-bit ADD/SUB immediate whose source still stands, else 0;
+    // exc_load_def is the same for the load's base, taken from the
+    // instruction before the load. exc_break (EXC_BREAK_*) names the
+    // first instruction since that may clear the monitor, at
+    // exc_break_at, spelled in exc_break_text. exc_next is the offset
+    // the next instruction must have for the line to be unbroken.
+    unsigned exc_state;
+    size_t exc_load;
+    size_t exc_next;
+    unsigned exc_size;
+    unsigned exc_base;
+    bool exc_pair;
+    uint32_t exc_written;
+    uint32_t exc_def[31];
+    uint32_t exc_load_def;
+    unsigned exc_break;
+    size_t exc_break_at;
+    char exc_break_text[48];
+
     // Pending ADR awaiting an adjacent single use of the materialised
     // address: a zero-offset load through it (foldable to LDR
     // (literal)) or a BR of it (foldable to a direct B). adf_target
@@ -2829,6 +2854,7 @@ static bool dw_emit(armlint_state *state, armlint_finding *out);
 
 bool armlint_flush(armlint_state *state, armlint_finding *out)
 {
+    state->exc_state = 0;
     state->und_nzcv = false;
     state->und_regs = 0;
     state->und_vecs = 0;
@@ -28262,6 +28288,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_pac_zero_disc_indirect,
     check_unpredictable_overlap,
     check_undefined_after_call,
+    check_exclusive_pair,
     check_and_lo32_mov,
     check_and_known_noop, // reads wzx_*: must precede its owner
     check_redundant_zext,
@@ -29049,6 +29076,234 @@ bool check_undefined_after_call(armlint_state *state, const cs_insn *insn,
         state->und_nzcv = false;
     }
     return found;
+}
+
+// The exclusive monitor on the straight line that leads to an
+// instruction: nothing known, known to hold no load-exclusive (a
+// function has just been entered, a call has returned, or a
+// store-exclusive or CLREX has used it up), or armed by a
+// load-exclusive that is still open.
+enum { EXC_UNKNOWN, EXC_NONE, EXC_OPEN };
+enum { EXC_BREAK_NO, EXC_BREAK_ACCESS, EXC_BREAK_CALL };
+
+// LDXR/LDAXR/STXR/STLXR at any size and LDXP/LDAXP/STXP/STLXP:
+//   size 001000 0 L o1 Rs o0 Rt2 Rn Rt
+// with o1 the pair bit. A pair has size 1x; the same bits under size
+// 0x are CASP, and o2 (bit 23) set is LDAR/STLR/CAS, plain accesses
+// all.
+static bool exc_decode(uint32_t op, bool *load, bool *pair, unsigned *size,
+                       unsigned *base)
+{
+    if ((op & 0x3F800000u) != 0x08000000u) {
+        return false;
+    }
+    *pair = ((op >> 21) & 1u) != 0;
+    if (*pair && (op >> 31) == 0) {
+        return false;
+    }
+    *load = ((op >> 22) & 1u) != 0;
+    *size = op >> 30;
+    *base = (op >> 5) & 0x1Fu;
+    return true;
+}
+
+// add/sub xD, xS|sp, #imm, the one way of computing an address that
+// this check compares.
+static bool exc_is_addr(uint32_t op)
+{
+    return (op & 0xBF800000u) == 0x91000000u && (op & 0x1Fu) != 31u;
+}
+
+// Record what an instruction between the pair wrote. A register's
+// defining word is kept only while its source stands, and a register
+// advanced from itself only when that is the first write to it.
+static void exc_note_writes(armlint_state *state, uint32_t mask, uint32_t op)
+{
+    if (mask == 0) {
+        return;
+    }
+    for (unsigned r = 0; r < 31; r++) {
+        uint32_t def = state->exc_def[r];
+        if (def != 0 && ((mask >> ((def >> 5) & 0x1Fu)) & 1u) != 0
+                && ((def >> 5) & 0x1Fu) != 31u) {
+            state->exc_def[r] = 0;
+        }
+    }
+    uint32_t ldef = state->exc_load_def;
+    if (ldef != 0 && ((ldef >> 5) & 0x1Fu) != 31u
+            && ((mask >> ((ldef >> 5) & 0x1Fu)) & 1u) != 0) {
+        state->exc_load_def = 0;
+    }
+    for (unsigned r = 0; r < 31; r++) {
+        if (((mask >> r) & 1u) == 0) {
+            continue;
+        }
+        bool self = ((op >> 5) & 0x1Fu) == r;
+        state->exc_def[r] = exc_is_addr(op) && (op & 0x1Fu) == r
+            && !(self && ((state->exc_written >> r) & 1u) != 0) ? op : 0;
+    }
+    state->exc_written |= mask;
+}
+
+// True when the store-exclusive through base is proven to address
+// something other than the open load did. Compilers recompute the
+// address (add x0, sp, #128 ; ldaxr w0, [x0] ; ... ; add x2, sp, #128
+// ; stlxr w0, w1, [x2]), so another register, or the same one
+// rewritten, proves nothing; two ADD/SUB immediates on one source
+// with different offsets do, and so does the load's own base advanced
+// by a nonzero immediate.
+static bool exc_other_address(const armlint_state *state, unsigned base)
+{
+    if (base == 31u || ((state->exc_written >> base) & 1u) == 0) {
+        return false;
+    }
+    uint32_t def = state->exc_def[base];
+    if (def == 0) {
+        return false;
+    }
+    unsigned src = (def >> 5) & 0x1Fu;
+    if (src == base) {
+        return base == state->exc_base && (def & 0x003FFC00u) != 0;
+    }
+    uint32_t ldef = state->exc_load_def;
+    // Same source, and the same operation but for the offset.
+    return ldef != 0 && ((ldef ^ def) & 0xFFC003E0u) == 0
+        && ((ldef ^ def) & 0x003FFC00u) != 0;
+}
+
+bool check_exclusive_pair(armlint_state *state, const cs_insn *insn,
+                          size_t offset, armlint_finding *out)
+{
+    if (!(state->features & ARMLINT_AUDIT_CORRECTNESS)) {
+        return false;
+    }
+    // A word the decoder refused, or a new region: the line is broken.
+    if (insn->size != 4 || offset != state->exc_next) {
+        state->exc_state = EXC_UNKNOWN;
+    }
+    state->exc_next = offset + insn->size;
+    if (insn->size != 4) {
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+    bool reached = state->unp_reach == NULL
+        || und_bit(state->unp_reach, state->unp_reach_slots, offset);
+    if (und_bit(state->unp_entry, state->unp_reach_slots, offset)) {
+        // A function is entered by a call, and nothing armed survives
+        // one.
+        state->exc_state = EXC_NONE;
+    } else if (state->exc_state == EXC_NONE
+            && offset_is_branch_target(state, offset)) {
+        // A join: another path may arrive with the monitor armed. An
+        // open load stays open, since the path from it is still one
+        // the processor can take.
+        state->exc_state = EXC_UNKNOWN;
+    }
+    if (state->exc_state == EXC_OPEN && offset - state->exc_load > 64u * 4u) {
+        state->exc_state = EXC_UNKNOWN;
+    }
+
+    bool load, pair;
+    unsigned size, base;
+    if (exc_decode(op, &load, &pair, &size, &base)) {
+        if (load) {
+            state->exc_state = reached ? EXC_OPEN : EXC_UNKNOWN;
+            state->exc_load = offset;
+            state->exc_size = size;
+            state->exc_pair = pair;
+            state->exc_base = base;
+            state->exc_written = 0;
+            memset(state->exc_def, 0, sizeof(state->exc_def));
+            state->exc_break = EXC_BREAK_NO;
+            // The address, when the instruction before computed it.
+            // A loop head is a join, but the path that falls into it
+            // is one the processor takes, and the claim is about
+            // that path.
+            state->exc_load_def = 0;
+            if (state->buf != NULL && offset >= 4
+                    && offset + 4 <= state->buf_len) {
+                uint32_t prev = buf_word_at(state->buf, offset - 4);
+                if (exc_is_addr(prev) && (prev & 0x1Fu) == base) {
+                    state->exc_load_def = prev;
+                }
+            }
+            uint32_t loaded = 1u << (op & 0x1Fu);
+            if (pair) {
+                loaded |= 1u << ((op >> 10) & 0x1Fu);
+            }
+            exc_note_writes(state, loaded & 0x7FFFFFFFu, 0);
+            return false;
+        }
+        unsigned was = state->exc_state;
+        state->exc_state = EXC_NONE;
+        if (!reached || was == EXC_UNKNOWN) {
+            return false;
+        }
+        const char *name;
+        char detail[ARMLINT_FINDING_DETAIL_LEN];
+        if (was == EXC_NONE) {
+            name = "store-exclusive with no load-exclusive before it";
+            snprintf(detail, sizeof(detail),
+                "nothing on the way here armed the monitor; the store "
+                "cannot be relied on to succeed");
+        } else if (size != state->exc_size || pair != state->exc_pair) {
+            name = "store-exclusive does not match its load-exclusive";
+            snprintf(detail, sizeof(detail),
+                "the load-exclusive at 0x%zx is of another size",
+                state->exc_load);
+        } else if (exc_other_address(state, base)) {
+            name = "store-exclusive does not match its load-exclusive";
+            snprintf(detail, sizeof(detail),
+                "the load-exclusive at 0x%zx is from another address",
+                state->exc_load);
+        } else if (state->exc_break == EXC_BREAK_ACCESS) {
+            name = "memory access between a load-exclusive and its "
+                "store-exclusive";
+            snprintf(detail, sizeof(detail),
+                "%s at 0x%zx follows the load-exclusive at 0x%zx",
+                state->exc_break_text, state->exc_break_at, state->exc_load);
+        } else if (state->exc_break == EXC_BREAK_CALL) {
+            name = "call between a load-exclusive and its store-exclusive";
+            snprintf(detail, sizeof(detail),
+                "%s at 0x%zx follows the load-exclusive at 0x%zx",
+                state->exc_break_text, state->exc_break_at, state->exc_load);
+        } else {
+            return false;
+        }
+        out->name = name;
+        out->start_offset = offset;
+        out->insn_count = 1;
+        clear_finding_strings(out);
+        snprintf(out->detail, sizeof(out->detail), "%s", detail);
+        snprintf(out->lines[0], sizeof(out->lines[0]), "%s %s",
+            insn->mnemonic, insn->op_str);
+        return true;
+    }
+
+    bool call = (op & 0xFC000000u) == 0x94000000u               // bl
+        || ((op & 0xFE000000u) == 0xD6000000u
+            && ((op >> 21) & 7u) == 1u)                         // blr
+        || (op & 0xFFE0001Fu) == 0xD4000001u;                   // svc
+    if (state->exc_state == EXC_OPEN) {
+        // Loads and stores are the encodings with bit 27 set and bit
+        // 25 clear; a prefetch is among them and counts.
+        unsigned kind = call ? EXC_BREAK_CALL
+            : (op & 0x0A000000u) == 0x08000000u ? EXC_BREAK_ACCESS
+            : EXC_BREAK_NO;
+        if (kind != EXC_BREAK_NO && state->exc_break == EXC_BREAK_NO) {
+            state->exc_break = kind;
+            state->exc_break_at = offset;
+            snprintf(state->exc_break_text, sizeof(state->exc_break_text),
+                "%s %s", insn->mnemonic, insn->op_str);
+        }
+        exc_note_writes(state, insn_gpr_write_mask(insn), op);
+    } else if (call || (op & 0xFFFFF0FFu) == 0xD503305Fu) {     // clrex
+        state->exc_state = EXC_NONE;
+    }
+    if (unp_ends_flow(op)) {
+        state->exc_state = EXC_UNKNOWN;
+    }
+    return false;
 }
 
 // Stream the byte buffer one instruction at a time. cs_disasm would
