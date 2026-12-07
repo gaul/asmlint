@@ -24,6 +24,9 @@ Each row links to its full description -- mechanics, soundness, and what
 the rewrite saves -- in [analyses.md](analyses.md). Candidate checks
 not yet implemented live in [TODO.md](TODO.md).
 
+<details>
+<summary>All 100+ analyses (click to expand)</summary>
+
 | Pattern | Rewrite |
 | --- | --- |
 | [`movz`/`movn` + `movk` (over-long constant)](analyses.md#suboptimal-movzmovk-sequence) | what LLVM's `expandMOVImm` builds it with: bitmask-immediate `mov`, minimal `movz`/`movn` + `movk` chain, `orr` + `movk`, two bitmask immediates, or `movn` + `eor`/`eon` |
@@ -160,6 +163,8 @@ not yet implemented live in [TODO.md](TODO.md).
 | [`mov #C` + `and`/`tst` of an operand whose known bits make C a bitmask](analyses.md#mov--andtst-that-known-bits-make-a-bitmask-immediate) | `and`/`tst #mask` |
 | [`add #a` + `ldp`/`stp [xt, #b]`](analyses.md#add--ldpstp-foldable-to-immediate-offset-ldpstp) | `ldp`/`stp [xn, #(a+b)]` |
 | [`add #a` + several accesses `[xt, #b]`](analyses.md#add-foldable-into-every-access-it-feeds) | every access rebased on `xn`, the `add` deleted |
+
+</details>
 
 Besides the lint scan the driver has census and audit modes, each
 described in [modes.md](modes.md):
