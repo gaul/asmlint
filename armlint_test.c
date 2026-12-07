@@ -22124,6 +22124,182 @@ static void test_frame_consistency(void)
                RET) == 0);
 }
 
+// The frame check's comparison with unwind rows, as the driver would
+// install them from .eh_frame.
+static const char *const kUnwCfa =
+    "unwind information places the frame where the code does not";
+static const char *const kUnwRa =
+    "unwind information finds the return address where the code did not "
+    "store it";
+static const char *const kUnwSigned =
+    "unwind information and the code disagree on whether the return "
+    "address is signed";
+
+static void unw_cb(void *ctx, const armlint_finding *f, uint64_t vaddr,
+                   const uint8_t *bytes)
+{
+    (void)vaddr;
+    (void)bytes;
+    unp_seen *seen = ctx;
+    observed(f);
+    if (strcmp(f->name, kUnwCfa) == 0 || strcmp(f->name, kUnwRa) == 0
+            || strcmp(f->name, kUnwSigned) == 0) {
+        seen->count++;
+        seen->last = *f;
+    }
+}
+
+static unsigned unw_scan(const uint32_t *words, size_t n,
+                         const armlint_unwind_row *rows, size_t nrows,
+                         unp_seen *seen)
+{
+    uint8_t code[256];
+    assert(n * 4 <= sizeof(code));
+    for (size_t i = 0; i < n; i++) {
+        write_le32(&code[4 * i], words[i]);
+    }
+    const armlint_symbol sym = { 0x1000, "f", 0 };
+    armlint_summary *summary = armlint_summary_create();
+    armlint_summary_set_unwind(summary, rows, nrows);
+    memset(seen, 0, sizeof(*seen));
+    check_instructions(g_handle, code, n * 4, 0x1000, false, summary,
+                       ARMLINT_AUDIT_CORRECTNESS, &sym, 1, unw_cb, seen);
+    armlint_summary_destroy(summary);
+    return seen->count;
+}
+
+static void test_unwind_rows(void)
+{
+    enum {
+        PUSH32 = 0xa9be7bfd,        // stp x29, x30, [sp, #-32]!
+        POP32 = 0xa8c27bfd,
+        BLR_X8 = 0xd63f0100, RET = 0xd65f03c0, NOP = 0xd503201f,
+        PACIASP = 0xd503233f, AUTIASP = 0xd50323bf,
+        SAME = ARMLINT_UNWIND_RA_SAME, OFFSET = ARMLINT_UNWIND_RA_OFFSET,
+    };
+    unp_seen seen;
+    // push ; nop ; blr x8 ; pop ; ret at 0x1000, with the rows a
+    // compiler emits: CFA = sp at the entry, sp + 32 with x30 at CFA -
+    // 24 after the push, sp again after the pop.
+    const uint32_t f[] = { PUSH32, NOP, BLR_X8, POP32, RET };
+    armlint_unwind_row rows[] = {
+        { 0x1000, 0x1000, 0, 0, 31, SAME, 0 },
+        { 0x1004, 0x1000, 32, -24, 31, OFFSET, 0 },
+        { 0x1010, 0x1000, 0, 0, 31, SAME, 0 },
+        { 0x1014, 0, 0, 0, 0, 0, 0 },
+    };
+    assert(unw_scan(f, 5, rows, 4, &seen) == 0);
+    // No rows, no comparison.
+    assert(unw_scan(f, 5, NULL, 0, &seen) == 0);
+
+    // The table has the frame 16 bytes too small.
+    rows[1].cfa_offset = 16;
+    assert(unw_scan(f, 5, rows, 4, &seen) == 1);
+    assert(strcmp(seen.last.name, kUnwCfa) == 0);
+    assert(seen.last.start_offset == 8 && seen.last.insn_count == 1);
+    assert(strcmp(seen.last.detail,
+        "at this call the table has the CFA at sp+16, and the code has sp "
+        "at entry at sp+32 (entry at 0x0)") == 0);
+    assert(strncmp(seen.last.lines[0], "blr", 3) == 0);
+    rows[1].cfa_offset = 32;
+
+    // A table that is wrong only where nothing calls is one built for
+    // exceptions, and is not reported: the row at the pop.
+    rows[2].cfa_offset = 48;
+    assert(unw_scan(f, 5, rows, 4, &seen) == 0);
+    rows[2].cfa_offset = 0;
+
+    // x30 in the wrong slot, or said to be in the register still.
+    rows[1].ra_offset = -8;
+    assert(unw_scan(f, 5, rows, 4, &seen) == 1);
+    assert(strcmp(seen.last.name, kUnwRa) == 0);
+    assert(strcmp(seen.last.detail,
+        "the table has x30 at CFA-8, the code stored it at CFA-24 (entry "
+        "at 0x0)") == 0);
+    rows[1].ra_rule = SAME;
+    assert(unw_scan(f, 5, rows, 4, &seen) == 1);
+    assert(strcmp(seen.last.detail,
+        "the table has x30 still in the register at this call, the code "
+        "stored it at CFA-24 (entry at 0x0)") == 0);
+    // Any other rule is not judged.
+    rows[1].ra_rule = ARMLINT_UNWIND_RA_OTHER;
+    assert(unw_scan(f, 5, rows, 4, &seen) == 0);
+    // An offset from sp, which is right while sp stays where the
+    // rule was written for (sp + 8 is CFA - 24)...
+    rows[1].ra_rule = ARMLINT_UNWIND_RA_SP_OFFSET;
+    rows[1].ra_offset = 8;
+    assert(unw_scan(f, 5, rows, 4, &seen) == 0);
+    // ...and stale once more is pushed: push ; sub sp, sp, #16 ; blr ;
+    // add sp, sp, #16 ; pop ; ret, the CFA kept up to date.
+    {
+        const uint32_t g[] = { PUSH32, 0xd10043ffu, BLR_X8, 0x910043ffu,
+                               POP32, RET };
+        armlint_unwind_row moved[] = {
+            { 0x1000, 0x1000, 0, 0, 31, SAME, 0 },
+            { 0x1004, 0x1000, 32, 8, 31, ARMLINT_UNWIND_RA_SP_OFFSET, 0 },
+            { 0x1008, 0x1000, 48, 8, 31, ARMLINT_UNWIND_RA_SP_OFFSET, 0 },
+            { 0x1018, 0, 0, 0, 0, 0, 0 },
+        };
+        assert(unw_scan(g, 6, moved, 4, &seen) == 1);
+        assert(strcmp(seen.last.name, kUnwRa) == 0);
+        assert(strcmp(seen.last.detail,
+            "the table has x30 at CFA-40 (given as an offset from sp), the "
+            "code stored it at CFA-24 (entry at 0x0)") == 0);
+    }
+    rows[1].ra_rule = OFFSET;
+    rows[1].ra_offset = -24;
+
+    // The CFA through the frame pointer: push ; mov x29, sp ; sub sp,
+    // sp, x1 ; blr ; mov sp, x29 ; pop ; ret with CFA = x29 + 32.
+    {
+        const uint32_t g[] = { PUSH32, 0x910003fdu, 0xcb2163ffu, BLR_X8,
+                               0x910003bfu, POP32, RET };
+        armlint_unwind_row fp[] = {
+            { 0x1000, 0x1000, 0, 0, 31, SAME, 0 },
+            { 0x1004, 0x1000, 32, -24, 31, OFFSET, 0 },
+            { 0x1008, 0x1000, 32, -24, 29, OFFSET, 0 },
+            { 0x1018, 0x1000, 0, 0, 31, SAME, 0 },
+            { 0x101c, 0, 0, 0, 0, 0, 0 },
+        };
+        assert(unw_scan(g, 7, fp, 5, &seen) == 0);
+        fp[2].cfa_offset = 16;
+        assert(unw_scan(g, 7, fp, 5, &seen) == 1);
+        assert(strcmp(seen.last.name, kUnwCfa) == 0);
+        assert(strstr(seen.last.detail, "x29+16") != NULL);
+    }
+
+    // The signing: paciasp ; push ; blr ; pop ; autiasp ; ret, the
+    // table saying signed from the instruction after the paciasp.
+    {
+        const uint32_t g[] = { PACIASP, PUSH32, BLR_X8, POP32, AUTIASP,
+                               RET };
+        armlint_unwind_row pac[] = {
+            { 0x1000, 0x1000, 0, 0, 31, SAME, 0 },
+            { 0x1004, 0x1000, 0, 0, 31, SAME, 1 },
+            { 0x1008, 0x1000, 32, -24, 31, OFFSET, 1 },
+            { 0x1010, 0x1000, 0, 0, 31, SAME, 1 },
+            { 0x1014, 0x1000, 0, 0, 31, SAME, 0 },
+            { 0x1018, 0, 0, 0, 0, 0, 0 },
+        };
+        assert(unw_scan(g, 6, pac, 6, &seen) == 0);
+        pac[2].ra_signed = 0;
+        assert(unw_scan(g, 6, pac, 6, &seen) == 1);
+        assert(strcmp(seen.last.name, kUnwSigned) == 0);
+        assert(strcmp(seen.last.detail,
+            "at this call the table has x30 unsigned and the code has it "
+            "signed (entry at 0x0)") == 0);
+    }
+
+    // Rows of another function's FDE, or a table that does not open
+    // with the CFA at sp, compare with nothing.
+    rows[1].cfa_offset = 16;
+    rows[0].fde = rows[1].fde = rows[2].fde = 0x0ff0;
+    assert(unw_scan(f, 5, rows, 4, &seen) == 0);
+    rows[0].fde = rows[1].fde = rows[2].fde = 0x1000;
+    rows[0].cfa_offset = 16;
+    assert(unw_scan(f, 5, rows, 4, &seen) == 0);
+}
+
 static void test_pac_zero_disc(void)
 {
     uint8_t code[16];
@@ -25002,6 +25178,11 @@ static const char *const kNoRewrite[] = {
     "return address authenticated at another stack pointer than it was "
     "signed at",
     "stack pointer moved off 16-byte alignment",
+    "unwind information places the frame where the code does not",
+    "unwind information finds the return address where the code did not "
+    "store it",
+    "unwind information and the code disagree on whether the return "
+    "address is signed",
     NULL,
 };
 
@@ -25190,6 +25371,7 @@ int main(void)
     test_undefined_after_call();
     test_exclusive_pair();
     test_frame_consistency();
+    test_unwind_rows();
     test_br_x30();
     test_branch_to_next();
     test_lse_rmw();

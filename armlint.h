@@ -237,8 +237,9 @@ void armlint_state_reset(armlint_state *state);
 // because two register fields overlap (check_unpredictable_overlap),
 // reads of what a call left undefined (check_undefined_after_call),
 // load-exclusive/store-exclusive pairs that break the pairing rules
-// (check_exclusive_pair), and returns that leave the frame wrong
-// (check_frame_consistency).
+// (check_exclusive_pair), returns that leave the frame wrong
+// (check_frame_consistency), and, from that check too, unwind rows
+// that disagree with the code (armlint_summary_set_unwind).
 #define ARMLINT_AUDIT_CORRECTNESS (1u << 19)
 
 // Enable ISA-extension-gated checks (a bitmask of ARMLINT_FEATURE_*).
@@ -1089,6 +1090,22 @@ bool check_exclusive_pair(armlint_state *state, const cs_insn *insn,
 // code's effect on sp and the registers; and a function that is such
 // code itself, or that another function branches into the middle of,
 // is not judged at all. No rewrite.
+//
+// With unwind rows installed on the summary check_instructions is
+// given (armlint_summary_set_unwind), the same pass compares them
+// with its facts at every call of a function an FDE starts at, and
+// three more findings come from here: "unwind information places the
+// frame where the code does not" (the row's CFA, sp or x29 plus an
+// offset, is not sp as the entry found it), "unwind information finds
+// the return address where the code did not store it" (the row's slot
+// for x30 is not that of the first store of x30, or the row has it in
+// the register still) and "unwind information and the code disagree
+// on whether the return address is signed". Only calls are compared,
+// since a table built for exceptions need be right nowhere else; one
+// finding a function. Not compared: a function whose first row is not
+// CFA = sp, a call into an outlined fragment, a rule for x30 that is
+// another register or an unread expression, and the signing after
+// XPACLRI.
 bool check_frame_consistency(armlint_state *state, const cs_insn *insn,
                              size_t offset, armlint_finding *out);
 
@@ -4444,6 +4461,38 @@ size_t armlint_dedup_repeats(const armlint_dedup *dedup);
 // count every finding. NULL uninstalls.
 void armlint_summary_set_dedup(armlint_summary *summary,
                                armlint_dedup *dedup);
+
+// One row of a function's unwind table, as the driver reads it out of
+// .eh_frame: from vaddr until the next row, the canonical frame
+// address is cfa_reg + cfa_offset and x30 is found as ra_rule says.
+// fde is the initial location of the FDE the row belongs to; a row
+// with fde 0 ends an FDE's range and describes nothing.
+#define ARMLINT_UNWIND_CFA_OTHER 0xFFu  // an expression, or unreadable
+enum {
+    ARMLINT_UNWIND_RA_SAME,     // still in x30
+    ARMLINT_UNWIND_RA_OFFSET,   // stored at CFA + ra_offset
+    ARMLINT_UNWIND_RA_OTHER,    // undefined, another register, an expression
+    // Stored at sp + ra_offset, sp being read when the frame is
+    // unwound: DW_CFA_expression with DW_OP_breg31.
+    ARMLINT_UNWIND_RA_SP_OFFSET,
+};
+typedef struct {
+    uint64_t vaddr;
+    uint64_t fde;
+    int32_t cfa_offset;
+    int32_t ra_offset;
+    uint8_t cfa_reg;            // 31 is sp
+    uint8_t ra_rule;
+    uint8_t ra_signed;          // DW_CFA_AARCH64_negate_ra_state is in effect
+} armlint_unwind_row;
+
+// Install unwind rows on a summary for the correctness audit's
+// comparison of unwind information against the code
+// (check_frame_consistency). rows are sorted by vaddr, a row that
+// ends a range before one that starts at the same address, and are
+// not owned: they must outlive the scans. NULL/0 uninstalls.
+void armlint_summary_set_unwind(armlint_summary *summary,
+                                const armlint_unwind_row *rows, size_t n);
 
 // Constant chains (-c): the constants the scanned code builds with a
 // move-wide chain of two or more instructions -- a MOVZ or MOVN and the

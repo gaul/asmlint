@@ -799,6 +799,549 @@ static bool elf_fde_starts(FILE *f, const Elf64_Shdr *sh, uint64_t shnum,
     return true;
 }
 
+// === Unwind rows from .eh_frame ===
+//
+// The correctness audit compares what the unwind tables say of each
+// function's frame with what its code does, and for that the call
+// frame instructions have to be run: the CIE's, which set the rules a
+// function starts with, and then the FDE's, each DW_CFA_advance_loc
+// closing a row. Three things are kept of a row: the CFA when it is a
+// register plus an offset, the rule for x30, and whether
+// DW_CFA_AARCH64_negate_ra_state has an odd count behind it.
+
+struct eh_cie {
+    bool ok;
+    bool signal;                // 'S': a signal trampoline's frame
+    unsigned enc;               // the FDE pointer encoding
+    bool has_z;
+    uint64_t code_align;
+    int64_t data_align;
+    uint64_t ra_reg;
+    size_t insns, end;          // the initial instructions
+};
+
+static bool eh_sleb(const uint8_t *p, size_t end, size_t *pos, int64_t *v)
+{
+    uint64_t r = 0;
+    unsigned shift = 0;
+    while (*pos < end) {
+        uint8_t b = p[(*pos)++];
+        if (shift < 64) {
+            r |= (uint64_t)(b & 0x7fu) << shift;
+        }
+        shift += 7;
+        if ((b & 0x80u) == 0) {
+            if (shift < 64 && (b & 0x40u) != 0) {
+                r |= ~(uint64_t)0 << shift;
+            }
+            *v = (int64_t)r;
+            return true;
+        }
+    }
+    return false;
+}
+
+static struct eh_cie eh_cie_parse(const uint8_t *buf, size_t size, size_t cie)
+{
+    struct eh_cie c = { 0 };
+    if (cie > size || size - cie < 9) {
+        return c;
+    }
+    uint32_t len32;
+    memcpy(&len32, buf + cie, 4);
+    size_t pos = cie + 4;
+    uint64_t len = len32;
+    if (len32 == 0xffffffffu) {
+        if (size - pos < 8) {
+            return c;
+        }
+        memcpy(&len, buf + pos, 8);
+        pos += 8;
+    }
+    if (len > size - pos || len < 5) {
+        return c;
+    }
+    size_t end = pos + (size_t)len;
+    uint32_t id;
+    memcpy(&id, buf + pos, 4);
+    if (id != 0) {
+        return c;
+    }
+    pos += 4;
+    uint8_t version = buf[pos++];
+    const char *aug = (const char *)buf + pos;
+    const uint8_t *nul = memchr(buf + pos, 0, end - pos);
+    if (nul == NULL) {
+        return c;
+    }
+    size_t auglen = (size_t)(nul - (buf + pos));
+    pos += auglen + 1;
+    if (auglen != 0 && aug[0] != 'z') {
+        return c;
+    }
+    if (!eh_uleb(buf, end, &pos, &c.code_align)
+            || !eh_sleb(buf, end, &pos, &c.data_align)) {
+        return c;
+    }
+    if (version == 1) {
+        if (pos >= end) {
+            return c;
+        }
+        c.ra_reg = buf[pos++];
+    } else if (!eh_uleb(buf, end, &pos, &c.ra_reg)) {
+        return c;
+    }
+    c.enc = 0x00u;
+    if (auglen != 0) {
+        c.has_z = true;
+        uint64_t datalen;
+        if (!eh_uleb(buf, end, &pos, &datalen) || datalen > end - pos) {
+            return c;
+        }
+        size_t dend = pos + (size_t)datalen;
+        for (size_t a = 1; a < auglen && pos <= dend; a++) {
+            switch (aug[a]) {
+            case 'R':
+                if (pos >= dend) {
+                    return c;
+                }
+                c.enc = buf[pos++];
+                break;
+            case 'L':
+                pos++;
+                break;
+            case 'P': {
+                if (pos >= dend) {
+                    return c;
+                }
+                unsigned penc = buf[pos++];
+                uint64_t ignored;
+                if (!eh_pointer(buf, dend, &pos, penc & 0x0fu, 0,
+                                &ignored)) {
+                    return c;
+                }
+                break;
+            }
+            case 'S':
+                c.signal = true;
+                break;
+            case 'B': case 'G':
+                break;
+            default:
+                return c;
+            }
+        }
+        pos = dend;
+    }
+    c.insns = pos;
+    c.end = end;
+    c.ok = true;
+    return c;
+}
+
+struct eh_rules {
+    int64_t cfa_offset;
+    int64_t ra_offset;
+    uint8_t cfa_reg;
+    uint8_t ra_rule;
+    uint8_t ra_signed;
+};
+
+struct eh_rows {
+    armlint_unwind_row *v;
+    size_t n, cap;
+    bool oom;
+};
+
+static void eh_row(struct eh_rows *rows, uint64_t vaddr, uint64_t fde,
+                   const struct eh_rules *r)
+{
+    if (rows->n == rows->cap) {
+        size_t ncap = rows->cap == 0 ? 1024 : rows->cap * 2;
+        armlint_unwind_row *nv = realloc(rows->v, ncap * sizeof(*nv));
+        if (nv == NULL) {
+            rows->oom = true;
+            return;
+        }
+        rows->v = nv;
+        rows->cap = ncap;
+    }
+    armlint_unwind_row *row = &rows->v[rows->n++];
+    memset(row, 0, sizeof(*row));
+    row->vaddr = vaddr;
+    row->fde = fde;
+    if (r != NULL) {
+        bool fits = r->cfa_offset >= INT32_MIN / 2
+            && r->cfa_offset <= INT32_MAX / 2;
+        row->cfa_reg = fits ? r->cfa_reg : ARMLINT_UNWIND_CFA_OTHER;
+        row->cfa_offset = fits ? (int32_t)r->cfa_offset : 0;
+        fits = r->ra_offset >= INT32_MIN / 2 && r->ra_offset <= INT32_MAX / 2;
+        row->ra_rule = fits ? r->ra_rule : ARMLINT_UNWIND_RA_OTHER;
+        row->ra_offset = fits ? (int32_t)r->ra_offset : 0;
+        row->ra_signed = r->ra_signed;
+    }
+}
+
+// Run the call frame instructions in buf[pos, end) over *r. With rows
+// not NULL, the program is an FDE's: each advance emits the row that
+// just ended, and *loc is where the next begins. initial is the state
+// DW_CFA_restore returns x30 to. False on an opcode not understood,
+// after which the rules cannot be trusted.
+static bool eh_run(const uint8_t *buf, size_t pos, size_t end,
+                   const struct eh_cie *cie, struct eh_rules *r,
+                   const struct eh_rules *initial, struct eh_rows *rows,
+                   uint64_t fde, uint64_t *loc, uint64_t hi)
+{
+    struct eh_rules stack[8];
+    unsigned depth = 0;
+    while (pos < end) {
+        uint8_t op = buf[pos++];
+        uint64_t u, u2;
+        int64_t sv;
+        uint64_t advance = 0;
+        bool advanced = false;
+        unsigned high = op & 0xC0u, low = op & 0x3Fu;
+        if (high == 0x40u) {                            // advance_loc
+            advance = low;
+            advanced = true;
+        } else if (high == 0x80u) {                     // offset
+            if (!eh_uleb(buf, end, &pos, &u)) {
+                return false;
+            }
+            if (low == 30u) {
+                r->ra_rule = ARMLINT_UNWIND_RA_OFFSET;
+                r->ra_offset = (int64_t)u * cie->data_align;
+            }
+        } else if (high == 0xC0u) {                     // restore
+            if (low == 30u) {
+                r->ra_rule = initial != NULL ? initial->ra_rule
+                                             : ARMLINT_UNWIND_RA_SAME;
+                r->ra_offset = initial != NULL ? initial->ra_offset : 0;
+            }
+        } else {
+            switch (op) {
+            case 0x00:                                  // nop
+                break;
+            case 0x02:                                  // advance_loc1
+                if (end - pos < 1) {
+                    return false;
+                }
+                advance = buf[pos];
+                pos += 1;
+                advanced = true;
+                break;
+            case 0x03: {                                // advance_loc2
+                uint16_t d;
+                if (end - pos < 2) {
+                    return false;
+                }
+                memcpy(&d, buf + pos, 2);
+                pos += 2;
+                advance = d;
+                advanced = true;
+                break;
+            }
+            case 0x04: {                                // advance_loc4
+                uint32_t d;
+                if (end - pos < 4) {
+                    return false;
+                }
+                memcpy(&d, buf + pos, 4);
+                pos += 4;
+                advance = d;
+                advanced = true;
+                break;
+            }
+            case 0x05: case 0x11:                       // offset_extended(_sf)
+                if (!eh_uleb(buf, end, &pos, &u)) {
+                    return false;
+                }
+                if (op == 0x05) {
+                    if (!eh_uleb(buf, end, &pos, &u2)) {
+                        return false;
+                    }
+                    sv = (int64_t)u2;
+                } else if (!eh_sleb(buf, end, &pos, &sv)) {
+                    return false;
+                }
+                if (u == 30u) {
+                    r->ra_rule = ARMLINT_UNWIND_RA_OFFSET;
+                    r->ra_offset = sv * cie->data_align;
+                }
+                break;
+            case 0x06:                                  // restore_extended
+                if (!eh_uleb(buf, end, &pos, &u)) {
+                    return false;
+                }
+                if (u == 30u) {
+                    r->ra_rule = initial != NULL ? initial->ra_rule
+                                                 : ARMLINT_UNWIND_RA_SAME;
+                    r->ra_offset = initial != NULL ? initial->ra_offset : 0;
+                }
+                break;
+            case 0x07:                                  // undefined
+                if (!eh_uleb(buf, end, &pos, &u)) {
+                    return false;
+                }
+                if (u == 30u) {
+                    r->ra_rule = ARMLINT_UNWIND_RA_OTHER;
+                }
+                break;
+            case 0x08:                                  // same_value
+                if (!eh_uleb(buf, end, &pos, &u)) {
+                    return false;
+                }
+                if (u == 30u) {
+                    r->ra_rule = ARMLINT_UNWIND_RA_SAME;
+                }
+                break;
+            case 0x09:                                  // register
+                if (!eh_uleb(buf, end, &pos, &u)
+                        || !eh_uleb(buf, end, &pos, &u2)) {
+                    return false;
+                }
+                if (u == 30u) {
+                    r->ra_rule = ARMLINT_UNWIND_RA_OTHER;
+                }
+                break;
+            case 0x0a:                                  // remember_state
+                if (depth == sizeof(stack) / sizeof(stack[0])) {
+                    return false;
+                }
+                stack[depth++] = *r;
+                break;
+            case 0x0b:                                  // restore_state
+                if (depth == 0) {
+                    return false;
+                }
+                *r = stack[--depth];
+                break;
+            case 0x0c: case 0x12:                       // def_cfa(_sf)
+                if (!eh_uleb(buf, end, &pos, &u)) {
+                    return false;
+                }
+                if (op == 0x0c) {
+                    if (!eh_uleb(buf, end, &pos, &u2)) {
+                        return false;
+                    }
+                    sv = (int64_t)u2;
+                } else {
+                    if (!eh_sleb(buf, end, &pos, &sv)) {
+                        return false;
+                    }
+                    sv *= cie->data_align;
+                }
+                r->cfa_reg = u < 32 ? (uint8_t)u : ARMLINT_UNWIND_CFA_OTHER;
+                r->cfa_offset = sv;
+                break;
+            case 0x0d:                                  // def_cfa_register
+                if (!eh_uleb(buf, end, &pos, &u)) {
+                    return false;
+                }
+                if (r->cfa_reg != ARMLINT_UNWIND_CFA_OTHER) {
+                    r->cfa_reg = u < 32 ? (uint8_t)u
+                                        : ARMLINT_UNWIND_CFA_OTHER;
+                }
+                break;
+            case 0x0e:                                  // def_cfa_offset
+                if (!eh_uleb(buf, end, &pos, &u)) {
+                    return false;
+                }
+                r->cfa_offset = (int64_t)u;
+                break;
+            case 0x13:                                  // def_cfa_offset_sf
+                if (!eh_sleb(buf, end, &pos, &sv)) {
+                    return false;
+                }
+                r->cfa_offset = sv * cie->data_align;
+                break;
+            case 0x0f:                                  // def_cfa_expression
+                if (!eh_uleb(buf, end, &pos, &u) || u > end - pos) {
+                    return false;
+                }
+                pos += (size_t)u;
+                r->cfa_reg = ARMLINT_UNWIND_CFA_OTHER;
+                break;
+            case 0x10: case 0x16:                       // (val_)expression
+                if (!eh_uleb(buf, end, &pos, &u)
+                        || !eh_uleb(buf, end, &pos, &u2)
+                        || u2 > end - pos) {
+                    return false;
+                }
+                if (u == 30u) {
+                    // DW_OP_breg31 <offset> alone: the slot is at an
+                    // offset from sp as it is at unwind time.
+                    size_t e = pos + 1;
+                    int64_t off;
+                    r->ra_rule = ARMLINT_UNWIND_RA_OTHER;
+                    if (op == 0x10 && u2 >= 2 && buf[pos] == 0x8fu
+                            && eh_sleb(buf, pos + (size_t)u2, &e, &off)
+                            && e == pos + (size_t)u2) {
+                        r->ra_rule = ARMLINT_UNWIND_RA_SP_OFFSET;
+                        r->ra_offset = off;
+                    }
+                }
+                pos += (size_t)u2;
+                break;
+            case 0x14: case 0x15:                       // val_offset(_sf)
+                if (!eh_uleb(buf, end, &pos, &u)
+                        || (op == 0x14 ? !eh_uleb(buf, end, &pos, &u2)
+                                       : !eh_sleb(buf, end, &pos, &sv))) {
+                    return false;
+                }
+                if (u == 30u) {
+                    r->ra_rule = ARMLINT_UNWIND_RA_OTHER;
+                }
+                break;
+            case 0x2d:                  // AARCH64_negate_ra_state
+                r->ra_signed ^= 1u;
+                break;
+            case 0x2e:                                  // GNU_args_size
+                if (!eh_uleb(buf, end, &pos, &u)) {
+                    return false;
+                }
+                break;
+            default:
+                return false;
+            }
+        }
+        if (advanced) {
+            if (rows == NULL) {
+                return false;       // a CIE's instructions do not advance
+            }
+            uint64_t next = *loc + advance * cie->code_align;
+            if (next < *loc || next > hi) {
+                return false;
+            }
+            if (next != *loc) {
+                eh_row(rows, *loc, fde, r);
+                *loc = next;
+            }
+        }
+    }
+    return true;
+}
+
+static int unwind_row_cmp(const void *a, const void *b)
+{
+    const armlint_unwind_row *x = a, *y = b;
+    if (x->vaddr != y->vaddr) {
+        return x->vaddr < y->vaddr ? -1 : 1;
+    }
+    // A row that ends a range before one that starts at its end.
+    return (x->fde != 0) - (y->fde != 0);
+}
+
+// The unwind rows of the binary's .eh_frame, sorted for
+// armlint_summary_set_unwind; *n is 0 when there is none. An FDE
+// whose instructions are not all understood contributes no row, nor
+// does a signal frame's.
+static armlint_unwind_row *elf_unwind_rows(FILE *f, const Elf64_Shdr *sh,
+                                           uint64_t shnum, const char *shstr,
+                                           uint64_t shstrsize,
+                                           uint64_t file_size, size_t *n)
+{
+    *n = 0;
+    if (shstr == NULL) {
+        return NULL;
+    }
+    const Elf64_Shdr *eh = NULL;
+    for (uint64_t i = 0; i < shnum; i++) {
+        if (sh[i].sh_type == SHT_PROGBITS && sh[i].sh_name < shstrsize
+                && strcmp(shstr + sh[i].sh_name, ".eh_frame") == 0) {
+            eh = &sh[i];
+            break;
+        }
+    }
+    if (eh == NULL) {
+        return NULL;
+    }
+    uint8_t *buf = load_section(f, eh, file_size);
+    if (buf == NULL) {
+        return NULL;
+    }
+    size_t size = (size_t)eh->sh_size;
+    struct eh_rows rows = { NULL, 0, 0, false };
+    size_t off = 0;
+    size_t cached = SIZE_MAX;
+    struct eh_cie cie = { 0 };
+    struct eh_rules initial = { 0 };
+    bool initial_ok = false;
+    while (!rows.oom && size - off >= 8) {
+        uint32_t len32;
+        memcpy(&len32, buf + off, 4);
+        if (len32 == 0) {
+            break;
+        }
+        size_t pos = off + 4;
+        uint64_t len = len32;
+        if (len32 == 0xffffffffu) {
+            if (size - pos < 8) {
+                break;
+            }
+            memcpy(&len, buf + pos, 8);
+            pos += 8;
+        }
+        if (len > size - pos || len < 4) {
+            break;
+        }
+        size_t end = pos + (size_t)len;
+        uint32_t id;
+        memcpy(&id, buf + pos, 4);
+        off = end;
+        if (id == 0 || id > pos) {
+            continue;
+        }
+        size_t at = pos - id;
+        if (at != cached) {
+            cached = at;
+            cie = eh_cie_parse(buf, size, at);
+            memset(&initial, 0, sizeof(initial));
+            initial.cfa_reg = ARMLINT_UNWIND_CFA_OTHER;
+            initial.ra_rule = ARMLINT_UNWIND_RA_SAME;
+            initial_ok = cie.ok && !cie.signal && cie.ra_reg == 30
+                && cie.code_align != 0
+                && eh_run(buf, cie.insns, cie.end, &cie, &initial, NULL,
+                          NULL, 0, NULL, 0);
+        }
+        if (!initial_ok) {
+            continue;
+        }
+        size_t q = pos + 4;
+        uint64_t begin, range;
+        if (!eh_pointer(buf, end, &q, cie.enc, eh->sh_addr + q, &begin)
+                || !eh_pointer(buf, end, &q, cie.enc & 0x0fu, 0, &range)
+                || range == 0 || begin == 0 || begin + range < begin) {
+            continue;
+        }
+        if (cie.has_z) {
+            uint64_t datalen;
+            if (!eh_uleb(buf, end, &q, &datalen) || datalen > end - q) {
+                continue;
+            }
+            q += (size_t)datalen;
+        }
+        struct eh_rules r = initial;
+        uint64_t loc = begin;
+        size_t first = rows.n;
+        if (eh_run(buf, q, end, &cie, &r, &initial, &rows, begin, &loc,
+                   begin + range)) {
+            eh_row(&rows, loc, begin, &r);
+            eh_row(&rows, begin + range, 0, NULL);
+        } else {
+            rows.n = first;
+        }
+    }
+    free(buf);
+    if (rows.oom || rows.n == 0) {
+        free(rows.v);
+        return NULL;
+    }
+    qsort(rows.v, rows.n, sizeof(*rows.v), unwind_row_cmp);
+    *n = rows.n;
+    return rows.v;
+}
+
 // Whether a section name is the PLT glue the scans skip: .plt, .iplt,
 // and the CET/BTI-era .plt.* variants.
 static bool elf_is_plt(const char *name)
@@ -2313,6 +2856,9 @@ static size_t anchors_finish(anchor *tmp, size_t n, armlint_symbol *out)
 static bool g_verbose = false;
 static unsigned g_features = 0;
 static armlint_summary *g_summary = NULL;
+// The unwind rows installed on g_summary, of the ELF file last
+// scanned (see elf_unwind_rows).
+static armlint_unwind_row *g_unwind_rows = NULL;
 // -s: which ARM64-family slice of a fat binary to scan. NULL keeps
 // the default (the lowest variant; see scan_fat), "all" scans every
 // one, and anything else names one slice by its fat_arch index or its
@@ -3221,6 +3767,20 @@ static int scan_elf(FILE *f, const char *path, uint64_t file_size, csh handle)
     // (Fedora's stripped libxul read "2 of 2 functions"). .symtab
     // supersedes them, and a relocatable object's .eh_frame is
     // unrelocated. Best-effort like the rest: no starts on failure.
+    // The correctness audit's unwind rows, of a linked binary only: a
+    // relocatable object's .eh_frame is unrelocated. They stay
+    // installed until the next file is scanned.
+    armlint_summary_set_unwind(g_summary, NULL, 0);
+    free(g_unwind_rows);
+    g_unwind_rows = NULL;
+    if ((g_features & ARMLINT_AUDIT_CORRECTNESS) != 0
+            && ehdr.e_type != ET_REL) {
+        size_t nrows;
+        g_unwind_rows = elf_unwind_rows(f, shdrs, ehdr.e_shnum, shstr,
+                                        shstrsize, file_size, &nrows);
+        armlint_summary_set_unwind(g_summary, g_unwind_rows, nrows);
+    }
+
     uint64_t *fstarts = NULL;
     size_t nfstarts = 0;
     if (!have_symtab && ehdr.e_type != ET_REL) {
@@ -3482,6 +4042,8 @@ static int scan_elf(FILE *f, const char *path, uint64_t file_size, csh handle)
 static int scan_macho(FILE *f, const char *path, long base_offset,
                       uint64_t slice_size, csh handle)
 {
+    // An ELF file's unwind rows describe none of this.
+    armlint_summary_set_unwind(g_summary, NULL, 0);
     mach_header_64 mh;
     if (slice_size < sizeof(mh)
             || !read_at(f, base_offset, &mh, sizeof(mh))) {
@@ -4696,6 +5258,7 @@ int main(int argc, char **argv)
 
 out:
     armlint_census_destroy(g_census);
+    free(g_unwind_rows);
     armlint_summary_destroy(g_summary);
     armlint_dedup_destroy(g_dedup);
     armlint_constants_destroy(g_constants);

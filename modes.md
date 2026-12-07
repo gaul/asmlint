@@ -350,7 +350,7 @@ that materializes what it could have encoded surfaces as its constants;
 see [Constant audit (`-a const`)](#constant-audit--a-const---enable-const).
 `correctness` is different in kind: its findings say the code is
 suspected wrong, where every other finding says it is longer or slower
-than it need be. It holds four checks. One is the loads, stores and
+than it need be. It holds five checks. One is the loads, stores and
 store-exclusives that are UNPREDICTABLE because two of their register
 fields name one register (`ldr x0, [x0], #8`), which one core runs and
 another traps on; see [UNPREDICTABLE register
@@ -372,6 +372,11 @@ a signed return address that was not authenticated or was
 authenticated at another stack pointer, and any instruction that moves
 the stack pointer off 16-byte alignment; see [frame not as the caller
 left it](analyses.md#frame-not-as-the-caller-left-it--a-correctness).
+The fifth reads the `.eh_frame` of a linked ELF binary and reports a
+call at which the unwind table has the frame, the saved return address
+or its signing somewhere other than the code does; see [unwind
+information that does not match the
+code](analyses.md#unwind-information-that-does-not-match-the-code--a-correctness).
 
 ## Immediate-misfit audit (`-a imm`, `--enable imm`)
 

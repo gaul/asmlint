@@ -26799,6 +26799,10 @@ struct armlint_summary {
     // Duplicate-code attribution (-d), installed by
     // armlint_summary_set_dedup; not owned.
     armlint_dedup *dedup;
+    // Unwind rows for the correctness audit, installed by
+    // armlint_summary_set_unwind; not owned.
+    const armlint_unwind_row *unwind;
+    size_t nunwind;
     // The by-function tally: findings per containing anchor, keyed by
     // the anchor's address in an open-addressed table grown by
     // doubling, with the name copied (the caller's symbol tables need
@@ -26836,6 +26840,15 @@ void armlint_summary_destroy(armlint_summary *summary)
         free(summary->funcs);
     }
     free(summary);
+}
+
+void armlint_summary_set_unwind(armlint_summary *summary,
+                                const armlint_unwind_row *rows, size_t n)
+{
+    if (summary != NULL) {
+        summary->unwind = rows;
+        summary->nunwind = rows != NULL ? n : 0;
+    }
 }
 
 // Tally one finding against the anchor containing it, or against no
@@ -29328,7 +29341,11 @@ bool check_exclusive_pair(armlint_state *state, const cs_insn *insn,
 // return once they have settled.
 #define FRM_UNK INT32_MIN
 enum { FRM_PAC_NONE, FRM_PAC_SIGNED, FRM_PAC_UNK };
-enum { FRM_HIT_PAC = 1, FRM_HIT_PAC_SP, FRM_HIT_SP, FRM_HIT_REG };
+#define FRM_NONE INT32_MAX
+enum {
+    FRM_HIT_PAC = 1, FRM_HIT_PAC_SP, FRM_HIT_SP, FRM_HIT_REG,
+    FRM_HIT_CFA, FRM_HIT_RA, FRM_HIT_RA_STATE,
+};
 
 // sp and fp are the stack pointer and x29 less the stack pointer's
 // value at entry, or FRM_UNK. saved has bit r - 19 set when every
@@ -29341,6 +29358,9 @@ enum { FRM_HIT_PAC = 1, FRM_HIT_PAC_SP, FRM_HIT_SP, FRM_HIT_REG };
 // x30, or authenticated: no part of an epilogue has run.
 typedef struct {
     int32_t sp, fp, pac_sp;
+    // Where x30 was last stored, as an offset from sp at entry;
+    // FRM_NONE while it has not been, FRM_UNK when it cannot be said.
+    int32_t lr;
     uint16_t saved, dirty;
     uint8_t pac;
     uint8_t pushed;
@@ -29506,7 +29526,11 @@ static void frm_step(const cs_insn *insn, uint32_t op, frm_fact *f)
         f->pac = FRM_PAC_SIGNED;
         f->pac_sp = with_sp ? f->sp : FRM_UNK;
     } else if (frm_authenticates(op, &with_sp)) {
-        f->pac = FRM_PAC_NONE;
+        // A strip (xpaclri, for __builtin_return_address) cleans the
+        // register and not the copy in the frame, which a reload
+        // brings back signed: nothing is known after it.
+        bool strip = op == 0xD50320FFu || (op & 0xFFFFFBFFu) == 0xDAC143FEu;
+        f->pac = strip ? FRM_PAC_UNK : FRM_PAC_NONE;
         f->raw = 0;
     } else if (((written >> 30) & 1u) != 0 && ((op >> 25) & 5u) != 4u
             && (op & 0xFC000000u) != 0x94000000u
@@ -29517,6 +29541,35 @@ static void frm_step(const cs_insn *insn, uint32_t op, frm_fact *f)
 
     if (((written >> 30) & 1u) != 0 && ((op >> 25) & 5u) == 4u) {
         f->raw = 0;                             // x30 reloaded
+    }
+    // x30 stored: stp with it as either register, or str. The slot
+    // is known when the base is sp or x29 and that is.
+    {
+        bool stp = (op & 0xFE400000u) == 0xA8000000u
+            && ((op >> 23) & 3u) != 0
+            && (rd == 30u || ((op >> 10) & 0x1Fu) == 30u);
+        bool str_uns = (op & 0xFFC0001Fu) == 0xF900001Eu;
+        bool str_imm9 = (op & 0xFFE0001Fu) == 0xF800001Eu
+            && ((op >> 10) & 3u) != 2u;
+        // The first store is the save; x30 is a general register
+        // after it, and a later store is a spill of something else.
+        if ((stp || str_uns || str_imm9) && f->lr == FRM_NONE) {
+            int32_t base = rn == 31u ? f->sp : rn == 29u ? f->fp : FRM_UNK;
+            int32_t disp;
+            if (stp) {
+                disp = ((op >> 23) & 3u) == 1u ? 0
+                    : ((int32_t)(((op >> 15) & 0x7Fu) ^ 0x40u) - 0x40) * 8;
+                if (rd != 30u) {
+                    disp += 8;
+                }
+            } else if (str_uns) {
+                disp = (int32_t)((op >> 10) & 0xFFFu) * 8;
+            } else {
+                disp = ((op >> 10) & 3u) == 1u ? 0
+                    : (int32_t)(((op >> 12) & 0x1FFu) ^ 0x100u) - 0x100;
+            }
+            f->lr = base == FRM_UNK ? FRM_UNK : base + disp;
+        }
     }
 
     if (frm_sp_step(op, &step)) {
@@ -29605,6 +29658,9 @@ static bool frm_meet(frm_fact *held, const frm_fact *in)
     }
     if (held->fp != in->fp) {
         held->fp = FRM_UNK;
+    }
+    if (held->lr != in->lr) {
+        held->lr = FRM_UNK;
     }
     held->dirty &= in->dirty;
     held->saved &= in->saved;
@@ -29800,6 +29856,123 @@ static void frm_call(const armlint_state *state, size_t callee, frm_fact *f)
         f->pac = FRM_PAC_UNK;
         f->raw = 0;
     }
+    if ((e.stored >> 30) & 1u) {
+        f->lr = FRM_UNK;
+    }
+}
+
+static int frm_hit_cmp(const void *a, const void *b)
+{
+    const struct frm_hit *x = a, *y = b;
+    if (x->slot != y->slot) {
+        return x->slot < y->slot ? -1 : 1;
+    }
+    return (int)x->kind - (int)y->kind;
+}
+
+// The last row at or before vaddr, or NULL.
+static const armlint_unwind_row *frm_row(const armlint_unwind_row *rows,
+                                         size_t nrows, uint64_t vaddr)
+{
+    size_t lo = 0, hi = nrows;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (rows[mid].vaddr <= vaddr) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo != 0 ? &rows[lo - 1] : NULL;
+}
+
+// Compare a function's settled facts with its unwind rows, at its
+// calls: a return address is what an unwinder looks up, and a table
+// built for exceptions alone need be right nowhere else (LLVM's
+// describe a whole prologue at its end, or at the function's first
+// instruction when a load was scheduled ahead of the push). The CFA
+// is sp as the entry found it. One finding a function: the first
+// call that disagrees.
+static void frm_unwind(armlint_state *state, const frm_fact *facts,
+                       size_t first, size_t n, uint64_t base_addr,
+                       const armlint_unwind_row *rows, size_t nrows,
+                       size_t *cap)
+{
+    uint64_t entry = base_addr + (uint64_t)first * 4;
+    const armlint_unwind_row *at = frm_row(rows, nrows, entry);
+    // A table that does not open with the CFA at sp describes a
+    // function entered some other way than by a call (a handler
+    // reached with a frame already pushed), or describes its prologue
+    // at its first instruction; neither compares.
+    if (at == NULL || at->fde != entry || at->vaddr != entry
+            || at->cfa_reg != 31u || at->cfa_offset != 0) {
+        return;
+    }
+    const int32_t base = 0;
+    for (size_t i = 0; i < n; i++) {
+        const frm_fact *f = &facts[i];
+        if (!f->seen) {
+            continue;
+        }
+        uint64_t vaddr = entry + (uint64_t)i * 4;
+        const armlint_unwind_row *row = frm_row(rows, nrows, vaddr);
+        if (row == NULL || row->fde != entry) {
+            continue;
+        }
+        uint32_t op = buf_word_at(state->buf, (first + i) * 4);
+        bool call = (op & 0xFC000000u) == 0x94000000u
+            || ((op & 0xFE000000u) == 0xD6000000u
+                && ((op >> 21) & 7u) == 1u);
+        // A call into an outlined fragment may sit inside the
+        // prologue, which the table describes only once it is done;
+        // nothing unwinds through a fragment that cannot throw.
+        size_t target;
+        frm_effect ignored = { 0, 0, 0, false };
+        if ((op & 0xFC000000u) == 0x94000000u
+                && frm_branch(op, first + i, state->unp_reach_slots, &target)
+                && frm_fragment(state, target, 0, &ignored)) {
+            continue;
+        }
+        int32_t code = row->cfa_reg == 31u ? f->sp
+            : row->cfa_reg == 29u ? f->fp : FRM_UNK;
+        if (call && code != FRM_UNK && row->cfa_offset - base != -code) {
+            frm_add_hit(state, cap, first + i, first,
+                FRM_HIT_CFA, row->cfa_reg, -code, row->cfa_offset - base);
+            return;
+        }
+        if (!call) {
+            continue;
+        }
+        if (f->pac != FRM_PAC_UNK
+                && (row->ra_signed != 0) != (f->pac == FRM_PAC_SIGNED)) {
+            frm_add_hit(state, cap, first + i, first, FRM_HIT_RA_STATE,
+                row->ra_signed, 0, 0);
+            return;
+        }
+        // Where the table finds x30, from the CFA: a slot there, a
+        // slot at an offset from sp as it now is, or the register
+        // still. Any other rule (another register, an expression) is
+        // not judged.
+        if (f->lr == FRM_UNK || f->lr == FRM_NONE) {
+            continue;
+        }
+        int32_t slot;
+        if (row->ra_rule == ARMLINT_UNWIND_RA_OFFSET) {
+            slot = row->ra_offset + base;
+        } else if (row->ra_rule == ARMLINT_UNWIND_RA_SP_OFFSET
+                && f->sp != FRM_UNK) {
+            slot = f->sp + row->ra_offset;
+        } else if (row->ra_rule == ARMLINT_UNWIND_RA_SAME) {
+            slot = FRM_NONE;
+        } else {
+            continue;
+        }
+        if (slot != f->lr) {
+            frm_add_hit(state, cap, first + i, first, FRM_HIT_RA,
+                row->ra_rule, f->lr, slot);
+            return;
+        }
+    }
 }
 
 // One function: slots [first, end). Returns false when the facts did
@@ -29807,11 +29980,13 @@ static void frm_call(const armlint_state *state, size_t callee, frm_fact *f)
 static bool frm_function(armlint_state *state, csh handle, cs_insn *insn,
                          size_t first, size_t end, frm_fact *facts,
                          unp_stack *st, size_t *cap, const frm_set *noret,
-                         bool tail)
+                         bool tail, uint64_t base_addr,
+                         const armlint_unwind_row *rows, size_t nrows)
 {
     size_t n = end - first;
     memset(facts, 0, n * sizeof(*facts));
-    frm_fact at_entry = { 0, FRM_UNK, FRM_UNK, 0, 0, FRM_PAC_NONE, 0, 0, 0 };
+    frm_fact at_entry = { 0, FRM_UNK, FRM_UNK, FRM_NONE, 0, 0, FRM_PAC_NONE,
+        0, 0, 0 };
     frm_meet(&facts[0], &at_entry);
     st->top = 0;
     unp_push(st, first);
@@ -29861,6 +30036,8 @@ static bool frm_function(armlint_state *state, csh handle, cs_insn *insn,
             slot++;
         }
     }
+
+    frm_unwind(state, facts, first, n, base_addr, rows, nrows, cap);
 
     // A function with no branch in it and at most 64 instructions may
     // itself be such a fragment, and is not judged.
@@ -29919,7 +30096,8 @@ static bool frm_function(armlint_state *state, csh handle, cs_insn *insn,
 // from another function enters anywhere but at its start is a
 // fragment of that other -- GCC's .cold halves, a shared tail -- and
 // arrives with a frame already built, so it is not judged.
-static void frm_analyze(armlint_state *state, csh handle)
+static void frm_analyze(armlint_state *state, csh handle, uint64_t base_addr,
+                        const armlint_unwind_row *rows, size_t nrows)
 {
     free(state->frm_hits);
     state->frm_hits = NULL;
@@ -30007,8 +30185,23 @@ static void frm_analyze(armlint_state *state, csh handle)
             size_t before = state->frm_nhits;
             if (!frm_function(state, handle, insn, first, end, facts, &st,
                     &hits_cap, &noret,
-                    ((tail[first >> 3] >> (first & 7u)) & 1u) != 0)) {
+                    ((tail[first >> 3] >> (first & 7u)) & 1u) != 0,
+                    base_addr, rows, nrows)) {
                 state->frm_nhits = before;
+            }
+            // One hit a slot, in slot order: the unwind comparison
+            // adds its own ahead of the returns'.
+            if (state->frm_nhits - before > 1) {
+                qsort(state->frm_hits + before, state->frm_nhits - before,
+                    sizeof(*state->frm_hits), frm_hit_cmp);
+                size_t kept = before + 1;
+                for (size_t k = before + 1; k < state->frm_nhits; k++) {
+                    if (state->frm_hits[k].slot
+                            != state->frm_hits[kept - 1].slot) {
+                        state->frm_hits[kept++] = state->frm_hits[k];
+                    }
+                }
+                state->frm_nhits = kept;
             }
         }
         first = end;
@@ -30060,6 +30253,40 @@ bool check_frame_consistency(armlint_state *state, const cs_insn *insn,
             snprintf(detail, sizeof(detail),
                 "sp is the modifier, and it has moved by %d bytes since "
                 "x30 was signed (entry at 0x%zx)", hit->b - hit->a, entry);
+            break;
+        case FRM_HIT_CFA:
+            name = "unwind information places the frame where the code "
+                "does not";
+            snprintf(detail, sizeof(detail),
+                "at this call the table has the CFA at %s%+d, and the "
+                "code has sp at entry at %s%+d (entry at 0x%zx)",
+                hit->reg == 31 ? "sp" : "x29", hit->b,
+                hit->reg == 31 ? "sp" : "x29", hit->a, entry);
+            break;
+        case FRM_HIT_RA:
+            name = "unwind information finds the return address where the "
+                "code did not store it";
+            if (hit->reg == ARMLINT_UNWIND_RA_SAME) {
+                snprintf(detail, sizeof(detail),
+                    "the table has x30 still in the register at this call, "
+                    "the code stored it at CFA%+d (entry at 0x%zx)",
+                    hit->a, entry);
+            } else {
+                snprintf(detail, sizeof(detail),
+                    "the table has x30 at CFA%+d%s, the code stored it at "
+                    "CFA%+d (entry at 0x%zx)", hit->b,
+                    hit->reg == ARMLINT_UNWIND_RA_SP_OFFSET
+                        ? " (given as an offset from sp)" : "",
+                    hit->a, entry);
+            }
+            break;
+        case FRM_HIT_RA_STATE:
+            name = "unwind information and the code disagree on whether "
+                "the return address is signed";
+            snprintf(detail, sizeof(detail),
+                "at this call the table has x30 %s and the code has it %s "
+                "(entry at 0x%zx)", hit->reg ? "signed" : "unsigned",
+                hit->reg ? "unsigned" : "signed", entry);
             break;
         case FRM_HIT_SP:
             name = "return with the stack pointer not restored (-m aapcs64)";
@@ -30140,7 +30367,9 @@ int check_instructions(csh handle, const uint8_t *inst, size_t len,
     bool correctness = (features & ARMLINT_AUDIT_CORRECTNESS) != 0;
     if (correctness) {
         unp_walk(state, base_addr, symbols, nsymbols);
-        frm_analyze(state, handle);
+        frm_analyze(state, handle, base_addr,
+            summary != NULL ? summary->unwind : NULL,
+            summary != NULL ? summary->nunwind : 0);
     }
 
     while (size >= 4) {

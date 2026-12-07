@@ -5152,6 +5152,86 @@ pointer and register findings also need `-m aapcs64`.*
   match.
 
 
+## unwind information that does not match the code (`-a correctness`)
+
+*Correctness audit: reported only under `-a correctness`, for a linked
+ELF binary with an `.eh_frame`.*
+
+* An unwinder that walks through a function reads its frame out of the
+  call frame information: where the canonical frame address (CFA) is,
+  where x30 was saved, and whether it was signed. If the table is
+  wrong, the function still runs; an exception thrown through it, a
+  backtrace, a profiler's stack walk or a debugger does not. Three
+  findings, each at a call:
+  * "unwind information places the frame where the code does not": the
+    table's CFA, as sp or x29 plus an offset, is not sp as the entry
+    found it.
+  * "unwind information finds the return address where the code did
+    not store it": the table has x30 at a slot other than the one the
+    prologue stored it in, or still in the register.
+  * "unwind information and the code disagree on whether the return
+    address is signed": `DW_CFA_AARCH64_negate_ra_state` says one
+    thing and the `paciasp`/`autiasp` the path ran say the other.
+* The driver runs the call frame instructions of every FDE, the CIE's
+  first, into rows; the library compares each row with what
+  [the frame pass](#frame-not-as-the-caller-left-it--a-correctness)
+  worked out for the function the FDE starts at. Only a row's CFA
+  (when it is a register plus an offset), its rule for x30 and the
+  signed state are kept. An FDE with an instruction the reader does
+  not know, or of a signal frame, gives no rows.
+* Only calls are compared. A return address is what an unwinder looks
+  up, and a table built for exceptions need be right nowhere else:
+  LLVM without asynchronous tables describes a whole prologue at its
+  end, and comparing every instruction gave 3,736 CFA findings on the
+  Debian corpus, nearly all in Rust and LLVM binaries. One finding a
+  function, the first call that disagrees.
+* What is not judged:
+  * A function whose table does not open with the CFA at sp. That is
+    a handler entered with a frame already pushed, or a function
+    whose prologue LLVM described at its first instruction because it
+    scheduled a load ahead of the push.
+  * A call into an outlined fragment. It may sit inside the prologue,
+    before the table has caught up, and gave 602 findings in Rust's
+    `sqv`.
+  * A rule for x30 that is another register or an expression other
+    than `DW_OP_breg31` with an offset (glibc's `_Fork` correctly has
+    it in x0 across one call).
+  * A return address after `xpaclri`: the register is stripped for
+    `__builtin_return_address` while the saved copy stays signed, as
+    the table says. Treating the strip as an authentication gave
+    1,072 findings, 808 of them in libtsan's interceptors.
+  * The save of x30 is its first store. x30 is a general register
+    afterwards, and taking a later spill for the save gave 1,061.
+* Measured on 2026-12-07.
+
+  | Corpus | Calls compared | With x30's slot known | With signing known | Findings |
+  |---|---|---|---|---|
+  | 3,952 ELF files from Debian 13 on a Raspberry Pi 5 | 13,650,580 | 12,654,959 | 12,939,780 | 11 |
+  | Firefox `libxul.so` (ELF) | 1,891,098 | 1,752,813 | 1,885,725 | 1 |
+  | SpiderMonkey and V8 JIT dumps | 0 | 0 | 0 | 0 |
+
+  Five are a bug in libgcrypt 1.11's hand-written AArch64 code. Five
+  functions push `x29`/`x30`, give x30's slot as `DW_OP_breg31 +8`,
+  an offset from sp, and then push `d8`-`d15` with only the CFA
+  adjusted; from then on sp + 8 holds a vector register, and the table
+  has the return address at CFA-72 where the code stored it at CFA-8.
+  Five are the child of a `clone` in the sanitizer runtimes'
+  `internal_clone` (libasan, libtsan, liblsan, libubsan, libhwasan),
+  and the one in libxul has the same shape: inline assembly pops the
+  child's function off its new stack and calls it, under a table that
+  describes the parent. Nothing unwinds out of that frame, but the
+  table is wrong there, and glibc's own `clone` marks x30 undefined at
+  that point. The last is a false positive, libhwasan's hand-written
+  `__hwasan_tag_mismatch_v2`, which is entered with a frame its caller
+  pushed and defines its CFA above it on purpose.
+
+  The JIT dumps carry no `.eh_frame`, so nothing is compared in them.
+  Mach-O is not read: its `__unwind_info` is a different, compact
+  format. An object file's `.eh_frame` is unrelocated and is skipped.
+* No rewrite: the fix is in the directives, or in the generator that
+  emits them.
+
+
 ## exclusive-monitor retry loop foldable into an LSE atomic (feature-gated: `-m lse`)
 
 * The Armv8.0 atomic read-modify-write is a retry loop around the

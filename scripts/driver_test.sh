@@ -780,6 +780,115 @@ else
     echo "driver_test: no python3, skipping the -b checks" >&2
 fi
 
+# -a correctness reads the unwind tables of a linked binary and
+# compares them with the code at each call. Like -b, that needs a
+# linked ELF, so mkunw.py writes one: a .text of one function,
+#   stp x29, x30, [sp, #-32]! ; mov x29, sp ; cbz x0, +8 ; nop ;
+#   blr x8 ; ldp x29, x30, [sp], #32 ; ret
+# and an .eh_frame with a CIE (CFA = sp, x30 the return register) and
+# its FDE. The options change what the FDE says: cfa=N the CFA offset
+# after the push (32 is right), ra=N the factored offset of x30's slot
+# (3, for CFA - 24, is right), expr=N x30's slot as the expression
+# DW_OP_breg31 N (8 is right), signed a DW_CFA_AARCH64_negate_ra_state
+# the code has no PACIASP for, late the whole prologue described only
+# after the call (an unwind table that is simply wrong there), and
+# sync the epilogue left undescribed (wrong only where nothing calls).
+cat >"$T/mkunw.py" <<'EOF'
+import struct, sys
+
+out, opts = sys.argv[1], sys.argv[2:]
+def opt(name, default):
+    return next((int(o[len(name) + 1:]) for o in opts
+                 if o.startswith(name + "=")), default)
+cfa, ra, expr = opt("cfa", 32), opt("ra", 3), opt("expr", None)
+words = [0xa9be7bfd, 0x910003fd, 0xb4000040, 0xd503201f, 0xd63f0100,
+         0xa8c27bfd, 0xd65f03c0]
+text = b"".join(struct.pack("<I", w) for w in words)
+BASE = 0x10000
+text_off = 0x100
+eh_off = 0x200
+cie = struct.pack("<II", 16, 0) + bytes([1]) + b"zR\0" + bytes(
+    [4, 0x78, 30, 1, 0x1b, 0x0c, 31, 0])
+push = bytes([0x0e, cfa, 0x9d, 4])
+push += bytes([0x10, 30, 2, 0x8f, expr]) if expr is not None \
+    else bytes([0x9e, ra])
+if "signed" in opts:
+    push += bytes([0x2d])
+if "late" in opts:
+    insns = bytes([0x45]) + push            # advance 5 instructions
+else:
+    insns = bytes([0x41]) + push            # advance past the push
+if "sync" not in opts and "late" not in opts:
+    insns += bytes([0x45, 0x0e, 0, 0xdd, 0xde])     # after the pop
+insns += b"\0" * (-(8 + 1 + len(insns)) % 4)
+fde = struct.pack("<IIiiB", 4 + 8 + 1 + len(insns), 24,
+                  BASE + text_off - (BASE + eh_off + 20 + 8), len(text),
+                  0) + insns
+eh = cie + fde + b"\0" * 4
+shstr = b"\0.text\0.eh_frame\0.shstrtab\0"
+shstr_off = eh_off + len(eh)
+shoff = (shstr_off + len(shstr) + 7) // 8 * 8
+body = bytearray(shoff)
+body[text_off:text_off + len(text)] = text
+body[eh_off:eh_off + len(eh)] = eh
+body[shstr_off:shstr_off + len(shstr)] = shstr
+def shdr(name, typ, flags, addr, off, size, align):
+    return struct.pack("<IIQQQQIIQQ", name, typ, flags, addr, off, size, 0,
+                       0, align, 0)
+shdrs = (shdr(0, 0, 0, 0, 0, 0, 0)
+         + shdr(1, 1, 6, BASE + text_off, text_off, len(text), 4)
+         + shdr(7, 1, 2, BASE + eh_off, eh_off, len(eh), 8)
+         + shdr(17, 3, 0, 0, shstr_off, len(shstr), 1))
+ehdr = (b"\x7fELF" + bytes([2, 1, 1, 0]) + b"\0" * 8
+        + struct.pack("<HHIQQQIHHHHHH", 3, 183, 1, BASE + text_off, 0, shoff,
+                      0, 64, 56, 0, 64, 4, 3))
+body[0:64] = ehdr
+open(out, "wb").write(bytes(body) + shdrs)
+EOF
+
+if command -v python3 >/dev/null 2>&1; then
+    echo "-a correctness unwind tables:"
+    mkunw() {   # mkunw <name> [options]
+        python3 "$T/mkunw.py" "$T/$1" "${@:2}" || fail "mkunw $1 failed"
+    }
+    # A table that matches the code, and one that leaves the epilogue
+    # undescribed: nothing calls from there, so nothing is reported.
+    mkunw unw_good.so
+    run 0 -a correctness unw_good.so
+    reject 'unwind information'
+    mkunw unw_sync.so sync
+    run 0 -a correctness unw_sync.so
+    reject 'unwind information'
+    # Without the audit the tables are not read.
+    mkunw unw_cfa.so cfa=16
+    run 0 unw_cfa.so
+    reject 'unwind information'
+    # The frame 16 bytes too small at the call.
+    run 1 -v -a correctness unw_cfa.so
+    expect '^unwind information places the frame where the code does not at offset: 0x10 .*: at this call the table has the CFA at sp\+16, and the code has sp at entry at sp\+32 '
+    # The prologue described only after the call.
+    mkunw unw_late.so late
+    run 1 -v -a correctness unw_late.so
+    expect 'at this call the table has the CFA at sp\+0, and the code has sp at entry at sp\+32 '
+    # x30 in the wrong slot, by a CFA offset and by an sp-relative
+    # expression; the right expression is clean.
+    mkunw unw_ra.so ra=1
+    run 1 -v -a correctness unw_ra.so
+    expect '^unwind information finds the return address where the code did not store it at offset: 0x10 .*: the table has x30 at CFA-8, the code stored it at CFA-24 '
+    mkunw unw_expr.so expr=24
+    run 1 -v -a correctness unw_expr.so
+    expect 'the table has x30 at CFA-8 \(given as an offset from sp\), the code stored it at CFA-24 '
+    mkunw unw_expr_ok.so expr=8
+    run 0 -a correctness unw_expr_ok.so
+    reject 'unwind information'
+    # Signed in the table, never signed in the code.
+    mkunw unw_signed.so signed
+    run 1 -v -a correctness unw_signed.so
+    expect '^unwind information and the code disagree on whether the return address is signed at offset: 0x10 .*: at this call the table has x30 signed and the code has it unsigned '
+else
+    echo "driver_test: no python3, skipping the unwind table checks" >&2
+fi
+
 if [ "$FAIL" -eq 0 ]; then
     echo "driver: passed"
     exit 0
