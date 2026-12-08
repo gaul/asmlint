@@ -191,6 +191,17 @@ struct armlint_state {
     mov_entry mov_entries[MOV_CHAIN_MAX];
     uint64_t mov_orr_value;
 
+    // check_mov_csel_fold across a gap: a one-instruction MOV of 1 or
+    // all-ones (mcg_disasm) whose CSEL has not come yet, with nothing
+    // since reading or writing mcg_rd or transferring control.
+    bool mcg_active;
+    bool mcg_is_64bit;
+    bool mcg_ones;
+    unsigned mcg_rd;
+    unsigned mcg_window;
+    size_t mcg_offset;
+    char mcg_disasm[ARMLINT_FINDING_LINE_LEN];
+
     // Shift-immediate (LSL/LSR/ASR, or ROR via same-register EXTR)
     // pending a shifted-register consumer. shf_type holds the
     // consumer encoding's shift-type field value (0=LSL, 1=LSR,
@@ -2897,6 +2908,7 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
         s->has_fallback = false;
     }
     state->pending_tb_has_fallback = false;
+    state->mcg_active = false;
     state->shf_active = false;
     state->bsx_active = false;
     state->lra_active = false;
@@ -18198,42 +18210,24 @@ bool check_mov_ccmp_imm_fold(armlint_state *state, const cs_insn *insn,
     return defer_dead_mov(state, out, state->mov_rd);
 }
 
-bool check_mov_csel_fold(armlint_state *state, const cs_insn *insn,
-                         size_t offset, armlint_finding *out)
+// check_mov_csel_fold's consumer: whether `op` is a CSEL that a
+// constant of 1 (or, with `ones`, all-ones) held in t folds into, and
+// if so the operand that survives and whether the condition inverts.
+static bool mov_csel_match(uint32_t op, bool is_64bit, unsigned t,
+                           unsigned *surviving, bool *invert)
 {
-    (void)offset;
-    if (insn->size != 4) {
-        return false;
-    }
-    if (!state->mov_active) {
-        return false;
-    }
-
-    uint32_t op = insn_word(insn);
-
     // CSEL proper only (op2 = 00): CSINC/CSINV/CSNEG have different
     // else-branches.
     if ((op & 0x7FE00C00u) != 0x1A800000u) {
         return false;
     }
-    unsigned sf = (op >> 31) & 1u;
     unsigned rd = op & 0x1Fu;
     unsigned rn = (op >> 5) & 0x1Fu;
     unsigned rm = (op >> 16) & 0x1Fu;
     unsigned cond = (op >> 12) & 0xFu;
-
-    if ((sf != 0) != state->mov_is_64bit) {
-        return false;
-    }
-    // Only a materialised 1 or all-ones folds: CSINC's else-branch
-    // is Rm + 1, reproducing the 1 by incrementing ZR, and CSINV's
-    // is ~Rm, reproducing all-ones by complementing it. All-ones is
-    // width-dependent (0xFFFFFFFF for a W chain), unlike the zero
-    // fold's width-agnostic value; the width gate above already
-    // matched chain and consumer.
-    uint64_t all_ones = state->mov_is_64bit ? ~0ull : 0xFFFFFFFFull;
-    bool ones = state->mov_value == all_ones;
-    if (state->mov_value != 1 && !ones) {
+    // The width gate: all-ones is width-dependent (0xFFFFFFFF for a W
+    // chain), so the constant's width must be the select's.
+    if (((op >> 31) != 0) != is_64bit) {
         return false;
     }
     // AL/NV are excluded: ConditionHolds treats both as always-true,
@@ -18243,7 +18237,6 @@ bool check_mov_csel_fold(armlint_state *state, const cs_insn *insn,
     if (cond >= 14u || rd == 31) {
         return false;
     }
-
     // Exactly one CSEL operand is the constant; both-equal is the
     // same-operand identity (check_csel_self's shape). The surviving
     // operand becomes the CSINC/CSINV's Rn -- ZR included, which is
@@ -18253,21 +18246,30 @@ bool check_mov_csel_fold(armlint_state *state, const cs_insn *insn,
     //   mov w8, #1  ; csel wd, w8, wn, cc -> csinc wd, wn, wzr, !cc
     //   mov w8, #1  ; csel wd, wn, w8, cc -> csinc wd, wn, wzr, cc
     //   mov w8, #-1 ; csel wd, wn, w8, cc -> csinv wd, wn, wzr, cc
-    unsigned t = state->mov_rd;
-    unsigned surviving;
-    bool invert;
     if (rn == t && rm != t) {
-        surviving = rm;
-        invert = true;              // then slot: cc ? 1 : rm
+        *surviving = rm;
+        *invert = true;             // then slot: cc ? 1 : rm
     } else if (rm == t && rn != t) {
-        surviving = rn;
-        invert = false;             // else slot: cc ? rn : 1
+        *surviving = rn;
+        *invert = false;            // else slot: cc ? rn : 1
     } else {
         return false;
     }
+    return true;
+}
 
+// The name, detail and CSEL line of a check_mov_csel_fold finding;
+// the caller sets the window, the edits and the MOV's lines.
+static void mov_csel_render(armlint_finding *out, uint32_t op, bool ones,
+                            unsigned surviving, bool invert,
+                            char *csel_line, size_t csel_len)
+{
+    unsigned rd = op & 0x1Fu;
+    unsigned rn = (op >> 5) & 0x1Fu;
+    unsigned rm = (op >> 16) & 0x1Fu;
+    unsigned cond = (op >> 12) & 0xFu;
     unsigned csinc_cond = invert ? (cond ^ 1u) : cond;
-    char w_or_x = state->mov_is_64bit ? 'x' : 'w';
+    char w_or_x = (op >> 31) != 0 ? 'x' : 'w';
     char rn_buf[8], rm_buf[8], surv_buf[8];
     format_reg(rn_buf, sizeof(rn_buf), w_or_x, rn);
     format_reg(rm_buf, sizeof(rm_buf), w_or_x, rm);
@@ -18276,8 +18278,6 @@ bool check_mov_csel_fold(armlint_state *state, const cs_insn *insn,
     out->name = ones
         ? "MOV #-1 + CSEL foldable to CSINV/CSETM"
         : "MOV #1 + CSEL foldable to CSINC/CSET";
-    out->start_offset = state->mov_start_offset;
-    out->insn_count = state->mov_insn_count + 1;
     clear_finding_strings(out);
 
     // A ZR surviving operand is the boolean materialisation itself:
@@ -18296,19 +18296,117 @@ bool check_mov_csel_fold(armlint_state *state, const cs_insn *insn,
             w_or_x, rd, surv_buf, w_or_x,
             a64_cond_names[csinc_cond]);
     }
+    snprintf(csel_line, csel_len, "csel %c%u, %s, %s, %s",
+        w_or_x, rd, rn_buf, rm_buf, a64_cond_names[cond]);
+}
+
+bool check_mov_csel_fold(armlint_state *state, const cs_insn *insn,
+                         size_t offset, armlint_finding *out)
+{
+    if (insn->size != 4) {
+        state->mcg_active = false;
+        return false;
+    }
+
+    uint32_t op = insn_word(insn);
+    unsigned surviving;
+    bool invert;
+
+    // The gapped form: a lone MOV whose CSEL comes later, as when the
+    // compare the select reads sits between them (LLVM hoists the
+    // constant above it). The rewrite still deletes the MOV and turns
+    // the CSEL into the CSINC/CSINV at its own position, so the gap
+    // must leave the constant register alone and transfer no control
+    // -- the field folds' rule -- and the finding spans MOV through
+    // CSEL, which puts a branch into the gap before the side-entry
+    // gate. A select that also reads the adjacent chain (both
+    // operands constants) is left to the adjacent and constant-pair
+    // folds.
+    if (state->mcg_active) {
+        unsigned t = state->mcg_rd;
+        if (mov_csel_match(op, state->mcg_is_64bit, t, &surviving,
+                           &invert)
+                && !(state->mov_active && surviving == state->mov_rd)) {
+            state->mcg_active = false;
+            char csel_line[ARMLINT_FINDING_LINE_LEN];
+            mov_csel_render(out, op, state->mcg_ones, surviving, invert,
+                csel_line, sizeof(csel_line));
+            unsigned span = (unsigned)((offset - state->mcg_offset) / 4u
+                + 1u);
+            out->start_offset = state->mcg_offset;
+            out->insn_count = span;
+            finding_delete(out, state->mcg_offset);
+            finding_replace_with_detail(out, offset, 0);
+            field_fold_lines(out, state->mcg_disasm, span, csel_line);
+            if ((op & 0x1Fu) == t) {
+                return true;
+            }
+            return defer_dead_mov(state, out, t);
+        }
+        if (!field_fold_gap_ok(insn, t, t, &state->mcg_window)) {
+            state->mcg_active = false;
+        }
+    }
+
+    if (!state->mov_active) {
+        return false;
+    }
+
+    // Only a materialised 1 or all-ones folds: CSINC's else-branch
+    // is Rm + 1, reproducing the 1 by incrementing ZR, and CSINV's
+    // is ~Rm, reproducing all-ones by complementing it. All-ones is
+    // width-dependent (0xFFFFFFFF for a W chain), unlike the zero
+    // fold's width-agnostic value; mov_csel_match's width gate
+    // matches chain and consumer.
+    uint64_t all_ones = state->mov_is_64bit ? ~0ull : 0xFFFFFFFFull;
+    bool ones = state->mov_value == all_ones;
+    if (state->mov_value != 1 && !ones) {
+        return false;
+    }
+
+    unsigned t = state->mov_rd;
+    if (!mov_csel_match(op, state->mov_is_64bit, t, &surviving, &invert)) {
+        // Not the select: a one-instruction chain may still meet it
+        // past this instruction. (A longer chain reaching 1 or
+        // all-ones is the MOVZ/MOVK check's to shorten first.) A
+        // second such MOV replaces the one held.
+        if (state->mov_insn_count == 1) {
+            unsigned window = LIVENESS_WINDOW;
+            if (field_fold_gap_ok(insn, t, t, &window)) {
+                state->mcg_active = true;
+                state->mcg_is_64bit = state->mov_is_64bit;
+                state->mcg_ones = ones;
+                state->mcg_rd = t;
+                state->mcg_window = window;
+                state->mcg_offset = state->mov_start_offset;
+                char w_or_x = state->mov_is_64bit ? 'x' : 'w';
+                char lines[1][ARMLINT_FINDING_LINE_LEN];
+                render_mov_chain(state, lines, w_or_x, 1);
+                snprintf(state->mcg_disasm, sizeof(state->mcg_disasm),
+                    "%s", lines[0]);
+            }
+        }
+        return false;
+    }
+
+    char csel_line[ARMLINT_FINDING_LINE_LEN];
+    mov_csel_render(out, op, ones, surviving, invert, csel_line,
+        sizeof(csel_line));
+    out->start_offset = state->mov_start_offset;
+    out->insn_count = state->mov_insn_count + 1;
     finding_rewrite_tail(out);
 
+    char w_or_x = state->mov_is_64bit ? 'x' : 'w';
     unsigned chain_n = render_mov_chain(state, out->lines, w_or_x,
         ARMLINT_FINDING_LINES - 1u);
-    snprintf(out->lines[chain_n], sizeof(out->lines[chain_n]),
-        "csel %c%u, %s, %s, %s",
-        w_or_x, rd, rn_buf, rm_buf, a64_cond_names[cond]);
+    snprintf(out->lines[chain_n], sizeof(out->lines[chain_n]), "%s",
+        csel_line);
 
     // The rewrite deletes the MOV. A select whose destination IS the
     // constant register overwrites it at the consumer itself and
     // reports immediately; otherwise emission defers until the
     // constant register is provably dead.
-    if (rd == t) {
+    if ((op & 0x1Fu) == t) {
         return true;
     }
     return defer_dead_mov(state, out, state->mov_rd);

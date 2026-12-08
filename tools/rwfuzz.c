@@ -2164,12 +2164,17 @@ static void plant_arith_at(unsigned shape)
     }
     case 5: {
         // ADD #1, MOV #1 or MOV #-1, then a CSEL of it: CSINC, CSINV.
+        // The MOV may sit a gap above its CSEL, as LLVM hoists it over
+        // the compare.
         unsigned j = rr(3);
         bool then_slot = rr(2) == 0;
         if (j == 0) {
             push_text("add %c%u, %c%u, #1", w, a, w, b);
         } else {
             push_text("mov %c%u, #%d", w, a, j == 1 ? 1 : -1);
+            if (rr(2) == 0) {
+                push_clear_gap(1u << a);
+            }
         }
         if (then_slot) {
             push_text("csel %c%u, %c%u, %c%u, %s", w, d, w, a, w, c, cc);

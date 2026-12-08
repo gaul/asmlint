@@ -3819,6 +3819,23 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   immediately; otherwise the finding defers through the forward
   register-liveness scan until the constant register is provably
   dead (shares the MUL check's dead-constant caveat).
+* The select need not follow directly. LLVM hoists the constant above
+  the compare the select reads (`mov w8, #-1 ; tst x9, #0xffffffff00000000
+  ; csel w0, w9, w8, eq`, llvm-project issue 239896), so a
+  one-instruction MOV survives up to 31 instructions that neither read
+  nor write its register and do not transfer control -- the field
+  folds' gap rule -- and the finding spans MOV through CSEL, which
+  puts a branch into the gap before the side-entry gate. The CSEL
+  stays where it is and reads the same flags and the same surviving
+  register, so nothing else about the gap matters. A longer chain
+  that reaches 1 or all-ones is not held (the MOVZ/MOVK check shortens
+  it first), and a select whose other operand is the adjacent chain
+  (both operands constants) is left to the adjacent and
+  constant-pair folds.
+* **Corpus, 2026-12-07**, adjacent and gapped together:
+  librustc_driver 27 -> 162 (`MOV #1` 17 -> 135, `MOV #-1` 10 -> 27),
+  Firefox's XUL 24 -> 62 (all `MOV #-1`), no other finding changed.
+  The gaps run from 1 to 14 instructions; 4 is the commonest.
 * What it saves: the materialising MOV (one instruction and the
   register that held the 1); the select itself neither gains nor
   loses -- `CSEL` and `CSINC` cost the same on current cores.

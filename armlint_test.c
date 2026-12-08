@@ -13417,6 +13417,82 @@ static void test_mov_csel_fold(void)
     movn_x(&code[0], 8, 1, 0);
     csel_x(&code[4], 3, 2, 8, 11);
     assert(run_reg_dead(code, 8, 8) == 0);
+
+    // -- Across a gap: the MOV hoisted above the compare, as LLVM
+    //    schedules it (llvm-project issue 239896). --
+    static const char kOnes[] = "MOV #-1 + CSEL foldable to CSINV/CSETM";
+    static const char kOne[] = "MOV #1 + CSEL foldable to CSINC/CSET";
+    const uint32_t kill_w8 = 0x52800EE8u;       // mov w8, #0x77
+    const uint32_t kill_x8 = 0xD2800EE8u;       // mov x8, #0x77
+    const uint32_t cmp_w0_w1 = 0x6B01001Fu;
+    const uint32_t csel_w0_w2_w8_eq = 0x1A880040u;
+    const struct {
+        const char *name;
+        uint32_t words[8];
+        size_t n;
+        int expect;
+        const char *detail;
+    } gap[] = {
+        // mov w8, #-1 ; cmp w0, w1 ; csel w0, w2, w8, eq
+        {kOnes, {0x12800008u, cmp_w0_w1, csel_w0_w2_w8_eq, kill_w8}, 4, 1,
+         "-> csinv w0, w2, wzr, eq"},
+        // Two instructions between, X form, then slot (inverts):
+        // mov x8, #1 ; cmp x0, #0 ; add x5, x6, x7 ; csel x3, x8, x2, lt
+        {kOne, {0xD2800028u, 0xF100001Fu, 0x8B0700C5u, 0x9A82B103u,
+                kill_x8}, 5, 1, "-> csinc x3, x2, xzr, ge"},
+        // The select overwrites the constant: no kill needed.
+        // mov w8, #1 ; cmp w0, w1 ; csel w8, w2, w8, eq
+        {kOne, {0x52800028u, cmp_w0_w1, 0x1A880048u}, 3, 1,
+         "-> csinc w8, w2, wzr, eq"},
+        // The gap reads the constant, so the MOV stays:
+        // mov w8, #1 ; add w9, w8, w0 ; cmp w0, w1 ; csel
+        {kOne, {0x52800028u, 0x0B000109u, cmp_w0_w1, csel_w0_w2_w8_eq,
+                kill_w8}, 5, 0, NULL},
+        // The gap writes it: add w8, w0, w1 between.
+        {kOne, {0x52800028u, 0x0B010008u, csel_w0_w2_w8_eq, kill_w8}, 4,
+         0, NULL},
+        // Control leaves the gap: cbz w0 past the select, where w8 may
+        // be read.
+        {kOne, {0x52800028u, 0x34000080u, cmp_w0_w1, csel_w0_w2_w8_eq,
+                kill_w8, 0xD65F03C0u}, 6, 0, NULL},
+        // A branch into the gap (cbz w5 onto the compare) reaches the
+        // select without the MOV: the side-entry gate refuses it, and
+        // with a NOP in the branch's place the fold stands.
+        {kOne, {0x34000045u, 0x52800028u, cmp_w0_w1, csel_w0_w2_w8_eq,
+                kill_w8}, 5, 0, NULL},
+        {kOne, {0xD503201Fu, 0x52800028u, cmp_w0_w1, csel_w0_w2_w8_eq,
+                kill_w8}, 5, 1, "-> csinc w0, w2, wzr, eq"},
+        // Both operands constants: the adjacent MOV #1 is the one
+        // folded, and the held all-ones is not reported on top of it.
+        // mov w9, #-1 ; mov w8, #1 ; csel w0, w9, w8, eq
+        {kOnes, {0x12800009u, 0x52800028u, 0x1A880120u, kill_w8,
+                 0x52800EE9u}, 5, 0, NULL},
+        {kOne, {0x12800009u, 0x52800028u, 0x1A880120u, kill_w8,
+                0x52800EE9u}, 5, 1, "-> csinc w0, w9, wzr, eq"},
+        // A two-instruction chain is not held: mov x8, #1 ;
+        // movk x8, #0, lsl #16 ; cmp ; csel.
+        {kOne, {0xD2800028u, 0xF2A00008u, 0xF100001Fu, 0x9A82B103u,
+                kill_x8}, 5, 0, NULL},
+    };
+    for (size_t i = 0; i < sizeof(gap) / sizeof(gap[0]); i++) {
+        check_word_case("mov csel gap", i, gap[i].name, gap[i].words,
+                        gap[i].n, gap[i].expect, gap[i].detail);
+    }
+
+    // The gap is bounded: 31 instructions between still fold, 32 do
+    // not.
+    for (unsigned between = 31; between <= 32; between++) {
+        uint8_t big[4 * 36];
+        size_t n = 0;
+        write_le32(&big[4 * n++], 0x52800028u);     // mov w8, #1
+        for (unsigned k = 0; k < between; k++) {
+            write_le32(&big[4 * n++], 0xD503201Fu); // nop
+        }
+        write_le32(&big[4 * n++], csel_w0_w2_w8_eq);
+        write_le32(&big[4 * n++], kill_w8);
+        assert(run_named_buffer_check(big, 4 * n, kOne, NULL, 0)
+               == (between == 31 ? 1 : 0));
+    }
 }
 
 // Variable shift LSLV/LSRV/ASRV/RORV: sf 00 11010110 Rm 0010 op2

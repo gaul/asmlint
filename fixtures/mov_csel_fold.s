@@ -72,4 +72,26 @@ _main:
     csel    w3, w8, wzr, lt         // -> csetm w3, lt
     mov     w8, #5
 
+    // -- Across a gap: LLVM schedules the MOV above the compare. --
+
+    // 10) The compare between them.
+    mov     w8, #-1
+    cmp     w0, w1
+    csel    w3, w2, w8, eq          // -> csinv w3, w2, wzr, eq
+    mov     w8, #5
+
+    // 11) Two instructions between, constant in the then slot.
+    mov     x8, #1
+    cmp     x0, #0
+    add     x5, x6, x7
+    csel    x3, x8, x2, lt          // -> csinc x3, x2, xzr, ge
+    mov     x8, #5
+
+    // N4) The gap reads the constant, so the MOV has to stay.
+    mov     w8, #1
+    add     w10, w8, w0
+    cmp     w0, w1
+    csel    w3, w2, w8, eq
+    mov     w8, #5
+
     ret

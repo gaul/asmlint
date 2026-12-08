@@ -125,12 +125,49 @@ MOV #-1 + CSEL foldable to CSINV/CSETM at offset: 0x7c <_main+0x7c>: -> csetm w3
   movn w8, #0x0
   csel w3, w8, wzr, lt
 
+register write overwritten unread at offset: 0x84 <_main+0x84>: -> delete; w8 is overwritten before any read (1 instructions)
+  mov w8, #5
+  mov w8, #-1
+
+register write overwritten unread at offset: 0x80 <_main+0x80>: -> delete; w3 is overwritten before any read (1 instructions)
+  csel w3, w8, wzr, lt
+  ... 3 instructions ...
+  csel w3, w2, w8, eq
+
+MOV #-1 + CSEL foldable to CSINV/CSETM at offset: 0x88 <_main+0x88>: -> csinv w3, w2, wzr, eq (3 instructions)
+  movn w8, #0x0
+  ... 1 instruction ...
+  csel w3, w2, w8, eq
+
+register write overwritten unread at offset: 0x94 <_main+0x94>: -> delete; w8 is overwritten before any read (1 instructions)
+  mov w8, #5
+  mov x8, #1
+
+register write overwritten unread at offset: 0x90 <_main+0x90>: -> delete; w3 is overwritten before any read (1 instructions)
+  csel w3, w2, w8, eq
+  ... 4 instructions ...
+  csel x3, x8, x2, lt
+
+MOV #1 + CSEL foldable to CSINC/CSET at offset: 0x98 <_main+0x98>: -> csinc x3, x2, xzr, ge (4 instructions)
+  movz x8, #0x1
+  ... 2 instructions ...
+  csel x3, x8, x2, lt
+
+register write overwritten unread at offset: 0xa8 <_main+0xa8>: -> delete; x8 is overwritten before any read (1 instructions)
+  mov x8, #5
+  mov w8, #1
+
+register write overwritten unread at offset: 0xa4 <_main+0xa4>: -> delete; x3 is overwritten before any read (1 instructions)
+  csel x3, x8, x2, lt
+  ... 4 instructions ...
+  csel w3, w2, w8, eq
+
 Optimization opportunities by type:
-      20  register write overwritten unread
-       6  MOV #1 + CSEL foldable to CSINC/CSET
-       3  MOV #-1 + CSEL foldable to CSINV/CSETM
+      26  register write overwritten unread
+       7  MOV #1 + CSEL foldable to CSINC/CSET
+       4  MOV #-1 + CSEL foldable to CSINV/CSETM
 
 Optimization opportunities by function:
-      29  _main
+      37  _main
 
-29 optimization opportunities in 35 instructions
+37 optimization opportunities in 49 instructions
