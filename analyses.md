@@ -5819,11 +5819,21 @@ there, so they would want the pool bit alone.
 
 ## MOV #0 + use foldable to ZR
 
-* `mov xd, #0 ; <use xd>` instead of `<use xzr>`. Five consumer
+* `mov xd, #0 ; <use xd>` instead of `<use xzr>`. Six consumer
   families:
   * An integer **store** (B/H/W/X) with `Rt == mov_rd`, in either
     spelling -> `st(u)r <wzr/xzr>, [...]`. Saves the MOV when
     Rt-only.
+  * An integer **`STP`** (W or X) with either data register, or both,
+    `== mov_rd`, at a signed offset or with either writeback -> the
+    same `stp` with ZR in those slots. GCC's PR 109436 asks for it: a
+    128-bit constant whose high half is zero is `mov x2, #0xfffff ;
+    mov x3, #0 ; stp x2, x3, [x0]`. The base must not be `mov_rd`, as
+    for the store. Corpus, 2026-12-08: librustc_driver 27 (91 with
+    `-m aapcs64`), Debian 13 on the Pi 5 65 (79), Firefox XUL 1. Most
+    of XUL's 223 adjacent pairs have a branch into the `STP` -- a
+    shared tail whose other path stores another value -- which the
+    side-entry gate refuses.
   * `ADD/SUB/ADDS/SUBS` (shifted-register, LSL #0) with Rn or Rm
     == mov_rd -> the same op with that operand as ZR. `CMP`/`CMN`
     aliases are rendered when Rd == ZR + S-variant.

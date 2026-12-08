@@ -12827,6 +12827,26 @@ static void test_mov_zero_to_xzr(void)
     str_x_uimm(&code[4], 0, 1, 0);
     assert(run_x0_dead(code, 8) == 1);
 
+    // (a2) STP: the zero in the second slot, the first (W), both
+    // (pre-indexed) and post-indexed; never when it is the base.
+    {
+        static const struct {
+            uint32_t stp;
+            int expect;
+        } stps[] = {
+            { 0xA9000022u, 1 },     // stp x2, x0, [x1]
+            { 0x29011420u, 1 },     // stp w0, w5, [x1, #8]
+            { 0xA9BF03E0u, 1 },     // stp x0, x0, [sp, #-16]!
+            { 0xA8810023u, 1 },     // stp x3, x0, [x1], #16
+            { 0xA9000801u, 0 },     // stp x1, x2, [x0]
+        };
+        for (size_t i = 0; i < sizeof(stps) / sizeof(stps[0]); i++) {
+            movz_x(&code[0], 0, 0, 0);
+            write_le32(&code[4], stps[i].stp);
+            assert(run_x0_dead(code, 8) == stps[i].expect);
+        }
+    }
+
     // STR W form.
     movz_w(&code[0], 0, 0);
     str_w(&code[4], 0, 1, 0);

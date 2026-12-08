@@ -192,6 +192,19 @@ _main:
     mov     x0, #0
     ccmp    x0, x2, #4, ne          // -> ccmp xzr, x2, #4, ne
 
+    // P) STP with the zero in either slot or both, at an offset or
+    //    with writeback (GCC PR 109436's 128-bit constant store).
+    mov     x0, #0
+    stp     x2, x0, [x1]            // -> stp x2, xzr, [x1]
+    mov     w0, #0
+    stp     w0, w5, [x1, #8]        // -> stp wzr, w5, [x1, #8]
+    mov     x0, #0
+    stp     x0, x0, [x1, #-16]!     // -> stp xzr, xzr, [x1, #-16]!
+
+    // N13) STP whose base is the zero.
+    mov     x0, #0
+    stp     x1, x2, [x0]
+
     // N12) Both select slots zero: csel_self owns that shape.
     mov     x0, #0
     csel    x3, x0, x0, ne

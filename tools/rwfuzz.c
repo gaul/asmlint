@@ -1275,7 +1275,7 @@ static void plant_mem_shape(unsigned shape);
 // its slots past the first are no landing place for a branch -- unless
 // the plant says otherwise (mem_open), its accesses all through x28.
 // plant_mem_shape's shape 13 is its default.
-#define MEM_SHAPES 24u
+#define MEM_SHAPES 25u
 
 static bool mem_open;
 
@@ -2078,6 +2078,36 @@ static void plant_mem_shape(unsigned shape)
                 push_text("%s %s, [x%u, #%d]!", m, rt, base, s);
             }
         }
+        break;
+    }
+    case 24: {
+        // A zero moved into a register and an STP of it -- the MOV #0
+        // fold's pair form -- in the first slot, the second or both, X
+        // or W, at a signed offset or with either writeback; the zero
+        // now and then still read after.
+        bool x = rr(2) == 0;
+        char w = x ? 'x' : 'w';
+        int sz = x ? 8 : 4;
+        unsigned z = reg_besides(b, b);
+        unsigned o = reg_besides(b, z);
+        unsigned slot = rr(3);
+        unsigned r1 = slot == 1 ? o : z;
+        unsigned r2 = slot == 0 ? o : z;
+        int off = sz * (int)rr(8);
+        push_base(b);
+        push_text("mov %c%u, #0", w, z);
+        switch (rr(3)) {
+        case 0:
+            push_text("stp %c%u, %c%u, [x%u, #%d]", w, r1, w, r2, b, off);
+            break;
+        case 1:
+            push_text("stp %c%u, %c%u, [x%u, #%d]!", w, r1, w, r2, b, off);
+            break;
+        default:
+            push_text("stp %c%u, %c%u, [x%u], #%d", w, r1, w, r2, b, off);
+            break;
+        }
+        mostly_kill(z);
         break;
     }
     default: {
@@ -5737,18 +5767,19 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 131, 147, 50, 50, 183, 50, 50, 50, 50, 50, 136, 58,
-    // mem 0..23
-    50, 200, 200, 55, 51, 50, 200, 50, 73, 162, 67, 140,
-    200, 92, 51, 51, 55, 73, 62, 200, 70, 58, 200, 200,
+    50, 130, 148, 50, 50, 184, 50, 50, 50, 50, 50, 143, 58,
+    // mem 0..24
+    51, 200, 200, 71, 51, 50, 200, 50, 74, 161, 68, 140,
+    200, 92, 51, 51, 55, 73, 62, 200, 68, 59, 200, 200,
+    50,
     // arith 0..44
-    200, 200, 125, 126, 200, 184, 153, 60, 79, 200, 200, 200,
-    127, 200, 50, 200, 200, 138, 200, 200, 186, 200, 147, 50,
-    141, 50, 99, 50, 54, 155, 52, 50, 128, 50, 68, 64,
-    66, 50, 50, 56, 135, 50, 50, 200, 58,
+    200, 200, 125, 126, 200, 185, 154, 60, 73, 200, 200, 200,
+    126, 200, 50, 200, 200, 138, 200, 200, 189, 200, 150, 50,
+    139, 50, 96, 50, 55, 162, 52, 50, 128, 50, 68, 63,
+    65, 50, 50, 56, 137, 50, 50, 200, 59,
     // fp 0..17
-    77, 91, 51, 52, 50, 55, 137, 78, 50, 50, 59, 112,
-    50, 61, 50, 106, 72, 76,
+    79, 93, 51, 55, 50, 56, 140, 79, 50, 50, 59, 112,
+    50, 63, 50, 107, 72, 76,
     // lse 0..2
     50, 50, 50,
     // frame 0..5

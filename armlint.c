@@ -22355,6 +22355,55 @@ bool check_mov_zero_to_xzr(armlint_state *state, const cs_insn *insn,
         }
     }
 
+    // (a2) An integer STP with mov_rd as either data register, or
+    // both: ZR is encodable in Rt and Rt2 alike, at either width, in
+    // the signed-offset and both writeback forms. The base must not be
+    // mov_rd, for (a)'s reason; under writeback it never is for a
+    // well-formed pair (the base equal to a data register is
+    // UNPREDICTABLE there), and the check refuses it all the same.
+    {
+        mem_access ma = { 0 };
+        if (decode_mem_access(op, &ma) && ma.is_pair && ma.is_store
+                && !ma.is_fp && ma.mode != MEM_REG
+                && (ma.rt == state->mov_rd || ma.rt2 == state->mov_rd)
+                && ma.rn != state->mov_rd) {
+            char base_buf[8], addr_buf[32];
+            format_base_reg(base_buf, sizeof(base_buf), ma.rn);
+            int32_t off = ma.byte_off;
+            const char *sign = off < 0 ? "-" : "";
+            unsigned mag = (unsigned)(off < 0 ? -off : off);
+            if (ma.mode == MEM_PRE) {
+                snprintf(addr_buf, sizeof(addr_buf), "[%s, #%s0x%x]!",
+                    base_buf, sign, mag);
+            } else if (ma.mode == MEM_POST) {
+                snprintf(addr_buf, sizeof(addr_buf), "[%s], #%s0x%x",
+                    base_buf, sign, mag);
+            } else {
+                format_addr(addr_buf, sizeof(addr_buf), base_buf, off);
+            }
+            char t1[8], t2[8], n1[8], n2[8];
+            format_reg(t1, sizeof(t1), ma.rt_wx, ma.rt);
+            format_reg(t2, sizeof(t2), ma.rt_wx, ma.rt2);
+            format_reg(n1, sizeof(n1), ma.rt_wx,
+                ma.rt == state->mov_rd ? 31u : ma.rt);
+            format_reg(n2, sizeof(n2), ma.rt_wx,
+                ma.rt2 == state->mov_rd ? 31u : ma.rt2);
+
+            out->name = "MOV #0 + use foldable to ZR";
+            out->start_offset = state->mov_start_offset;
+            out->insn_count = state->mov_insn_count + 1;
+            clear_finding_strings(out);
+
+            char consumer_line[ARMLINT_FINDING_LINE_LEN];
+            snprintf(out->detail, sizeof(out->detail), "-> stp %s, %s, %s",
+                n1, n2, addr_buf);
+            snprintf(consumer_line, sizeof(consumer_line), "stp %s, %s, %s",
+                t1, t2, addr_buf);
+            mov_zero_finding_render_lines(state, out, consumer_line);
+            return mov_zero_defer(state, out);
+        }
+    }
+
     // (b) ADD/SUB shifted-register-LSL0 with mov_rd as Rn or Rm.
     {
         unsigned sf, rd, rn, rm;
