@@ -2268,8 +2268,8 @@ static void push_chain(char w, unsigned r, uint64_t v)
     }
 }
 
-// arith's shapes: cases 0..30, its default (31), and 32..47.
-#define ARITH_SHAPES 48u
+// arith's shapes: cases 0..30, its default (31), and 32..48.
+#define ARITH_SHAPES 49u
 
 static void plant_arith_at(unsigned shape)
 {
@@ -3525,6 +3525,39 @@ static void plant_arith_at(unsigned shape)
         char sw = rr(10) == 0 ? (x ? 'w' : 'x') : w;
         push_text("sub %c%u, %c%u, %c%u", sw, dd, sw, a, sw, sub);
         if (rr(6) == 0) {
+            push_text("add x%u, x%u, #1", reg_besides(t, t), t);
+        }
+        if (dd != t) {
+            mostly_kill(t);
+        }
+        break;
+    }
+    case 48: {
+        // x - (x != 0) as CMP #0 or TST, CSET and SUB -- the saturating
+        // decrement fold's -- the register often 0 or 1; now and then
+        // another condition (HI, which after TST never holds, EQ, or
+        // any), the CSET into the compared register, a SUB at the
+        // other width, the flags or the CSET's register read after.
+        if (rr(3) == 0) {
+            push_chain(w, a, rr(3) == 0 ? 1u : 0u);
+        }
+        bool tst = rr(3) == 0;
+        if (tst) {
+            push_text("tst %c%u, %c%u", w, a, w, a);
+        } else {
+            push_text("cmp %c%u, #0", w, a);
+        }
+        unsigned t = rr(10) == 0 ? a : rr(2) == 0 ? b : c;
+        unsigned k = rr(8);
+        const char *sc = k < 5 ? "ne" : k == 5 ? "hi" : k == 6 ? "eq" : cc;
+        push_text("cset w%u, %s", t, sc);
+        unsigned dd = rr(3) == 0 ? t : rr(2) == 0 ? a : reg_besides(a, t);
+        char sw = rr(10) == 0 ? (x ? 'w' : 'x') : w;
+        push_text("sub %c%u, %c%u, %c%u", sw, dd, sw, a, sw, t);
+        if (rr(6) == 0) {
+            push_branch(2, 0, rr(14), 0);
+        }
+        if (rr(8) == 0) {
             push_text("add x%u, x%u, #1", reg_besides(t, t), t);
         }
         if (dd != t) {
@@ -5959,23 +5992,24 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 131, 141, 50, 50, 179, 50, 50, 50, 50, 50, 138, 59,
+    50, 129, 139, 50, 50, 177, 50, 50, 50, 50, 50, 132, 59,
     // mem 0..25
-    64, 200, 200, 60, 51, 50, 200, 50, 75, 159, 67, 141,
-    200, 92, 51, 51, 55, 72, 63, 200, 69, 148, 200, 200,
+    51, 200, 200, 68, 50, 50, 200, 50, 72, 159, 66, 142,
+    200, 93, 51, 51, 55, 72, 60, 200, 68, 145, 200, 200,
     50, 64,
-    // arith 0..47
-    200, 200, 125, 126, 200, 182, 155, 59, 77, 200, 200, 200,
-    126, 200, 50, 200, 200, 133, 200, 200, 184, 196, 140, 50,
-    140, 50, 90, 50, 54, 159, 52, 50, 129, 50, 68, 65,
-    64, 50, 50, 56, 142, 50, 50, 200, 59, 87, 142, 70,
+    // arith 0..48
+    200, 200, 125, 125, 200, 183, 154, 60, 73, 200, 200, 200,
+    125, 200, 50, 200, 200, 138, 200, 200, 191, 200, 145, 50,
+    142, 50, 90, 50, 54, 160, 52, 50, 128, 50, 68, 63,
+    64, 50, 50, 56, 138, 50, 50, 200, 58, 86, 134, 70,
+    130,
     // fp 0..17
-    76, 95, 51, 53, 50, 56, 137, 79, 50, 50, 59, 112,
-    50, 62, 50, 103, 71, 79,
+    77, 93, 51, 53, 50, 55, 137, 78, 50, 50, 59, 109,
+    50, 62, 50, 104, 70, 74,
     // lse 0..2
     50, 50, 50,
     // frame 0..5
-    50, 50, 50, 59, 50, 50,
+    50, 50, 50, 58, 50, 50,
 };
 
 // The weights all draws its shapes by, as running totals: shape_weights,

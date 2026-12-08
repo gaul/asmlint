@@ -83,6 +83,7 @@ not yet implemented live in [TODO.md](TODO.md).
 | [`cmp #0` + `cset`/`csetm` of `lt`/`mi`](analyses.md#compare-zero-sign-csetcsetm-foldable-into-lsrasr) | `lsr`/`asr Rd, Rn, #(msb)` (the sign bit; drop the compare) |
 | [`cmp #0`/`tst`/`cmn #1` + `csel`/`csinv` clamping at 0 or -1](analyses.md#compare-with-0-or--1--cselcsinv-clamp-foldable-to-a-logical-op-of-the-sign) | `bic`/`and`/`orr`/`orn Rd, Rn, Rn, asr #(msb)` |
 | [`cmp x, m` + `csel t, m, zr` + `sub d, x, t`](analyses.md#cmp--csel-of-the-subtrahend-or-zero--sub-foldable-to-subs--csel) | `subs t, x, m` + `csel d, t, x` |
+| [`cmp x, #0` + `cset t, ne` + `sub d, x, t` (saturating decrement)](analyses.md#cmp-0--cset-ne--sub-foldable-to-subs-1--cinc-saturating-decrement) | `subs d, x, #1` + `cinc d, d, lo` |
 | [`mov #2^N` + `mul`](analyses.md#mul-by-constant-foldable-to-shiftadd) | `lsl`, or `add Rd, Ra, Ra, lsl #N` |
 | [`mov #C` + `mneg`](analyses.md#mneg-by-constant-foldable-to-negsub) | `neg`, or shifted `neg`/`sub` |
 | [`mov #2^N` + `madd`/`msub`](analyses.md#mov--maddmsub-foldable-to-shifted-addsub) | `add`/`sub Rd, Ra, Rn, lsl #N` |

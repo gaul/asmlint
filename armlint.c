@@ -288,6 +288,24 @@ struct armlint_state {
     char ccs_d1[ARMLINT_FINDING_LINE_LEN];
     char ccs_d2[ARMLINT_FINDING_LINE_LEN];
 
+    // check_sat_dec: a CMP #0 / TST (sdc_stage 1), then a CSET NE
+    // (stage 2), pending the SUB of it; then the finding pending the
+    // death of NZCV and the CSET's register (pending_sdc_*).
+    unsigned sdc_stage;
+    bool sdc_tst;
+    unsigned sdc_sf;
+    unsigned sdc_x;
+    unsigned sdc_t;
+    size_t sdc_offset;
+    char sdc_d1[ARMLINT_FINDING_LINE_LEN];
+    char sdc_d2[ARMLINT_FINDING_LINE_LEN];
+    bool pending_sdc_active;
+    bool pending_sdc_flags_done;
+    bool pending_sdc_t_done;
+    unsigned pending_sdc_t;
+    unsigned pending_sdc_window;
+    armlint_finding pending_sdc_finding;
+
     bool pending_bts_active;
     bool pending_bts_flags_done;
     bool pending_bts_d_done;
@@ -3055,6 +3073,8 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     state->scl_active = false;
     state->pending_scl_active = false;
     state->ccs_stage = 0;
+    state->sdc_stage = 0;
+    state->pending_sdc_active = false;
     state->shf_active = false;
     state->bsx_active = false;
     state->lra_active = false;
@@ -19285,6 +19305,131 @@ bool check_shift_mask_index(armlint_state *state, const cs_insn *insn,
     return produced;
 }
 
+// === CMP #0 + CSET NE + SUB -> SUBS #1 + CINC CC (saturating decrement) ===
+//
+// x - (x != 0) is x - 1 but 0 for 0. SUBS #1 borrows exactly when x is
+// 0, leaving -1 and C clear, which a CINC on CC brings back to 0:
+//   cmp x1, #0 ; cset w9, ne ; sub x9, x1, x9
+//     -> subs x9, x1, #1 ; cinc x9, x9, lo
+
+bool armlint_advance_pending_sdc(armlint_state *state, const cs_insn *insn,
+                                 size_t offset, armlint_finding *out)
+{
+    if (!state->pending_sdc_active) {
+        return false;
+    }
+    if (insn->size != 4) {
+        state->pending_sdc_active = false;
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+    int64_t target = -1;
+    bool conditional = false;
+    bool branch = direct_branch_target(op, offset, &target, &conditional);
+    // The SUBS's flags replace the compare's: every one must die unread.
+    if (!state->pending_sdc_flags_done) {
+        int r = cwc_flags_step(state, op, branch, target, conditional,
+                               NZCV_ALL);
+        if (r < 0) {
+            state->pending_sdc_active = false;
+            return false;
+        }
+        state->pending_sdc_flags_done = r > 0;
+    }
+    if (!state->pending_sdc_t_done) {
+        int r = bts_reg_step(state, insn, op, branch, target, conditional,
+                             state->pending_sdc_t);
+        if (r < 0) {
+            state->pending_sdc_active = false;
+            return false;
+        }
+        state->pending_sdc_t_done = r > 0;
+    }
+    if (state->pending_sdc_flags_done && state->pending_sdc_t_done) {
+        state->pending_sdc_active = false;
+        *out = state->pending_sdc_finding;
+        return true;
+    }
+    if (--state->pending_sdc_window == 0) {
+        state->pending_sdc_active = false;
+    }
+    return false;
+}
+
+bool check_sat_dec(armlint_state *state, const cs_insn *insn,
+                   size_t offset, armlint_finding *out)
+{
+    (void)out;      // emission goes through armlint_advance_pending_sdc
+    if (insn->size != 4) {
+        state->sdc_stage = 0;
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+    unsigned stage = state->sdc_stage;
+    state->sdc_stage = 0;
+
+    if (stage == 1u) {
+        // CSET Rt, NE -- or HI, the same after CMP #0, which sets C,
+        // but never true after TST, which clears it -- Rt not the
+        // compared register.
+        unsigned t, cond;
+        if (decode_cset(op, &t, &cond)
+                && (cond == 1u || (cond == 8u && !state->sdc_tst))
+                && t != state->sdc_x) {
+            state->sdc_stage = 2;
+            state->sdc_t = t;
+            snprintf(state->sdc_d2, sizeof(state->sdc_d2), "%s %s",
+                insn->mnemonic, insn->op_str);
+        }
+    } else if (stage == 2u) {
+        // SUB Rd, Rx, Rt (LSL #0) at the compare's width; the CSET's
+        // 0 or 1 is the same in either view.
+        unsigned rd = op & 0x1Fu;
+        if ((op & 0x7FE0FC00u) == 0x4B000000u
+                && ((op >> 31) & 1u) == state->sdc_sf
+                && ((op >> 5) & 0x1Fu) == state->sdc_x
+                && ((op >> 16) & 0x1Fu) == state->sdc_t && rd != 31u) {
+            char w = state->sdc_sf ? 'x' : 'w';
+            armlint_finding *f = &state->pending_sdc_finding;
+            f->name = "CMP #0 + CSET NE + SUB foldable to SUBS #1 + CINC "
+                      "(saturating decrement)";
+            f->start_offset = state->sdc_offset;
+            f->insn_count = 3;
+            clear_finding_strings(f);
+            snprintf(f->detail, sizeof(f->detail),
+                "-> subs %c%u, %c%u, #1 ; cinc %c%u, %c%u, lo",
+                w, rd, w, state->sdc_x, w, rd, w, rd);
+            finding_rewrite_tail(f);
+            snprintf(f->lines[0], sizeof(f->lines[0]), "%s", state->sdc_d1);
+            snprintf(f->lines[1], sizeof(f->lines[1]), "%s", state->sdc_d2);
+            snprintf(f->lines[2], sizeof(f->lines[2]), "%s %s",
+                insn->mnemonic, insn->op_str);
+            state->pending_sdc_active = true;
+            state->pending_sdc_flags_done = false;
+            state->pending_sdc_t_done = rd == state->sdc_t;
+            state->pending_sdc_t = state->sdc_t;
+            state->pending_sdc_window = LIVENESS_WINDOW;
+        }
+    }
+
+    // Open: CMP Rx, #0 (either shift encoding of zero) or TST Rx, Rx.
+    unsigned rn = (op >> 5) & 0x1Fu;
+    bool cmp0 = (op & 0x7F80001Fu) == 0x7100001Fu
+        && ((op >> 10) & 0xFFFu) == 0 && ((op >> 22) & 0x3u) < 2u;
+    bool tst = (op & 0x7FE0FC1Fu) == 0x6A00001Fu
+        && ((op >> 16) & 0x1Fu) == rn;
+    if ((cmp0 || tst) && rn != 31u) {
+        state->sdc_stage = 1;
+        state->sdc_tst = tst;
+        state->sdc_sf = (op >> 31) & 1u;
+        state->sdc_x = rn;
+        state->sdc_offset = offset;
+        snprintf(state->sdc_d1, sizeof(state->sdc_d1), "%s %s",
+            insn->mnemonic, insn->op_str);
+    }
+    return false;
+}
+
 // Conditional compare, register form: CCMN (op = 0) / CCMP (op = 1),
 //   sf op 1 11010010 Rm cond 0 0 Rn 0 nzcv
 // Mask 0x3FE00C10 fixes S (bit 29), the class bits 28..21, the
@@ -29713,6 +29858,7 @@ const armlint_check_fn armlint_check_registry[] = {
     armlint_advance_pending_bts,
     armlint_advance_pending_sam,
     armlint_advance_pending_smi,
+    armlint_advance_pending_sdc,
     armlint_advance_pending_fp,
     armlint_advance_pending_fp2,
     armlint_advance_pending_mz,
@@ -29779,6 +29925,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_cmp_cset_sign,
     check_sign_clamp,
     check_cond_sub_fold,
+    check_sat_dec,
     check_cmpbr_fold,
     check_ccmp_chain,
     check_bcond_cmp_bcond,

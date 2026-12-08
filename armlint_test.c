@@ -5987,6 +5987,43 @@ static void ands_imm_raw(uint8_t out[4], int is64, unsigned rd, unsigned rn,
     write_le32(out, op);
 }
 
+static void test_sat_dec(void)
+{
+    static const char kName[] =
+        "CMP #0 + CSET NE + SUB foldable to SUBS #1 + CINC (saturating "
+        "decrement)";
+    const uint32_t ret = 0xD65F03C0u, kill_x3 = 0xD2800003u;
+    const struct {
+        uint32_t words[6];
+        size_t n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // 0: librustc_driver's, into the CSET's register.
+        {{0xF100003Fu, 0x1A9F07E9u, 0xCB090029u, ret}, 4, 1,
+         "-> subs x9, x1, #1 ; cinc x9, x9, lo"},
+        // 1: in place, the CSET's register then dead.
+        {{0xF100035Fu, 0x1A9F07E8u, 0xCB08035Au, 0xD2800008u, ret}, 5, 1,
+         "-> subs x26, x26, #1 ; cinc x26, x26, lo"},
+        // 2: the flags read after.
+        {{0x7100001Fu, 0x1A9F07E1u, 0x4B010000u, 0x54000060u, 0x52800001u,
+          ret}, 6, 0, NULL},
+        // 3: the CSET into the compared register.
+        {{0xF100003Fu, 0x1A9F07E1u, 0xCB010021u, ret}, 4, 0, NULL},
+        // 4-6: HI after CMP #0 is NE; after TST, which clears C, it
+        // never holds; TST with NE.
+        {{0xF100005Fu, 0x1A9F97E3u, 0xCB030044u, kill_x3, ret}, 5, 1,
+         "-> subs x4, x2, #1 ; cinc x4, x4, lo"},
+        {{0xEA02005Fu, 0x1A9F97E3u, 0xCB030044u, kill_x3, ret}, 5, 0, NULL},
+        {{0xEA02005Fu, 0x1A9F07E3u, 0xCB030044u, kill_x3, ret}, 5, 1,
+         "-> subs x4, x2, #1 ; cinc x4, x4, lo"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        check_word_case("sat dec", i, kName, cases[i].words, cases[i].n,
+                        cases[i].expect, cases[i].detail);
+    }
+}
+
 static void test_cond_sub_fold(void)
 {
     static const char kName[] =
@@ -26007,6 +26044,7 @@ int main(void)
     test_shift_mask_index();
     test_sign_clamp();
     test_cond_sub_fold();
+    test_sat_dec();
     test_redundant_cmp_after_s_variant();
     test_zero_cmp_to_s_variant();
     test_sub_cmp_fold();

@@ -651,6 +651,21 @@ bool armlint_advance_pending_scl(armlint_state *state, const cs_insn *insn,
 bool check_cond_sub_fold(armlint_state *state, const cs_insn *insn,
                          size_t offset, armlint_finding *out);
 
+// Detect CMP Rx, #0 or TST Rx, Rx, then CSET Rt, NE (or HI), then SUB
+// Rd, Rx, Rt, adjacent, the compare and the SUB at one width: x minus
+// (x != 0), a saturating decrement (GCC PR 124848), which SUBS #1 and
+// a CINC on the borrow compute:
+//   cmp x1, #0 ; cset w9, ne ; sub x9, x1, x9
+//     -> subs x9, x1, #1 ; cinc x9, x9, lo
+// The SUBS sets other flags than the compare, so NZCV must die unread,
+// and the CSET's register must die unless the SUB wrote it; both are
+// proved in armlint_advance_pending_sdc. Reported as "CMP #0 + CSET NE
+// + SUB foldable to SUBS #1 + CINC (saturating decrement)".
+bool check_sat_dec(armlint_state *state, const cs_insn *insn,
+                   size_t offset, armlint_finding *out);
+bool armlint_advance_pending_sdc(armlint_state *state, const cs_insn *insn,
+                                 size_t offset, armlint_finding *out);
+
 // Detect the split pointer-authentication epilogue: AUTIASP or
 // AUTIBSP immediately followed by a plain RET. The Armv8.3 combined
 // forms do both steps in one instruction -- same key (IA/IB), same

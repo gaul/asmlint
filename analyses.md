@@ -2296,6 +2296,28 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   (224); Firefox XUL 159 (200); Debian 13 on the Pi 5 78 (90), 60 in
   `sq`. No other count changed.
 
+## CMP #0 + CSET NE + SUB foldable to SUBS #1 + CINC (saturating decrement)
+
+* `x - (x != 0)`, a decrement that stops at 0, is `x - 1` with the
+  borrow undone: `SUBS #1` borrows exactly when `x` is 0, leaving -1
+  and C clear, and a `CINC` on `LO` (C clear) brings that back to 0:
+  * `cmp x1, #0 ; cset w9, ne ; sub x9, x1, x9` -> `subs x9, x1, #1 ;
+    cinc x9, x9, lo`
+* GCC PR 124848 asks for the rewrite (`x == 0 ? 0 : x - 1`); LLVM
+  emits the three-instruction form too.
+* The compare is `CMP Rx, #0` or `TST Rx, Rx`, then `CSET Rt, NE`, then
+  `SUB Rd, Rx, Rt`, adjacent, the compare and the `SUB` at one width
+  (the `CSET`'s 0 or 1 reads the same in either view). `HI` is `NE`
+  after `CMP #0`, which sets C, but never holds after `TST`, which
+  clears it -- rwfuzz caught the first version taking it after both.
+  The `CSET` must not write the compared register.
+* The `SUBS` sets other flags than the compare, so NZCV must die
+  unread, and the `CSET`'s register must die unless the `SUB` wrote
+  it; both are proved on both edges of a branch.
+* Corpus, 2026-12-08 (`-m aapcs64` in parentheses): librustc_driver 225
+  (235); Debian 13 on the Pi 5 260 (261), git 56, scalar 43 and
+  git-shell 42 of them; Firefox XUL 0. No other count changed.
+
 ## MUL by constant foldable to shift/add
 
 * `mov xc, #(1<<N) ; mul xd, xa, xc` instead of `lsl xd, xa, #N`

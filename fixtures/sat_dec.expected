@@ -1,0 +1,22 @@
+CMP #0 + CSET NE + SUB foldable to SUBS #1 + CINC (saturating decrement) at offset: 0x0 <_main>: -> subs x9, x1, #1 ; cinc x9, x9, lo (3 instructions)
+  cmp x1, #0
+  cset w9, ne
+  sub x9, x1, x9
+
+CMP #0 + CSET NE + SUB foldable to SUBS #1 + CINC (saturating decrement) at offset: 0x10 <_main+0x10>: -> subs w19, w19, #1 ; cinc w19, w19, lo (3 instructions)
+  cmp w19, #0
+  cset w0, ne
+  sub w19, w19, w0
+
+conditional select decided by known flags at offset: 0x28 <_main+0x28>: -> mov w3, #0; ls always holds: tst cannot set flags that fail ls (known 0x4 bytes back) (1 instructions)
+  tst x2, x2
+  cset w3, hi
+
+Optimization opportunities by type:
+       2  CMP #0 + CSET NE + SUB foldable to SUBS #1 + CINC (saturating decrement)
+       1  conditional select decided by known flags
+
+Optimization opportunities by function:
+       3  _main
+
+3 optimization opportunities in 20 instructions
