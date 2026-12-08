@@ -2071,7 +2071,7 @@ static void push_chain(char w, unsigned r, uint64_t v)
 }
 
 // arith's shapes: cases 0..30, its default (31), and 32..42.
-#define ARITH_SHAPES 43u
+#define ARITH_SHAPES 44u
 
 static void plant_arith_at(unsigned shape)
 {
@@ -3139,6 +3139,57 @@ static void plant_arith_at(unsigned shape)
             if (rr(6) != 0) {
                 push_text("cmp %c%u, #%u", w, c, rr(64));
             }
+        }
+        break;
+    }
+    case 43: {
+        // The variable bit test, MOV #1 + LSL + TST + B.EQ/NE: the mask
+        // an immediate or a register -- now and then the 1's own
+        // register reloaded with it, as LLVM lays it out -- the shift's
+        // destination the 1's register or another, and gaps that now
+        // and then touch the registers the fold needs left alone.
+        unsigned dst = rr(2) == 0 ? a : c;
+        push_text("mov w%u, #1", a);
+        if (rr(3) == 0) {
+            push_clear_gap(1u << a | 1u << b);
+        }
+        push_text("lsl %c%u, %c%u, %c%u", w, dst, w, a, w, b);
+        if (rr(3) == 0) {
+            // An immediate mask goes into the 1's register, which must
+            // then reach the TST untouched.
+            unsigned k = 1u + rr(width - 1u);
+            unsigned lo = rr(width - k + 1u);
+            if (dst != a && rr(4) == 0) {
+                push_text("mov %c%u, #%u", w, a, rr(0x10000u));
+            }
+            push_text("tst %c%u, #0x%llx", w, dst,
+                      ((1ull << k) - 1u) << lo);
+        } else {
+            // The mask: the 1's register reloaded with it; now and then
+            // the 1 itself, which the fold must refuse; or another.
+            unsigned msk;
+            unsigned pick = dst != a ? rr(4) : 3u;
+            if (pick <= 1u) {
+                msk = a;
+                push_text("mov %c%u, #%u", w, a, 1u + rr(0xFFFFu));
+            } else if (pick == 2u) {
+                msk = a;
+            } else {
+                msk = reg_besides(dst, a);
+            }
+            if (rr(4) == 0) {
+                push_clear_gap(1u << dst | 1u << b | 1u << msk);
+            }
+            if (rr(2) == 0) {
+                push_text("tst %c%u, %c%u", w, dst, w, msk);
+            } else {
+                push_text("tst %c%u, %c%u", w, msk, w, dst);
+            }
+        }
+        push_branch(2, 0, rr(2), 0);
+        mostly_kill(dst);
+        if (dst != a) {
+            maybe_kill(a);
         }
         break;
     }
@@ -5569,22 +5620,22 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 134, 149, 50, 50, 188, 50, 50, 50, 50, 50, 134, 61,
+    50, 130, 146, 50, 50, 180, 50, 50, 50, 50, 50, 137, 58,
     // mem 0..22
-    54, 200, 200, 71, 52, 50, 200, 50, 75, 164, 69, 142,
-    200, 95, 52, 52, 56, 77, 64, 200, 70, 60, 200,
-    // arith 0..42
-    200, 200, 129, 127, 200, 185, 159, 61, 85, 200, 200, 200,
-    128, 200, 50, 200, 200, 139, 200, 200, 192, 200, 159, 50,
-    144, 50, 93, 50, 56, 165, 54, 50, 133, 50, 70, 66,
-    68, 50, 50, 58, 143, 50, 50,
+    63, 200, 200, 60, 51, 51, 200, 50, 72, 165, 67, 139,
+    200, 92, 51, 51, 55, 72, 65, 200, 69, 59, 200,
+    // arith 0..43
+    200, 200, 125, 126, 200, 187, 155, 60, 85, 200, 200, 200,
+    126, 200, 50, 200, 200, 138, 200, 200, 190, 200, 151, 50,
+    142, 50, 91, 50, 55, 164, 53, 50, 128, 50, 69, 64,
+    67, 50, 50, 57, 142, 50, 50, 200,
     // fp 0..17
-    81, 97, 52, 56, 50, 58, 140, 79, 50, 50, 60, 111,
-    50, 64, 50, 108, 73, 81,
+    77, 92, 51, 52, 50, 56, 137, 79, 50, 50, 59, 114,
+    50, 63, 50, 104, 71, 80,
     // lse 0..2
     50, 50, 50,
     // frame 0..5
-    50, 50, 50, 61, 50, 50,
+    50, 50, 50, 59, 50, 50,
 };
 
 // The weights all draws its shapes by, as running totals: shape_weights,

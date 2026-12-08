@@ -191,6 +191,39 @@ struct armlint_state {
     mov_entry mov_entries[MOV_CHAIN_MAX];
     uint64_t mov_orr_value;
 
+    // check_bit_test_lsr: `mov one, #1 ; lsl d, one, n ; tst d, m ;
+    // b.eq/b.ne` in stages -- bts_stage 1 the MOV held, 2 the LSL
+    // seen, 3 the TST seen and its branch due -- with the gaps it
+    // crossed (bts_one_kept: `one` unwritten since the MOV, the LSL
+    // aside when it is d), then the finding's deferred proofs
+    // (pending_bts_*): NZCV, d and, while kept, `one` dead on the
+    // fall-through.
+    unsigned bts_stage;
+    bool bts_is_64bit;
+    bool bts_one_kept;
+    unsigned bts_one;
+    unsigned bts_d;
+    unsigned bts_n;
+    unsigned bts_m;             // the mask register, 32 for #bts_imm
+    uint64_t bts_imm;
+    unsigned bts_window;
+    unsigned bts_gap1;          // between the MOV and the LSL
+    unsigned bts_gap2;          // between the LSL and the TST
+    size_t bts_mov_offset;
+    size_t bts_lsl_offset;
+    size_t bts_tst_offset;
+    char bts_mov_text[ARMLINT_FINDING_LINE_LEN];
+    char bts_lsl_text[ARMLINT_FINDING_LINE_LEN];
+    char bts_tst_text[ARMLINT_FINDING_LINE_LEN];
+    bool pending_bts_active;
+    bool pending_bts_flags_done;
+    bool pending_bts_d_done;
+    bool pending_bts_one_done;
+    unsigned pending_bts_d;
+    unsigned pending_bts_one;
+    unsigned pending_bts_window;
+    armlint_finding pending_bts_finding;
+
     // check_mov_csel_fold across a gap: a one-instruction MOV of 1 or
     // all-ones (mcg_disasm) whose CSEL has not come yet, with nothing
     // since reading or writing mcg_rd or transferring control.
@@ -2909,6 +2942,8 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     }
     state->pending_tb_has_fallback = false;
     state->mcg_active = false;
+    state->bts_stage = 0;
+    state->pending_bts_active = false;
     state->shf_active = false;
     state->bsx_active = false;
     state->lra_active = false;
@@ -17978,12 +18013,14 @@ bool check_cmp_cmn_w(armlint_state *state, const cs_insn *insn,
 }
 
 // The flags half of check_cmp_cmn_w's proof, for one instruction: 1 when
-// the N and V the fold changes are dead from here, 0 when the scan goes
-// on, -1 when they may be read. Z and C are unchanged, so a reader whose
-// condition tests only them passes; a branch's taken edge must meet
-// dead flags at its target.
+// the flags the fold changes (`changed`: N and V there) are dead from
+// here, 0 when the scan goes on, -1 when they may be read. A reader
+// whose condition tests only unchanged flags passes; a branch's taken
+// edge must meet dead flags at its target. check_bit_test_lsr changes
+// all four.
 static int cwc_flags_step(const armlint_state *state, uint32_t op,
-                          bool branch, int64_t target, bool conditional)
+                          bool branch, int64_t target, bool conditional,
+                          unsigned changed)
 {
     unsigned cond = 16u;
     bool rewrites = false;
@@ -17998,7 +18035,7 @@ static int cwc_flags_step(const armlint_state *state, uint32_t op,
         rewrites = true;
     }
     if (cond < 16u) {
-        if ((cond_nzcv_reads(cond) & (NZCV_N | NZCV_V)) != 0) {
+        if ((cond_nzcv_reads(cond) & changed) != 0) {
             return -1;
         }
         if (rewrites) {
@@ -18070,7 +18107,8 @@ bool armlint_advance_pending_cwc(armlint_state *state, const cs_insn *insn,
     bool conditional = false;
     bool branch = direct_branch_target(op, offset, &target, &conditional);
     if (!state->pending_cwc_flags_done) {
-        int r = cwc_flags_step(state, op, branch, target, conditional);
+        int r = cwc_flags_step(state, op, branch, target, conditional,
+                               NZCV_N | NZCV_V);
         if (r < 0) {
             state->pending_cwc_active = false;
             return false;
@@ -18093,6 +18131,318 @@ bool armlint_advance_pending_cwc(armlint_state *state, const cs_insn *insn,
     }
     if (--state->pending_cwc_window == 0) {
         state->pending_cwc_active = false;
+    }
+    return false;
+}
+
+// === Variable bit test: MOV #1 + LSL + TST + B.EQ/NE (check_bit_test_lsr) ===
+
+// MOVZ Rd, #1, W or X: a W one leaves the X register 1 as well, so
+// either feeds a shift of either width.
+static bool bts_decode_mov_one(uint32_t op, unsigned *rd)
+{
+    if ((op & 0x7FFFFFE0u) != 0x52800020u || (op & 0x1Fu) == 31u) {
+        return false;
+    }
+    *rd = op & 0x1Fu;
+    return true;
+}
+
+// The TST of the shifted one, at the LSL's width: the register form
+// with no shift amount, d in either operand (*m the other), or the
+// immediate form of d (*m = 32, the mask in *imm). TST d, ZR tests
+// nothing and BICS is not a TST.
+static bool bts_decode_tst(uint32_t op, bool is_64bit, unsigned d,
+                           unsigned *m, uint64_t *imm)
+{
+    if (((op >> 31) != 0) != is_64bit) {
+        return false;
+    }
+    if ((op & 0x7F20FC1Fu) == 0x6A00001Fu) {
+        unsigned rn = (op >> 5) & 0x1Fu;
+        unsigned rm = (op >> 16) & 0x1Fu;
+        if (rn == d && rm != d) {
+            *m = rm;
+        } else if (rm == d && rn != d) {
+            *m = rn;
+        } else {
+            return false;
+        }
+        return *m != 31u;
+    }
+    if ((op & 0x7F80001Fu) == 0x7200001Fu && ((op >> 5) & 0x1Fu) == d) {
+        unsigned n_bit = (op >> 22) & 1u;
+        if (!is_64bit && n_bit != 0) {
+            return false;
+        }
+        *m = 32u;
+        return decode_bitmask_imm_value(n_bit, (op >> 16) & 0x3Fu,
+                                        (op >> 10) & 0x3Fu,
+                                        is_64bit ? 64u : 32u, imm);
+    }
+    return false;
+}
+
+// The register half of the proof, with the procedure call standard
+// ending a scratch register's life at a call or return under
+// -m aapcs64, as the target walk already lets it.
+static int bts_reg_step(const armlint_state *state, const cs_insn *insn,
+                        uint32_t op, bool branch, int64_t target,
+                        bool conditional, unsigned reg)
+{
+    if (!branch && pcs_ends_reg(state->features, op, reg)) {
+        return 1;
+    }
+    return cwc_reg_step(state, insn, op, branch, target, conditional, reg);
+}
+
+// The branch after the TST closes the match: check the taken edge now,
+// build the finding and leave the fall-through to
+// armlint_advance_pending_bts.
+static void bts_open(armlint_state *state, const cs_insn *insn,
+                     size_t offset, bool is_eq, int32_t imm19)
+{
+    // TBZ/TBNZ takes the branch's word, so it keeps the branch's
+    // displacement, which its imm14 must hold (32 KB either way).
+    if (imm19 < -8192 || imm19 > 8191) {
+        return;
+    }
+    unsigned d = state->bts_d;
+    unsigned one = state->bts_one;
+    bool one_proof = one != d && state->bts_one_kept;
+    int64_t t_off = (int64_t)offset + (int64_t)imm19 * 4;
+    if (!nzcv_dead_at_target(state, t_off)
+            || !reg_dead_at_target(state, t_off, d)
+            || (one_proof && !reg_dead_at_target(state, t_off, one))) {
+        return;
+    }
+
+    uint64_t target = insn->address + (uint64_t)((int64_t)imm19 * 4);
+    char w = state->bts_is_64bit ? 'x' : 'w';
+    const char *tb = is_eq ? "tbz" : "tbnz";
+    unsigned n = state->bts_n;
+    armlint_finding *p = &state->pending_bts_finding;
+    p->name = "MOV #1 + LSL + TST + B.EQ/NE foldable to LSR + TBZ/TBNZ";
+    p->start_offset = state->bts_mov_offset;
+    p->insn_count = (unsigned)((offset - state->bts_mov_offset) / 4u + 1u);
+    clear_finding_strings(p);
+    if (state->bts_m == 32u) {
+        // The mask is an immediate, so it needs a register: the MOV
+        // of the 1 loads it instead, and the LSL goes.
+        snprintf(p->detail, sizeof(p->detail),
+            "-> mov %c%u, #0x%" PRIx64 " ; lsr %c%u, %c%u, %c%u ; "
+            "%s w%u, #0, 0x%" PRIx64,
+            w, one, state->bts_imm, w, d, w, one, w, n, tb, d, target);
+        finding_replace_with_detail(p, state->bts_mov_offset, 0);
+        finding_delete(p, state->bts_lsl_offset);
+        finding_replace_with_detail(p, state->bts_tst_offset, 1);
+        finding_replace_with_detail(p, offset, 2);
+    } else {
+        snprintf(p->detail, sizeof(p->detail),
+            "-> lsr %c%u, %c%u, %c%u ; %s w%u, #0, 0x%" PRIx64,
+            w, d, w, state->bts_m, w, n, tb, d, target);
+        finding_delete(p, state->bts_mov_offset);
+        finding_delete(p, state->bts_lsl_offset);
+        finding_replace_with_detail(p, state->bts_tst_offset, 0);
+        finding_replace_with_detail(p, offset, 1);
+    }
+
+    // The four instructions, with the gaps marked; when both gaps
+    // need a marker the TST and the branch share a line.
+    char branch_text[ARMLINT_FINDING_LINE_LEN];
+    snprintf(branch_text, sizeof(branch_text), "%s 0x%" PRIx64,
+        is_eq ? "b.eq" : "b.ne", target);
+    unsigned k = 0;
+    snprintf(p->lines[k++], sizeof(p->lines[0]), "%s", state->bts_mov_text);
+    if (state->bts_gap1 != 0) {
+        snprintf(p->lines[k++], sizeof(p->lines[0]), "... %u instruction%s ...",
+            state->bts_gap1, state->bts_gap1 == 1 ? "" : "s");
+    }
+    snprintf(p->lines[k++], sizeof(p->lines[0]), "%s", state->bts_lsl_text);
+    if (state->bts_gap2 != 0) {
+        snprintf(p->lines[k++], sizeof(p->lines[0]), "... %u instruction%s ...",
+            state->bts_gap2, state->bts_gap2 == 1 ? "" : "s");
+    }
+    if (k + 2u <= ARMLINT_FINDING_LINES) {
+        snprintf(p->lines[k++], sizeof(p->lines[0]), "%s",
+            state->bts_tst_text);
+        snprintf(p->lines[k], sizeof(p->lines[0]), "%s", branch_text);
+    } else {
+        snprintf(p->lines[k], sizeof(p->lines[0]), "%s ; %s",
+            state->bts_tst_text, branch_text);
+    }
+
+    state->pending_bts_active = true;
+    state->pending_bts_flags_done = false;
+    state->pending_bts_d_done = false;
+    state->pending_bts_one_done = !one_proof;
+    state->pending_bts_d = d;
+    state->pending_bts_one = one;
+    state->pending_bts_window = LIVENESS_WINDOW;
+}
+
+bool check_bit_test_lsr(armlint_state *state, const cs_insn *insn,
+                        size_t offset, armlint_finding *out)
+{
+    (void)out;      // emission goes through armlint_advance_pending_bts
+
+    if (insn->size != 4) {
+        state->bts_stage = 0;
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+
+    switch (state->bts_stage) {
+    case 1: {
+        // The LSL (LSLV) of the held 1 by n. The shift amount must be
+        // another register; the rewrite reads n at the TST's position.
+        unsigned rd = op & 0x1Fu;
+        unsigned rn = (op >> 5) & 0x1Fu;
+        unsigned rm = (op >> 16) & 0x1Fu;
+        if ((op & 0x7FE0FC00u) == 0x1AC02000u && rn == state->bts_one
+                && rm != state->bts_one && rm != 31u && rd != 31u) {
+            state->bts_stage = 2;
+            state->bts_is_64bit = (op >> 31) != 0;
+            state->bts_d = rd;
+            state->bts_n = rm;
+            state->bts_one_kept = true;
+            state->bts_lsl_offset = offset;
+            state->bts_gap2 = 0;
+            state->bts_window = LIVENESS_WINDOW;
+            snprintf(state->bts_lsl_text, sizeof(state->bts_lsl_text),
+                "%s %s", insn->mnemonic, insn->op_str);
+            return false;
+        }
+        // Between the MOV and the LSL, nothing may touch the 1 (the
+        // field folds' gap rule): the MOV goes or changes its value.
+        if (field_fold_gap_ok(insn, state->bts_one, state->bts_one,
+                              &state->bts_window)) {
+            state->bts_gap1++;
+        } else {
+            state->bts_stage = 0;
+        }
+        break;
+    }
+    case 2: {
+        unsigned m;
+        uint64_t imm;
+        if (bts_decode_tst(op, state->bts_is_64bit, state->bts_d, &m,
+                           &imm)) {
+            // A mask in the register that still holds the 1 would read
+            // the deleted MOV; an immediate mask needs that register
+            // untouched to carry it from the MOV's place.
+            bool kept = state->bts_one_kept;
+            if ((m == state->bts_one && kept) || (m == 32u && !kept)) {
+                state->bts_stage = 0;
+                break;
+            }
+            state->bts_stage = 3;
+            state->bts_m = m;
+            state->bts_imm = imm;
+            state->bts_tst_offset = offset;
+            snprintf(state->bts_tst_text, sizeof(state->bts_tst_text),
+                "%s %s", insn->mnemonic, insn->op_str);
+            return false;
+        }
+        // Between the LSL and the TST: d neither read nor written, n
+        // not written, no control transfer -- and the 1, while kept,
+        // not read. Overwriting it proves it dead.
+        if (!field_fold_gap_ok(insn, state->bts_d, state->bts_n,
+                               &state->bts_window)) {
+            state->bts_stage = 0;
+            break;
+        }
+        if (state->bts_one != state->bts_d && state->bts_one_kept) {
+            liveness_t l = classify_reg_liveness(insn, (int)state->bts_one);
+            if (l == LIV_OVERWRITE) {
+                state->bts_one_kept = false;
+            } else if (l != LIV_UNKNOWN) {
+                state->bts_stage = 0;
+                break;
+            }
+        }
+        state->bts_gap2++;
+        break;
+    }
+    case 3: {
+        // The branch must follow the TST directly.
+        state->bts_stage = 0;
+        bool is_eq;
+        int32_t imm19;
+        if (decode_b_eq_or_ne(op, &is_eq, &imm19)) {
+            bts_open(state, insn, offset, is_eq, imm19);
+        }
+        break;
+    }
+    default:
+        break;
+    }
+
+    // A MOV of 1 opens the match, or replaces a held one, while no LSL
+    // is waiting for its TST.
+    unsigned rd;
+    if (state->bts_stage <= 1 && bts_decode_mov_one(op, &rd)) {
+        state->bts_stage = 1;
+        state->bts_one = rd;
+        state->bts_mov_offset = offset;
+        state->bts_gap1 = 0;
+        state->bts_window = LIVENESS_WINDOW;
+        snprintf(state->bts_mov_text, sizeof(state->bts_mov_text),
+            "%s %s", insn->mnemonic, insn->op_str);
+    }
+    return false;
+}
+
+bool armlint_advance_pending_bts(armlint_state *state, const cs_insn *insn,
+                                 size_t offset, armlint_finding *out)
+{
+    if (!state->pending_bts_active) {
+        return false;
+    }
+    if (insn->size != 4) {
+        state->pending_bts_active = false;
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+    int64_t target = -1;
+    bool conditional = false;
+    bool branch = direct_branch_target(op, offset, &target, &conditional);
+    // The TST goes, so every flag it set must die unread.
+    if (!state->pending_bts_flags_done) {
+        int r = cwc_flags_step(state, op, branch, target, conditional,
+                               NZCV_ALL);
+        if (r < 0) {
+            state->pending_bts_active = false;
+            return false;
+        }
+        state->pending_bts_flags_done = r > 0;
+    }
+    if (!state->pending_bts_d_done) {
+        int r = bts_reg_step(state, insn, op, branch, target, conditional,
+                             state->pending_bts_d);
+        if (r < 0) {
+            state->pending_bts_active = false;
+            return false;
+        }
+        state->pending_bts_d_done = r > 0;
+    }
+    if (!state->pending_bts_one_done) {
+        int r = bts_reg_step(state, insn, op, branch, target, conditional,
+                             state->pending_bts_one);
+        if (r < 0) {
+            state->pending_bts_active = false;
+            return false;
+        }
+        state->pending_bts_one_done = r > 0;
+    }
+    if (state->pending_bts_flags_done && state->pending_bts_d_done
+            && state->pending_bts_one_done) {
+        state->pending_bts_active = false;
+        *out = state->pending_bts_finding;
+        return true;
+    }
+    if (--state->pending_bts_window == 0) {
+        state->pending_bts_active = false;
     }
     return false;
 }
@@ -28330,6 +28680,7 @@ const armlint_check_fn armlint_check_registry[] = {
     armlint_advance_pending_cbr,
     armlint_advance_pending_ccc,
     armlint_advance_pending_cwc,
+    armlint_advance_pending_bts,
     armlint_advance_pending_fp,
     armlint_advance_pending_fp2,
     armlint_advance_pending_mz,
@@ -28399,6 +28750,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_bcond_cmp_bcond,
     check_bcond_over_one,
     check_cmp_cmn_w,
+    check_bit_test_lsr,
     check_aut_ret,
     check_br_x30,
     check_branch_to_next,

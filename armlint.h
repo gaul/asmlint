@@ -2630,6 +2630,41 @@ bool check_cmp_cmn_w(armlint_state *state, const cs_insn *insn,
 bool armlint_advance_pending_cwc(armlint_state *state, const cs_insn *insn,
                                  size_t offset, armlint_finding *out);
 
+// Detect the variable bit test, `(1 << n) & m != 0`, as a shift of a
+// materialised 1, a TST of it and B.EQ/B.NE:
+//   mov w9, #1 ; lsl w8, w9, w8 ; mov w9, #0x6009 ; tst w8, w9 ; b.ne L
+//     -> mov w9, #0x6009 ; lsr w8, w9, w8 ; tbnz w8, #0, L
+// TBZ/TBNZ name their bit in the encoding, so a bit chosen at run time
+// has to be brought to a fixed one first: bit n of m is bit 0 of
+// m >> n, the shift amounts agree (both modulo the width), and the 1
+// is no longer needed. The MOV and the LSL go and the TST and the
+// branch become LSR and TBZ/TBNZ, two instructions fewer. With an
+// immediate mask (`tst w8, #0x3c`) the MOV loads the mask instead, one
+// fewer. LLVM 23 emits LSR + TBZ itself (llvm-project commit
+// 313a382161a9); GCC 14 and LLVM 22 do not.
+//
+// The MOV is MOVZ #1 of either width; the LSL (LSLV) shifts it by
+// another register n into d; the TST, of the LSL's width, tests d
+// against a register or an immediate; the branch follows it directly.
+// Between MOV and LSL nothing touches the 1, and between LSL and TST
+// nothing reads or writes d, writes n, or transfers control (the field
+// folds' gap rule); the 1 must not be read there unless something
+// overwrote it first. The branch must reach as far as a TBZ does.
+//
+// The TST's flags, d's new value and, unless overwritten, the deleted
+// 1 must be dead on both edges: at the branch target by the target
+// walks, on the fall-through by armlint_advance_pending_bts. The
+// finding spans MOV through branch, so the side-entry gate refuses a
+// branch into it. Reported as "MOV #1 + LSL + TST + B.EQ/NE foldable
+// to LSR + TBZ/TBNZ".
+bool check_bit_test_lsr(armlint_state *state, const cs_insn *insn,
+                        size_t offset, armlint_finding *out);
+
+// Advance check_bit_test_lsr's deferred proofs by one instruction;
+// registered with the other advancers, ahead of the checks.
+bool armlint_advance_pending_bts(armlint_state *state, const cs_insn *insn,
+                                 size_t offset, armlint_finding *out);
+
 // Three-operand SHA3 logic synthesis (gated on ARMLINT_FEATURE_SHA3;
 // silent otherwise). FEAT_SHA3 -- optional from Armv8.2, never
 // mandatory -- carries four instructions that are general bit-mixing

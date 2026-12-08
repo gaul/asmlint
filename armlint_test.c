@@ -13495,6 +13495,120 @@ static void test_mov_csel_fold(void)
     }
 }
 
+// check_bit_test_lsr: mov #1 ; lsl ; tst ; b.eq/b.ne -> lsr ; tbz/tbnz.
+static void test_bit_test_lsr(void)
+{
+    static const char kBt[] =
+        "MOV #1 + LSL + TST + B.EQ/NE foldable to LSR + TBZ/TBNZ";
+    const uint32_t mov_w10_1 = 0x5280002Au;
+    const uint32_t lsl_w9_w10_w9 = 0x1AC92149u;
+    const uint32_t mov_w10_mask = 0x528C002Au;     // #0x6001
+    const uint32_t tst_w9_w10 = 0x6A0A013Fu;
+    const uint32_t tst_w9_w11 = 0x6A0B013Fu;
+    const uint32_t mov_w9_0 = 0x52800009u;
+    const uint32_t mov_w9_1 = 0x52800029u;
+    const uint32_t mov_w10_0 = 0x5280000Au;
+    const uint32_t cmp_w0_0 = 0x7100001Fu;
+    const uint32_t cmp_w1_0 = 0x7100003Fu;
+    const uint32_t add_w11_w9_1 = 0x1100052Bu;
+    const uint32_t nop = 0xD503201Fu;
+    const uint32_t ret = 0xD65F03C0u;
+    const struct {
+        uint32_t words[13];
+        size_t n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // 0: the LLVM 22 shape: the mask's MOV between LSL and TST
+        // overwrites the 1. Both edges kill w9 and the flags.
+        {{mov_w10_1, lsl_w9_w10_w9, mov_w10_mask, tst_w9_w10,
+          0x54000060u /* b.eq +12 */, mov_w9_0, cmp_w0_0, mov_w9_1,
+          cmp_w1_0, ret}, 10, 1, "-> lsr w9, w10, w9 ; tbz w9, #0, 0x1c"},
+        // 1: X form with an immediate mask: the MOV loads the mask.
+        // mov w8, #1 ; lsl x8, x8, x0 ; tst x8, #0x3f0000003f ; b.ne
+        {{0x52800028u, 0x9AC02108u, 0xF200151Fu, 0x54000061u,
+          0xD2800008u, cmp_w0_0, 0xD2800048u, cmp_w1_0, ret}, 9, 1,
+         "-> mov x8, #0x3f0000003f ; lsr x8, x8, x0 ; tbnz w8, #0, 0x18"},
+        // 2-4: d read on the fall-through, the flags read on the
+        // fall-through, d read at the target.
+        {{mov_w10_1, lsl_w9_w10_w9, mov_w10_mask, tst_w9_w10,
+          0x54000060u, add_w11_w9_1, cmp_w0_0, mov_w9_1, cmp_w1_0, ret},
+         10, 0, NULL},
+        {{mov_w10_1, lsl_w9_w10_w9, mov_w10_mask, tst_w9_w10,
+          0x54000060u, mov_w9_0, 0x1A9F17EBu /* cset w11, eq */,
+          mov_w9_1, cmp_w1_0, ret}, 10, 0, NULL},
+        {{mov_w10_1, lsl_w9_w10_w9, mov_w10_mask, tst_w9_w10,
+          0x54000060u, mov_w9_0, cmp_w0_0, add_w11_w9_1, cmp_w1_0, ret},
+         10, 0, NULL},
+        // 5-6: n written between LSL and TST, against an unrelated
+        // write there. lsl w8, w10, w9 ; add w9, w9, #1 / add w11, ...
+        {{mov_w10_1, 0x1AC92148u, 0x11000529u, mov_w10_mask, 0x6A0A011Fu,
+          0x54000060u, 0x52800008u, cmp_w0_0, 0x52800028u, cmp_w1_0, ret},
+         11, 0, NULL},
+        {{mov_w10_1, 0x1AC92148u, 0x1100056Bu, mov_w10_mask, 0x6A0A011Fu,
+          0x54000060u, 0x52800008u, cmp_w0_0, 0x52800028u, cmp_w1_0, ret},
+         11, 1, "-> lsr w8, w10, w9 ; tbz w8, #0, 0x20"},
+        // 7-8: the 1 stays in w10 past the TST, so it must die too: an
+        // overwrite on both edges, against a read on the fall-through.
+        {{mov_w10_1, lsl_w9_w10_w9, tst_w9_w11, 0x54000080u, mov_w10_0,
+          mov_w9_0, cmp_w0_0, mov_w9_1, mov_w10_0, cmp_w1_0, ret}, 11, 1,
+         "-> lsr w9, w11, w9 ; tbz w9, #0, 0x1c"},
+        {{mov_w10_1, lsl_w9_w10_w9, tst_w9_w11, 0x54000080u,
+          0x1100054Cu /* add w12, w10, #1 */, mov_w9_0, cmp_w0_0,
+          mov_w9_1, mov_w10_0, cmp_w1_0, ret}, 11, 0, NULL},
+        // 9: the mask register is the 1 the rewrite deletes.
+        {{mov_w10_1, lsl_w9_w10_w9, tst_w9_w10, 0x54000080u, mov_w10_0,
+          mov_w9_0, cmp_w0_0, mov_w9_1, mov_w10_0, cmp_w1_0, ret}, 11, 0,
+         NULL},
+        // 10-11: an immediate mask needs the 1's register untouched to
+        // carry it: mov w10, #5 between refuses, a NOP does not.
+        {{mov_w10_1, lsl_w9_w10_w9, 0x528000AAu, 0x721E0D3Fu, 0x54000080u,
+          mov_w9_0, mov_w10_0, cmp_w0_0, mov_w9_1, mov_w10_0, cmp_w1_0,
+          ret}, 12, 0, NULL},
+        {{mov_w10_1, lsl_w9_w10_w9, nop, 0x721E0D3Fu, 0x54000080u,
+          mov_w9_0, mov_w10_0, cmp_w0_0, mov_w9_1, mov_w10_0, cmp_w1_0,
+          ret}, 12, 1, "-> mov w10, #0x3c ; lsr w9, w10, w9 ; "
+                       "tbz w9, #0, 0x20"},
+        // 12: an X shift tested by a W TST.
+        {{mov_w10_1, 0x9AC92149u, tst_w9_w11, 0x54000080u, mov_w10_0,
+          mov_w9_0, cmp_w0_0, mov_w9_1, mov_w10_0, cmp_w1_0, ret}, 11, 0,
+         NULL},
+        // 13-14: a branch onto the TST (cbz w5) reaches it without the
+        // LSL, so the side-entry gate refuses; a NOP there does not.
+        {{0x34000085u, mov_w10_1, lsl_w9_w10_w9, mov_w10_mask, tst_w9_w10,
+          0x54000060u, mov_w9_0, cmp_w0_0, mov_w9_1, cmp_w1_0, ret}, 11, 0,
+         NULL},
+        {{nop, mov_w10_1, lsl_w9_w10_w9, mov_w10_mask, tst_w9_w10,
+          0x54000060u, mov_w9_0, cmp_w0_0, mov_w9_1, cmp_w1_0, ret}, 11, 1,
+         "-> lsr w9, w10, w9 ; tbz w9, #0, 0x20"},
+        // 15: the branch must follow the TST directly.
+        {{mov_w10_1, lsl_w9_w10_w9, mov_w10_mask, tst_w9_w10, nop,
+          0x54000060u, mov_w9_0, cmp_w0_0, mov_w9_1, cmp_w1_0, ret}, 11, 0,
+         NULL},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        check_word_case("bit test lsr", i, kBt, cases[i].words, cases[i].n,
+                        cases[i].expect, cases[i].detail);
+    }
+
+    // Both edges return. Without -m aapcs64 a return ends the proof of
+    // w9 unproven; with it, w9 is scratch the caller cannot read.
+    const uint32_t rets[] = {mov_w10_1, lsl_w9_w10_w9, mov_w10_mask,
+                             tst_w9_w10, 0x54000040u /* b.eq +8 */, ret,
+                             ret};
+    uint8_t code[4 * 7];
+    for (size_t k = 0; k < 7; k++) {
+        write_le32(&code[4 * k], rets[k]);
+    }
+    char detail[ARMLINT_FINDING_DETAIL_LEN] = "";
+    assert(run_named_buffer_features(code, sizeof(code), 0, kBt, NULL, 0)
+           == 0);
+    assert(run_named_buffer_features(code, sizeof(code),
+                                     ARMLINT_FEATURE_AAPCS64, kBt, detail,
+                                     sizeof(detail)) == 1);
+    assert(strcmp(detail, "-> lsr w9, w10, w9 ; tbz w9, #0, 0x18") == 0);
+}
+
 // Variable shift LSLV/LSRV/ASRV/RORV: sf 00 11010110 Rm 0010 op2
 // Rn Rd. type: 0=lsl 1=lsr 2=asr 3=ror.
 static void vshift(uint8_t out[4], unsigned sf, unsigned type,
@@ -25540,6 +25654,7 @@ int main(void)
     test_mov_zero_to_xzr();
     test_mov_ccmp_imm_fold();
     test_mov_csel_fold();
+    test_bit_test_lsr();
     test_mov_csel_const_pair();
     test_mov_shift_fold();
     test_mov_madd_fold();

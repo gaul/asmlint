@@ -429,6 +429,59 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
 * Same win as the CMP -> CBZ fold: one fewer instruction, and the
   branch no longer carries an NZCV dependency.
 
+## MOV #1 + LSL + TST + B.EQ/NE foldable to LSR + TBZ/TBNZ
+
+* `mov w9, #1 ; lsl w8, w9, w8 ; mov w9, #0x6009 ; tst w8, w9 ; b.ne L`
+  instead of `mov w9, #0x6009 ; lsr w8, w9, w8 ; tbnz w8, #0, L`: the
+  variable bit test `(1 << n) & m != 0`, which is how switch lowering
+  and bitset code ask whether n is in a set.
+* Why `lsr`: `TBZ`/`TBNZ` carry the bit number in the encoding, and
+  here it is a run-time value; AArch64 has no bit test indexed by a
+  register (x86's `bt`, RISC-V's `bext`). Bit n of m is bit 0 of
+  `m >> n`, so the right shift brings it to a bit `TBZ` can name. Both
+  register shifts take the amount modulo the width, so the identity
+  holds for every n, with no range check. The 1 goes too: a shift by
+  a register has no immediate operand, which is why the original had
+  to load it.
+* Two instructions fewer with the mask in a register (a constant
+  loaded between, or a variable): the `mov` of 1 and the `lsl` go, the
+  `tst` becomes the `lsr` and the branch the `tbz`/`tbnz`. One fewer
+  with an immediate mask (`tst w8, #0x3c`): the `mov` of 1 loads the
+  mask instead, which encodes because the `tst` held it.
+* Matched: a `movz #1` of either width, then an `lsl` (LSLV) of it by
+  another register into d, then a `tst` of d of the shift's width,
+  then `b.eq`/`b.ne` directly after it. Between the `mov` and the `lsl`
+  nothing touches the 1; between the `lsl` and the `tst` nothing reads
+  or writes d, writes n, or transfers control (the field folds' gap
+  rule), and the 1 is not read unless something overwrote it first.
+  A mask in the register still holding the 1 is refused, and an
+  immediate mask needs that register untouched, to carry it from the
+  `mov`'s place. The branch must be within the 32 KB a `tbz` reaches.
+* Soundness: the `tst` goes, d ends up holding `m >> n` instead of
+  `1 << n`, and the 1 is never loaded, so the flags, d and (unless the
+  gap overwrote it) the 1's register must be dead on both edges: at
+  the target by the target walks, on the fall-through by
+  `armlint_advance_pending_bts`, where `-m aapcs64` lets a call or
+  return end a scratch register. The finding spans `mov` through
+  branch, so a branch into it is refused by the side-entry gate.
+  `tools/rwfuzz arith` plants the shape with both mask kinds and gaps
+  that touch the registers; with each of the six guards removed in
+  turn it reports mismatches (from 1 to 1,542 in 200,000 programs),
+  with all of them 0.
+* LLVM 23 emits `lsr` + `tbz` for the branch itself (llvm-project
+  313a382161a9, "AArch64: Add TBZ/TBNZ matcher for x & (1 << y)");
+  LLVM 22, the one rustc 1.97 and Apple clang 21 are built on, and GCC
+  14 do not. A select on the test with a constant mask still comes out
+  as `mov #1 ; lsl ; tst ; csel` in LLVM trunk (2026-12), where a
+  variable mask gets `lsr ; tst #1 ; csel`; that form is not matched.
+* **Corpus, 2026-12-07** (default flags / `-m aapcs64`):
+  librustc_driver 958 / 3,077, Firefox's XUL 3, Debian 13 on the Pi 5
+  3,006 / 5,254 (219M instructions). The objdump census of the shape
+  is far larger (about 5,500 in librustc_driver, 17,300 on the Pi):
+  GCC tests one shifted 1 against several masks in a row, where d stays
+  live, and many branches end in a return or a tail call the
+  default flags cannot see past.
+
 ## zero compare of a shifted register + B.EQ/NE replaceable by TST
 
 * `cmp xzr, x0, lsr #47 ; b.ne target` instead of
