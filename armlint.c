@@ -27345,9 +27345,13 @@ bool check_mov_reg_self(armlint_state *state, const cs_insn *insn,
     return true;
 }
 
-// Distinct finding names are bounded by the registry's output variants;
-// 128 is comfortably above the few dozen that exist.
-#define ARMLINT_SUMMARY_MAX 128
+// Distinct finding names are bounded by the registry's output variants,
+// about 300 of them, of which one binary reports at most a fraction:
+// Firefox's XUL reached 129 under -m aapcs64, one past the old bound of
+// 128, and the name seen last went missing from the by-type table
+// while still counting in the total. A name past the bound is still
+// dropped that way.
+#define ARMLINT_SUMMARY_MAX 512
 
 // Initial capacity of the immediate-misfit tally. The table doubles
 // whenever it is half full, so a corpus with tens of thousands of
