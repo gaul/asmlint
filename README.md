@@ -62,6 +62,7 @@ not yet implemented live in [TODO.md](TODO.md).
 | [`and #mask`/`ubfx #0` of a value its known bits already keep inside the mask](analyses.md#andubfx-that-known-bits-make-a-no-op) | delete in place, `mov Rd, Rn` out of place |
 | [sign-extending producer + `sxtb`/`sxth`/`sxtw`](analyses.md#redundant-sign-extension-after-a-producer-that-already-replicated-the-sign) | drop the sign-extension |
 | [`and`/`uxt*`/`sxt*`/`mov Wd, Wm` + a narrower `and`/`ands`/`tst`/`uxt*`/`sxt*`](analyses.md#andextend-chain-foldable-to-one) | the second reading the first's source, or one `and` of the intersected masks |
+| [`asr`/`lsl`/`sbfx`/`sbfiz` W + `sxtw` of the result](analyses.md#w-form-shift--sxtw-foldable-into-sbfxsbfiz) | `sbfx`/`sbfiz Xd, Xn` of the same field |
 | [`and`/`orr`/`eor`/`sub`/`bic`/`orn`/`eon` with `Rs, Rs`](analyses.md#self-op-identities-andorreorsubbicorneon-rd-rs-rs) | `mov` / zero / all-ones |
 | [`ldr`+`ldr` / `str`+`str` (consecutive)](analyses.md#adjacent-ldrstr-foldable-into-ldpstp) | `ldp`/`stp` (integer or FP/SIMD, and `ldpsw`); notes where a slot is in flight, since Apple cores do not forward a store to a pair load or a pair store to a load |
 | [`ldr`+`ldr` / `str`+`str` each moving the base by its width (a pop or push)](analyses.md#adjacent-writeback-ldrstr-foldable-into-a-writeback-ldpstp) | `ldp`/`stp` with the same writeback (integer or FP/SIMD, and `ldpsw`) |

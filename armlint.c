@@ -733,6 +733,19 @@ struct armlint_state {
     size_t aec_offset;
     char aec_producer_disasm[ARMLINT_FINDING_LINE_LEN];
 
+    // check_wshift_sxtw_fold: a W-form shift or bitfield op whose
+    // result's bit 31 is its field's sign, pending an SXTW of it.
+    // wsx_immr/wsx_imms are the X-form SBFM that computes the pair,
+    // wsx_window bounds the gap (field_fold_gap_ok).
+    bool wsx_active;
+    unsigned wsx_rd;
+    unsigned wsx_rn;
+    unsigned wsx_immr;
+    unsigned wsx_imms;
+    unsigned wsx_window;
+    size_t wsx_offset;
+    char wsx_disasm[ARMLINT_FINDING_LINE_LEN];
+
     // Deferred CMP/TST + B.EQ/NE finding awaiting forward NZCV-liveness
     // verification on the fall-through (the zero-compare folds prove
     // the taken edge before opening it). Only one of CMP or TST can be
@@ -2992,6 +3005,7 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     state->wzx_valid = 0;
     state->sxt_active = false;
     state->aec_active = false;
+    state->wsx_active = false;
     state->sv_active = false;
     state->sv_cmp_active = false;
     state->zs_active = false;
@@ -11507,6 +11521,135 @@ bool check_and_ext_chain(armlint_state *state, const cs_insn *insn,
         snprintf(state->aec_producer_disasm,
             sizeof(state->aec_producer_disasm),
             "%s %s", insn->mnemonic, insn->op_str);
+    }
+
+    return produced;
+}
+
+// Decode a W-form producer that check_wshift_sxtw_fold folds into the
+// SXTW of its result: an SBFM Wd, Wn, #r, #s with r != 0 -- ASR, SBFX
+// with lsb > 0, SBFIZ -- or the UBFM Wd, Wn, #r, #r-1 of LSL #(32-r).
+// Each leaves bit 31 of Wd equal to its field's top bit or a copy of
+// it, so the SXTW after it sign-extends that field, which one X-form
+// SBFM of the same field does directly: an extraction (s >= r) keeps
+// its immr, an insertion's field lands at 32 - r, which in 64 bits is
+// immr 32 + r. *x_immr and *x_imms are that SBFM's fields.
+//
+// Left out: SBFM #0 (SXTB/SXTH/SBFX #0), check_and_ext_chain's SXT
+// producers; the other UBFMs (LSR, UBFX, a UBFIZ short of bit 31),
+// which leave bit 31 clear, so the SXTW is a zero-extension; and a ZR
+// destination or source.
+static bool decode_wshift_sxtw_producer(uint32_t op, unsigned *rd,
+                                        unsigned *rn, unsigned *x_immr,
+                                        unsigned *x_imms)
+{
+    unsigned r = (op >> 16) & 0x3Fu;
+    unsigned s = (op >> 10) & 0x3Fu;
+    if ((op & 0xFFC00000u) == 0x13000000u) {            // SBFM W, N = 0
+        if (r == 0u || r >= 32u || s >= 32u) {
+            return false;
+        }
+    } else if ((op & 0xFFC00000u) == 0x53000000u) {     // UBFM W, N = 0
+        if (r == 0u || r >= 32u || s + 1u != r) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    *rd = op & 0x1Fu;
+    *rn = (op >> 5) & 0x1Fu;
+    if (*rd == 31u || *rn == 31u) {
+        return false;
+    }
+    *x_immr = s >= r ? r : r + 32u;
+    *x_imms = s;
+    return true;
+}
+
+bool check_wshift_sxtw_fold(armlint_state *state, const cs_insn *insn,
+                            size_t offset, armlint_finding *out)
+{
+    bool produced = false;
+
+    if (insn->size != 4) {
+        state->wsx_active = false;
+        return false;
+    }
+
+    uint32_t op = insn_word(insn);
+
+    // (1) Close: SXTW Xd, Wn (SBFM Xd, Xn, #0, #31) of the pending
+    //     producer's result. Anything else is a gap instruction, which
+    //     field_fold_gap_ok lets the producer survive only if it leaves
+    //     the producer's registers alone.
+    if (state->wsx_active) {
+        if ((op & 0xFFFFFC00u) != 0x93407C00u
+                || ((op >> 5) & 0x1Fu) != state->wsx_rd) {
+            if (!field_fold_gap_ok(insn, state->wsx_rd, state->wsx_rn,
+                                   &state->wsx_window)) {
+                state->wsx_active = false;
+            }
+        } else {
+            unsigned c_rd = op & 0x1Fu;
+            if (c_rd != 31u) {
+                char rewrite[ARMLINT_FINDING_LINE_LEN];
+                if (state->wsx_imms >= state->wsx_immr) {
+                    snprintf(rewrite, sizeof(rewrite),
+                        "sbfx x%u, x%u, #%u, #%u", c_rd, state->wsx_rn,
+                        state->wsx_immr,
+                        state->wsx_imms - state->wsx_immr + 1u);
+                } else {
+                    snprintf(rewrite, sizeof(rewrite),
+                        "sbfiz x%u, x%u, #%u, #%u", c_rd, state->wsx_rn,
+                        64u - state->wsx_immr, state->wsx_imms + 1u);
+                }
+                unsigned span = (unsigned)
+                    ((offset - state->wsx_offset) / 4u + 1u);
+
+                out->name = "W-form shift + SXTW foldable into SBFX/SBFIZ";
+                out->start_offset = state->wsx_offset;
+                out->insn_count = span;
+                clear_finding_strings(out);
+                snprintf(out->detail, sizeof(out->detail), "-> %s",
+                    rewrite);
+                // The producer goes; the SXTW becomes the SBFM, reading
+                // the producer's source, which the gap left unchanged
+                // (and an in-place producer, deleted, leaves as it was);
+                // a gap stays.
+                finding_delete(out, state->wsx_offset);
+                finding_replace_with_detail(out, offset, 0);
+                char sxtw[ARMLINT_FINDING_LINE_LEN];
+                snprintf(sxtw, sizeof(sxtw), "%s %s", insn->mnemonic,
+                    insn->op_str);
+                field_fold_lines(out, state->wsx_disasm, span, sxtw);
+
+                // The rewrite deletes the producer, so its result must
+                // be dead after the SXTW: one that overwrites it proves
+                // that on the spot, any other defers through the
+                // forward register-liveness scan. The gap read neither.
+                if (c_rd == state->wsx_rd) {
+                    produced = true;
+                } else {
+                    defer_dead_mov(state, out, state->wsx_rd);
+                }
+            }
+            // The SXTW read the producer's result: closed either way.
+            state->wsx_active = false;
+        }
+    }
+
+    // (2) Open: a W-form producer whose SXTW one SBFM computes.
+    unsigned rd, rn, x_immr, x_imms;
+    if (decode_wshift_sxtw_producer(op, &rd, &rn, &x_immr, &x_imms)) {
+        state->wsx_active = true;
+        state->wsx_rd = rd;
+        state->wsx_rn = rn;
+        state->wsx_immr = x_immr;
+        state->wsx_imms = x_imms;
+        state->wsx_window = LIVENESS_WINDOW;
+        state->wsx_offset = offset;
+        snprintf(state->wsx_disasm, sizeof(state->wsx_disasm), "%s %s",
+            insn->mnemonic, insn->op_str);
     }
 
     return produced;
@@ -28911,6 +29054,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_redundant_zext,
     check_redundant_sext,
     check_and_ext_chain,
+    check_wshift_sxtw_fold,
     check_lsl_lsr_to_ubfx,
     check_lsr_and_to_ubfx,
     check_and_lsr_to_ubfx,

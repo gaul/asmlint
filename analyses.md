@@ -1199,6 +1199,54 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   finding has a branch into its consumer -- 113 in clang, 7 in rustc
   -- and the rest failed the liveness proof.
 
+## W-form shift + SXTW foldable into SBFX/SBFIZ
+
+* A 32-bit shift or bitfield op, then `SXTW` of its result:
+  * `asr w1, w1, #11 ; sxtw x1, w1` -> `sbfx x1, x1, #11, #21`
+  * `lsl w8, w9, #3 ; sxtw x8, w8` -> `sbfiz x8, x9, #3, #29`
+  * `sbfx w0, w1, #3, #9 ; sxtw x0, w0` -> `sbfx x0, x1, #3, #9`, and
+    the same for `SBFIZ`.
+* Why it holds: each producer leaves bit 31 equal to its field's top
+  bit or a copy of it. `ASR`, `SBFX` and `SBFIZ` sign-extend the field
+  to bit 31; `LSL #k` puts the field's top bit at bit 31. So the
+  `SXTW` sign-extends the producer's field to 64 bits, which is what
+  the X-form `SBFX` or `SBFIZ` of the same field does. An extraction
+  keeps its `immr`; an insertion's field lands at `32 - immr`, which in
+  64 bits is `immr + 32`.
+* GCC asks for it in two open missed-optimization bugs, PR 118648
+  (`a[1] = t >> 11` with `long *a`) and PR 127288 (`*a = *b >> 2`);
+  LLVM folds those, but not every shape, below.
+* Not this check's:
+  * `LSR`, `UBFX`, and a `UBFIZ` whose field stops short of bit 31
+    leave bit 31 clear, so the `SXTW` only zero-extends.
+  * An `SBFM #0` producer (`SXTB`/`SXTH`/`SBFX #0`) followed by `SXTW` is
+    the [AND/extend chain](#andextend-chain-foldable-to-one)'s
+    (`sxtb w8, w9 ; sxtw x8, w8` -> `sxtb x8, w9`).
+  * An X-form producer's `SXTW` reads its low half, and is not a W
+    field extended.
+* The `SXTW` need not follow directly. Gaps follow the field folds'
+  rule: nothing in between reads or writes the producer's destination,
+  writes its source, or branches, and the central side-entry gate
+  refuses a branch into the gap. The rewrite deletes the producer, so
+  an `SXTW` writing another register defers the producer's destination
+  through the forward register-liveness scan.
+* It may co-fire with the [extend folds into an extended-register
+  operand](#extend-foldable-into-shiftedextended-register-form) and
+  [the address folds](#sxtw--register-offset-ldr-foldable-into-the-load)
+  when the `SXTW` feeds an `ADD` or an access. Each saves the
+  same one instruction.
+* Corpus, 2026-12-08 (default flags; `-m aapcs64` in parentheses):
+  * Debian 13 on the Pi 5, GCC 14, 219M instructions: 5,344 (5,371).
+    4,015 are `LSL`, 1,306 `ASR` and 23 `SBFIZ`. 3,513 have a gap, and
+    472 write the `SXTW` to another register. libavcodec 592, libaom
+    334, Xvnc 323, libclang-cpp 172, libx264 169.
+  * Firefox XUL: 177 (187), 172 of them `LSL` (`lsl w14, w17, #3 ;
+    sxtw x14, w14`, an `int` index scaled before widening).
+  * librustc_driver 1.97.1: 17 (18), all `LSL`, 12 across a gap.
+  * Nothing else changed but one "ADD/SUB immediate chain foldable to
+    one" in libavcodec, lost to the shared deferral slots: with this
+    check's deferrals removed, it comes back.
+
 ## self-op identities (`AND/ORR/EOR/SUB/BIC/ORN/EON Rd, Rs, Rs`)
 
 * `AND Rd, Rs, Rs` and `ORR Rd, Rs, Rs` collapse to `MOV Rd, Rs`

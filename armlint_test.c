@@ -5987,6 +5987,68 @@ static void ands_imm_raw(uint8_t out[4], int is64, unsigned rd, unsigned rn,
     write_le32(out, op);
 }
 
+static void test_wshift_sxtw_fold(void)
+{
+    static const char kName[] =
+        "W-form shift + SXTW foldable into SBFX/SBFIZ";
+    const uint32_t asr_w1_w2_5 = 0x13057C41u;   // asr w1, w2, #5
+    const uint32_t sxtw_x1_w1 = 0x93407C21u;
+    const uint32_t sxtw_x3_w1 = 0x93407C23u;
+    const uint32_t mov_w1_0 = 0x52800001u;
+    const struct {
+        uint32_t words[5];
+        size_t n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // 0-1: GCC's ASR and LSL shapes (GCC PRs 118648, 127288).
+        {{0x130B7C21u, sxtw_x1_w1}, 2, 1, "-> sbfx x1, x1, #11, #21"},
+        {{0x531D7128u, 0x93407D08u}, 2, 1, "-> sbfiz x8, x9, #3, #29"},
+        // 2-3: SBFX with lsb > 0 and SBFIZ keep their field.
+        {{0x13032C20u, 0x93407C00u}, 2, 1, "-> sbfx x0, x1, #3, #9"},
+        {{0x131C1C20u, 0x93407C00u}, 2, 1, "-> sbfiz x0, x1, #4, #8"},
+        // 4-5: the one-bit edges, ASR #31 and LSL #31.
+        {{0x131F7C62u, 0x93407C42u}, 2, 1, "-> sbfx x2, x3, #31, #1"},
+        {{0x53010062u, 0x93407C42u}, 2, 1, "-> sbfiz x2, x3, #31, #1"},
+        // 6-9: a gap that leaves the registers alone; one that reads
+        // the result, writes the source, or branches.
+        {{asr_w1_w2_5, 0x11000483u, sxtw_x1_w1}, 3, 1,
+         "-> sbfx x1, x2, #5, #27"},
+        {{asr_w1_w2_5, 0x11000423u, sxtw_x1_w1}, 3, 0, NULL},
+        {{asr_w1_w2_5, 0x11000482u, sxtw_x1_w1}, 3, 0, NULL},
+        {{asr_w1_w2_5, 0xB4000045u, sxtw_x1_w1}, 3, 0, NULL},
+        // 10-11: an SXTW writing elsewhere, the result then dead or
+        // read.
+        {{asr_w1_w2_5, sxtw_x3_w1, mov_w1_0}, 3, 1,
+         "-> sbfx x3, x2, #5, #27"},
+        {{asr_w1_w2_5, sxtw_x3_w1, 0x11000424u}, 3, 0, NULL},
+        // 12-15: LSR and a UBFIZ short of bit 31 leave bit 31 clear;
+        // SXTH is the extend chain's; an X-form ASR is not W.
+        {{0x53057C41u, sxtw_x1_w1}, 2, 0, NULL},
+        {{0x531C1C41u, sxtw_x1_w1}, 2, 0, NULL},
+        {{0x13003C20u, 0x93407C00u}, 2, 0, NULL},
+        {{0x9345FC41u, sxtw_x1_w1}, 2, 0, NULL},
+        // 16-17: the SXTW of another register, and one to XZR.
+        {{0x13057C61u, 0x93407C82u}, 2, 0, NULL},
+        {{asr_w1_w2_5, 0x93407C3Fu}, 2, 0, NULL},
+        // 18-19: a branch onto the SXTW (cbz x5, .+8) reaches it
+        // alone; one onto the producer (cbz x5, .+4) is no side entry.
+        {{0xB4000045u, 0x13037C21u, sxtw_x1_w1}, 3, 0, NULL},
+        {{0xB4000025u, 0x13037C21u, sxtw_x1_w1}, 3, 1,
+         "-> sbfx x1, x1, #3, #29"},
+        // 20: an in-place producer, a gap, an SXTW writing elsewhere.
+        {{0x13037C21u, 0xCA0700C5u, 0x93407C22u, mov_w1_0}, 4, 1,
+         "-> sbfx x2, x1, #3, #29"},
+        // 21: PR 127288's whole function body.
+        {{0xB9400021u, 0x13027C21u, sxtw_x1_w1, 0xF9000001u}, 4, 1,
+         "-> sbfx x1, x1, #2, #30"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        check_word_case("wshift sxtw", i, kName, cases[i].words,
+                        cases[i].n, cases[i].expect, cases[i].detail);
+    }
+}
+
 static void test_and_ext_chain(void)
 {
     uint8_t code[32];
@@ -25682,6 +25744,7 @@ int main(void)
     test_mov_reg_self();
     test_redundant_sext();
     test_and_ext_chain();
+    test_wshift_sxtw_fold();
     test_redundant_cmp_after_s_variant();
     test_zero_cmp_to_s_variant();
     test_sub_cmp_fold();

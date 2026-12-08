@@ -2150,8 +2150,8 @@ static void push_chain(char w, unsigned r, uint64_t v)
     }
 }
 
-// arith's shapes: cases 0..30, its default (31), and 32..42.
-#define ARITH_SHAPES 44u
+// arith's shapes: cases 0..30, its default (31), and 32..44.
+#define ARITH_SHAPES 45u
 
 static void plant_arith_at(unsigned shape)
 {
@@ -3270,6 +3270,43 @@ static void plant_arith_at(unsigned shape)
         mostly_kill(dst);
         if (dst != a) {
             maybe_kill(a);
+        }
+        break;
+    }
+    case 44: {
+        // A W-form shift or bitfield op and the SXTW of its result: ASR,
+        // LSL, SBFX or SBFIZ in place or from another register, now and
+        // then an LSR, a UBFIZ short of bit 31 or an SBFX #0, whose SXTW
+        // the fold must leave alone; the SXTW into the producer's
+        // register or another; gaps that now and then touch the two
+        // registers the fold needs left alone.
+        unsigned src = rr(4) == 0 ? a : b;
+        unsigned k = 1u + rr(31);
+        unsigned lsb = rr(32);
+        unsigned wid = 1u + rr(32u - lsb);
+        unsigned how = rr(16);
+        if (how < 4) {
+            push_text("asr w%u, w%u, #%u", a, src, k);
+        } else if (how < 8) {
+            push_text("lsl w%u, w%u, #%u", a, src, k);
+        } else if (how < 11) {
+            push_text("sbfx w%u, w%u, #%u, #%u", a, src, lsb, wid);
+        } else if (how < 14) {
+            push_text("sbfiz w%u, w%u, #%u, #%u", a, src, lsb, wid);
+        } else if (how == 14) {
+            push_text("lsr w%u, w%u, #%u", a, src, k);
+        } else {
+            lsb = rr(31);
+            wid = 1u + rr(31u - lsb);
+            push_text("ubfiz w%u, w%u, #%u, #%u", a, src, lsb, wid);
+        }
+        if (rr(3) == 0) {
+            push_clear_gap(1u << a | 1u << src);
+        }
+        unsigned dst = rr(3) == 0 ? c : a;
+        push_text("sxtw x%u, w%u", dst, a);
+        if (dst != a) {
+            mostly_kill(a);
         }
         break;
     }
@@ -5700,22 +5737,22 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 127, 152, 50, 50, 181, 50, 50, 50, 50, 50, 136, 57,
+    50, 131, 147, 50, 50, 183, 50, 50, 50, 50, 50, 136, 58,
     // mem 0..23
-    65, 200, 200, 60, 51, 50, 200, 50, 71, 156, 66, 138,
-    200, 92, 50, 50, 54, 70, 60, 200, 67, 57, 200, 200,
-    // arith 0..43
-    200, 200, 125, 123, 200, 181, 154, 59, 75, 200, 200, 200,
-    122, 200, 50, 200, 200, 135, 200, 200, 190, 200, 149, 50,
-    132, 50, 89, 50, 54, 158, 52, 50, 127, 50, 67, 62,
-    65, 50, 50, 55, 143, 50, 50, 200,
+    50, 200, 200, 55, 51, 50, 200, 50, 73, 162, 67, 140,
+    200, 92, 51, 51, 55, 73, 62, 200, 70, 58, 200, 200,
+    // arith 0..44
+    200, 200, 125, 126, 200, 184, 153, 60, 79, 200, 200, 200,
+    127, 200, 50, 200, 200, 138, 200, 200, 186, 200, 147, 50,
+    141, 50, 99, 50, 54, 155, 52, 50, 128, 50, 68, 64,
+    66, 50, 50, 56, 135, 50, 50, 200, 58,
     // fp 0..17
-    76, 91, 50, 52, 50, 55, 134, 77, 50, 50, 57, 109,
-    50, 61, 50, 104, 71, 75,
+    77, 91, 51, 52, 50, 55, 137, 78, 50, 50, 59, 112,
+    50, 61, 50, 106, 72, 76,
     // lse 0..2
     50, 50, 50,
     // frame 0..5
-    50, 50, 50, 58, 50, 50,
+    50, 50, 50, 59, 50, 50,
 };
 
 // The weights all draws its shapes by, as running totals: shape_weights,

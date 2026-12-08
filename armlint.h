@@ -1224,6 +1224,23 @@ bool check_redundant_sext(armlint_state *state, const cs_insn *insn,
 bool check_and_ext_chain(armlint_state *state, const cs_insn *insn,
                          size_t offset, armlint_finding *out);
 
+// Detect a W-form shift or bitfield op -- ASR #n, LSL #n, SBFX with
+// lsb > 0, SBFIZ -- followed by SXTW Xd of its result: the producer
+// leaves bit 31 equal to its field's sign, so the pair sign-extends
+// that field to 64 bits, which one X-form SBFX or SBFIZ of the
+// producer's source does:
+//   asr w1, w1, #11 ; sxtw x1, w1  -> sbfx x1, x1, #11, #21
+//   lsl w8, w9, #3  ; sxtw x8, w8  -> sbfiz x8, x9, #3, #29
+// The SXTW need not follow directly: gaps follow the field folds'
+// rule (field_fold_gap_ok -- nothing in between reads or writes the
+// producer's destination, writes its source, or branches). The
+// rewrite deletes the producer, so an SXTW writing elsewhere defers
+// the producer's destination through the forward register-liveness
+// scan. SBFM #0 producers (SXTB/SXTH/SBFX #0) are check_and_ext_chain's.
+// Reported as "W-form shift + SXTW foldable into SBFX/SBFIZ".
+bool check_wshift_sxtw_fold(armlint_state *state, const cs_insn *insn,
+                            size_t offset, armlint_finding *out);
+
 // Detect LSL Rd, Rs, #a immediately followed by LSR/ASR Rd, Rd, #b
 // with b >= a. The pair extracts bits Rs[datasize-a-1 .. b-a] and
 // zero- or sign-extends them; equivalent to a single UBFX/SBFX
