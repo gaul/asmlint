@@ -1275,7 +1275,7 @@ static void plant_mem_shape(unsigned shape);
 // its slots past the first are no landing place for a branch -- unless
 // the plant says otherwise (mem_open), its accesses all through x28.
 // plant_mem_shape's shape 13 is its default.
-#define MEM_SHAPES 23u
+#define MEM_SHAPES 24u
 
 static bool mem_open;
 
@@ -1998,6 +1998,86 @@ static void plant_mem_shape(unsigned shape)
                       pk[n].reg, d2, i, imm);
         }
         mostly_kill(i);
+        break;
+    }
+    case 23: {
+        // A pop or a push one register at a time: two accesses in a
+        // row through a base each moves by its own width, post-indexed
+        // up or pre-indexed down -- the writeback pair fold's. Now and
+        // then the directions that have no pair (post-indexed down,
+        // pre-indexed up), a step of two registers, a load into the
+        // same register twice, a second access of another kind, base
+        // or direction, or something between the two.
+        static const struct { const char *ld, *st; char reg; int size; }
+            wk[] = {
+            { "ldr", "str", 'x', 8 }, { "ldr", "str", 'w', 4 },
+            { "ldrsw", NULL, 'x', 4 }, { "ldr", "str", 's', 4 },
+            { "ldr", "str", 'd', 8 }, { "ldr", "str", 'q', 16 },
+        };
+        unsigned j = rr(6);
+        if (!load && wk[j].st == NULL) {
+            j = 0;
+        }
+        bool fp = wk[j].reg != 'x' && wk[j].reg != 'w';
+        bool post = rr(2) == 0;
+        // Up for post-indexing and down for pre-indexing, or now and
+        // then the other way.
+        int dir = (post ? 1 : -1) * (rr(5) == 0 ? -1 : 1);
+        int step = dir * wk[j].size * (rr(8) == 0 ? 2 : 1);
+        // The second access's base, now and then another register.
+        // An integer data register is never a base: under writeback
+        // that is UNPREDICTABLE, and a load into the second base would
+        // send the second access anywhere.
+        unsigned b2 = rr(10) == 0 ? reg_besides(b, b) : b;
+        unsigned d1 = fp ? rr(8) : reg_besides(b, b2);
+        unsigned d2 = fp ? (rr(6) == 0 ? d1 : (d1 + 1u + rr(7)) % 8u)
+            : load && rr(6) == 0 ? d1 : reg_besides(b, b2);
+        unsigned how = rr(12);
+        push_base(b);
+        if (b2 != b) {
+            push_base(b2);
+        }
+        for (unsigned n = 0; n < 2; n++) {
+            unsigned j2 = j, base = n == 0 ? b : b2;
+            bool ld = load, pst = post, flip = false;
+            if (n == 1) {
+                if (how == 0) {
+                    // Another kind in the same register file: LDRSW
+                    // beside LDR X (another size) or LDR W (another
+                    // extension), W beside X for a store, D beside S or
+                    // Q.
+                    static const unsigned other[] = { 2, 2, 0, 4, 5, 4 };
+                    j2 = !load && j == 1 ? 0u : other[j];
+                } else if (how == 1) {
+                    ld = !load;     // a push and a pop
+                } else if (how == 2) {
+                    // The other indexing, in the direction that has a
+                    // pair for it: a pop then a push, or the reverse.
+                    pst = !post;
+                    flip = true;
+                } else if (how == 3) {
+                    push_text("eor x%u, x%u, x%u", reg_besides(b, b2),
+                              body_reg(), body_reg());
+                }
+            }
+            if (!ld && wk[j2].st == NULL) {
+                j2 = 1;             // LDRSW's store is STR W
+            }
+            const char *m = ld ? wk[j2].ld : wk[j2].st;
+            char rt[8];
+            unsigned d = n == 0 ? d1 : d2;
+            if (!fp && !ld && rr(8) == 0) {
+                snprintf(rt, sizeof(rt), "%czr", wk[j2].reg);
+            } else {
+                snprintf(rt, sizeof(rt), "%c%u", wk[j2].reg, d);
+            }
+            int s = (flip ? -step : step) / wk[j].size * wk[j2].size;
+            if (pst) {
+                push_text("%s %s, [x%u], #%d", m, rt, base, s);
+            } else {
+                push_text("%s %s, [x%u, #%d]!", m, rt, base, s);
+            }
+        }
         break;
     }
     default: {
@@ -5620,22 +5700,22 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 130, 146, 50, 50, 180, 50, 50, 50, 50, 50, 137, 58,
-    // mem 0..22
-    63, 200, 200, 60, 51, 51, 200, 50, 72, 165, 67, 139,
-    200, 92, 51, 51, 55, 72, 65, 200, 69, 59, 200,
+    50, 127, 152, 50, 50, 181, 50, 50, 50, 50, 50, 136, 57,
+    // mem 0..23
+    65, 200, 200, 60, 51, 50, 200, 50, 71, 156, 66, 138,
+    200, 92, 50, 50, 54, 70, 60, 200, 67, 57, 200, 200,
     // arith 0..43
-    200, 200, 125, 126, 200, 187, 155, 60, 85, 200, 200, 200,
-    126, 200, 50, 200, 200, 138, 200, 200, 190, 200, 151, 50,
-    142, 50, 91, 50, 55, 164, 53, 50, 128, 50, 69, 64,
-    67, 50, 50, 57, 142, 50, 50, 200,
+    200, 200, 125, 123, 200, 181, 154, 59, 75, 200, 200, 200,
+    122, 200, 50, 200, 200, 135, 200, 200, 190, 200, 149, 50,
+    132, 50, 89, 50, 54, 158, 52, 50, 127, 50, 67, 62,
+    65, 50, 50, 55, 143, 50, 50, 200,
     // fp 0..17
-    77, 92, 51, 52, 50, 56, 137, 79, 50, 50, 59, 114,
-    50, 63, 50, 104, 71, 80,
+    76, 91, 50, 52, 50, 55, 134, 77, 50, 50, 57, 109,
+    50, 61, 50, 104, 71, 75,
     // lse 0..2
     50, 50, 50,
     // frame 0..5
-    50, 50, 50, 59, 50, 50,
+    50, 50, 50, 58, 50, 50,
 };
 
 // The weights all draws its shapes by, as running totals: shape_weights,

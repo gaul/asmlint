@@ -3842,6 +3842,20 @@ bool check_add_ldr_str_pre_indexed(armlint_state *state,
 bool check_ldp_stp_coalesce(armlint_state *state, const cs_insn *insn,
                             size_t offset, armlint_finding *out);
 
+// Two adjacent single accesses through one base that each move it by
+// the width they transfer -- a pop or a push one register at a time --
+// fold into the pair with the same writeback:
+//   ldr a, [n], #s ; ldr b, [n], #s        -> ldp a, b, [n], #2s
+//   str a, [n, #-s]! ; str b, [n, #-s]!    -> stp b, a, [n, #-2s]!
+// W, X, LDRSW (into LDPSW) and S/D/Q, the same kind, base and
+// direction both times; a load pair needs two different registers.
+// Post-indexed down and pre-indexed up have no single pair. Where a
+// slot is in flight the detail adds the Apple forwarding note that
+// check_ldp_stp_coalesce gives.
+bool check_ldp_stp_writeback_coalesce(armlint_state *state,
+                                      const cs_insn *insn, size_t offset,
+                                      armlint_finding *out);
+
 // STP WZR, WZR (W-form, signed offset, no writeback) zeroes the same
 // eight bytes as a single STR XZR. Report the wider single store. Only
 // the 32-bit pair collapses; the 64-bit STP XZR, XZR is already the

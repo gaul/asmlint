@@ -8280,6 +8280,96 @@ static void test_ldp_stp_coalesce(void)
     assert(run_helper_check(code, 8) == 0);
 }
 
+static void test_ldp_stp_writeback_coalesce(void)
+{
+    static const char kLdp[] =
+        "adjacent writeback LDRs foldable into a writeback LDP";
+    static const char kStp[] =
+        "adjacent writeback STRs foldable into a writeback STP";
+    static const char kLdpsw[] =
+        "adjacent writeback LDRSWs foldable into a writeback LDPSW";
+    const uint32_t ldr_x29_pop = 0xF840869Du;   // ldr x29, [x20], #8
+    const uint32_t ldr_x30_pop = 0xF840869Eu;
+    const uint32_t ldr_x0_pop = 0xF8408680u;
+    const uint32_t ldr_x1_pop = 0xF8408681u;
+    const uint32_t ldr_x2_pop = 0xF8408682u;
+    const uint32_t str_x30_push = 0xF81F8E9Eu;  // str x30, [x20, #-8]!
+    const uint32_t str_x29_push = 0xF81F8E9Du;
+    const uint32_t nop = 0xD503201Fu;
+    const struct {
+        const char *name;
+        uint32_t words[6];
+        size_t n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // 0-1: SpiderMonkey's pop of FP and LR, and its push.
+        {kLdp, {ldr_x29_pop, ldr_x30_pop}, 2, 1,
+         "-> ldp x29, x30, [x20], #16"},
+        {kStp, {str_x30_push, str_x29_push}, 2, 1,
+         "-> stp x29, x30, [x20, #-16]!"},
+        // 2-3: pre-indexed loads down and post-indexed stores up.
+        {kLdp, {0xF85F8C01u, 0xF85F8C02u}, 2, 1,
+         "-> ldp x2, x1, [x0, #-16]!"},
+        {kStp, {0xB8004401u, 0xB8004402u}, 2, 1,
+         "-> stp w1, w2, [x0], #8"},
+        // 4-6: LDRSW into LDPSW, Q registers, and the zero register
+        // pushed twice through SP (31 and 31, not the same register).
+        {kLdpsw, {0xB8804462u, 0xB8804464u}, 2, 1,
+         "-> ldpsw x2, x4, [x3], #8"},
+        {kLdp, {0x3CC10400u, 0x3CC10401u}, 2, 1,
+         "-> ldp q0, q1, [x0], #32"},
+        {kStp, {0xF81F8FFFu, 0xF81F8FFFu}, 2, 1,
+         "-> stp xzr, xzr, [sp, #-16]!"},
+        // 7-8: one register loaded twice, integer and FP.
+        {kLdp, {ldr_x1_pop, ldr_x1_pop}, 2, 0, NULL},
+        {kLdp, {0xBC404400u, 0xBC404400u}, 2, 0, NULL},
+        // 9-11: post-indexed down, pre-indexed up, a step of two
+        // registers.
+        {kLdp, {0xF85F8681u, 0xF85F8682u}, 2, 0, NULL},
+        {kStp, {0xF8008E81u, 0xF8008E82u}, 2, 0, NULL},
+        {kLdp, {0xF8410681u, 0xF8410682u}, 2, 0, NULL},
+        // 12-15: two sizes, LDR W beside LDRSW, bytes (no pair form),
+        // two bases.
+        {kLdp, {0xB8404461u, 0xF8408462u}, 2, 0, NULL},
+        {kLdp, {0xB8404461u, 0xB8804462u}, 2, 0, NULL},
+        {kLdp, {0x38401401u, 0x38401402u}, 2, 0, NULL},
+        {kLdp, {0xF8408401u, 0xF8408422u}, 2, 0, NULL},
+        // 16-17: a push then a pop; anything between the two.
+        {kLdp, {0xF81F8E81u, ldr_x2_pop}, 2, 0, NULL},
+        {kLdp, {ldr_x1_pop, nop, ldr_x2_pop}, 3, 0, NULL},
+        // 18-19: the base as a data register is UNPREDICTABLE under
+        // writeback: ldr x20, [x20], #8 opens and closes nothing.
+        {kLdp, {0xF8408694u, ldr_x1_pop}, 2, 0, NULL},
+        {kLdp, {ldr_x1_pop, 0xF8408694u}, 2, 0, NULL},
+        // 20-21: three pops are one pair, four are two.
+        {kLdp, {ldr_x0_pop, ldr_x1_pop, ldr_x2_pop}, 3, 1,
+         "-> ldp x0, x1, [x20], #16"},
+        {kLdp, {ldr_x0_pop, ldr_x1_pop, ldr_x2_pop, ldr_x29_pop}, 4, 2,
+         NULL},
+        // 22-23: a branch onto the second pop (cbz x5, .+8) reaches it
+        // alone; one onto the first (cbz x5, .+4) is no side entry.
+        {kLdp, {0xB4000045u, ldr_x29_pop, ldr_x30_pop}, 3, 0, NULL},
+        {kLdp, {0xB4000025u, ldr_x29_pop, ldr_x30_pop}, 3, 1,
+         "-> ldp x29, x30, [x20], #16"},
+        // 24: SpiderMonkey's Darwin popRegs, which avoids the pair on
+        // purpose: ldr x2, [x20, #8] ; ldr x1, [x20], #16.
+        {kLdp, {0xF9400682u, 0xF8410681u}, 2, 0, NULL},
+        // 25-26: the Apple note, both ways: a pop that reads back the
+        // slot pushed just before, and a push read back just after.
+        {kLdp, {0xF81F8E90u, 0xF8408693u, ldr_x2_pop}, 3, 1,
+         "-> ldp x19, x2, [x20], #16 (Apple cores: the store 1 "
+         "instruction earlier would not forward to the pair)"},
+        {kStp, {str_x30_push, str_x29_push, ldr_x1_pop}, 3, 1,
+         "-> stp x29, x30, [x20, #-16]! (Apple cores: the pair would "
+         "not forward to the load 1 instruction later)"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        check_word_case("writeback pair", i, cases[i].name, cases[i].words,
+                        cases[i].n, cases[i].expect, cases[i].detail);
+    }
+}
+
 // MOVI Vd.4S, #0 (Q=1, 32-bit element, imm8=0): 0x4f000400 | Rd.
 static void movi_zero_4s(uint8_t out[4], unsigned rd)
 {
@@ -25608,6 +25698,7 @@ int main(void)
     test_bfxil_synth();
     test_and_orr_shift_bfi();
     test_ldp_stp_coalesce();
+    test_ldp_stp_writeback_coalesce();
     test_pair_forwarding_caveat();
     test_simd_cmp_zero();
     test_stp_wzr_to_str_xzr();

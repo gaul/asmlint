@@ -1348,8 +1348,11 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   is what keeps the rewrite off addresses where `LDP`/`STP` has
   implementation-defined behaviour on AArch64 (some cores fault even
   where a single `LDR`/`STR` works under `SCTLR_EL1.A = 0`).
-* Pre- and post-indexed forms remain deferred: they write back to the
-  base, so they are not interchangeable with a plain pair.
+* Pre- and post-indexed accesses are not paired here: they write back
+  to the base, so they are not interchangeable with a plain pair. Two
+  of them in a row that move the base by their own width -- a pop or
+  a push -- are the [writeback pair
+  fold](#adjacent-writeback-ldrstr-foldable-into-a-writeback-ldpstp)'s.
 * **Apple cores do not forward to or from a pair.** A store is normally
   forwarded straight to a load that reads it before the store reaches
   the cache. Daniel Lemire measured an M2 failing to do that for a pair
@@ -1420,6 +1423,86 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   the kind matches: a pending `LDR` does not pair with an `LDRSW`
   (different opcode, different sign-extension semantics). LDPSW is
   always 64-bit destination, load-only, 4-byte transfer.
+
+## adjacent writeback LDR/STR foldable into a writeback LDP/STP
+
+* A pop or a push one register at a time, where `s` is the width each
+  access transfers:
+  * `ldr a, [n], #s ; ldr b, [n], #s` -> `ldp a, b, [n], #2s`,
+    reported as "adjacent writeback LDRs foldable into a writeback
+    LDP";
+  * `str a, [n, #-s]! ; str b, [n, #-s]!` -> `stp b, a, [n, #-2s]!`,
+    reported as "adjacent writeback STRs foldable into a writeback
+    STP";
+  * and the same for loads pre-indexed down, stores post-indexed up,
+    and `LDRSW` pairs, reported as "adjacent writeback LDRSWs foldable
+    into a writeback LDPSW".
+* Why the forms match:
+  * The post-indexed pair accesses `n` and then `n+s` and leaves `n+2s`,
+    which is what the post-indexed `LDP`/`STP` does.
+  * The pre-indexed pair moves `n` to `n-s`, accesses it, then moves to
+    `n-2s` and accesses that. That is the pre-indexed pair at `#-2s`,
+    with the second access's register first, because it sits at the
+    lower address.
+  * Post-indexed down and pre-indexed up have no single pair: the
+    pair's writeback and its first slot would differ.
+* Why it helps: one instruction instead of two, and one base update
+  instead of two on cores that crack a writeback access into an access
+  and an add.
+* Constraints checked:
+  * The kinds pair as the [plain pair
+    fold](#adjacent-ldrstr-foldable-into-ldpstp)'s do: W, X, `LDRSW`
+    into `LDPSW`, and the S, D and Q registers, the same kind, base and
+    direction both times. A step of two registers leaves a gap between
+    the slots and does not pair.
+  * A load pair needs two different registers: `LDP` with
+    `Rt1 == Rt2` is CONSTRAINED UNPREDICTABLE.
+  * An integer data register equal to the base is UNPREDICTABLE under
+    writeback already, so such an access never opens or closes a pair.
+    `str xzr, [sp, #-8]!` is fine: 31 is ZR as the data register and SP
+    as the base. The pair's step, two registers, always fits imm7.
+  * The two accesses are adjacent. Three pops make one pair and four
+    make two, as in the plain fold. A branch onto the second access
+    reaches it alone, and the side-entry gate refuses the finding.
+* The Apple forwarding note of the plain pair fold applies here too:
+  the finding says so when the youngest store before a pop wrote one of
+  its slots, or the first access after a push reads one, through the
+  same base and with no branch target crossed.
+  * SpiderMonkey's Darwin `pushRegs`/`popRegs` avoid the pair on
+    purpose (Firefox Bug 2073458), and with a different shape: an
+    offset access and one writeback access for the whole block
+    (`ldr x1, [x20, #8] ; ldr x0, [x20], #16`), which this fold does
+    not match.
+  * The pops it does flag come from VIXL's single-register `Pop`
+    (`ldr dst, [sp], #8`) called once per register.
+  * On Apple targets the note marks only the pops whose slot armlint
+    can see in flight, so it is a lower bound. Baseline's `str x16,
+    [x20, #-8]! ; ldr x19, [x20], #8 ; ldr x2, [x20], #8` carries no
+    note where a `cbnz` lands on the first pop, because the scan does
+    not look back past a branch target.
+* Corpus, 2026-12-07:
+  * SpiderMonkey's JIT under Octane (3.6M instructions, the hooked
+    js shell on macOS): 7,375, all through its pseudo stack pointer
+    x20. Of these, 7,076 are pops:
+    * the frame epilogue's `x29`/`x30`, 4,079, and RegExp's
+      `x30`/`x29`, 201;
+    * Baseline's `x19`/`x2`, 2,677;
+    * other register pairs, 119.
+  * The other 299 are trampoline pushes of `x30` and `x29`. Two carry
+    the Apple note.
+  * Another 2,014 adjacent pops are refused as side entries. About
+    1,750 of them pop `x1` and `x30` after a call, where a branch skips
+    the push of `x1`, the call and the pop of `x1` and lands on the pop
+    of `x30` (a GC post-barrier's fast path, in the case traced).
+  * librustc_driver and Firefox's XUL: none.
+  * Raspberry Pi OS (Debian 13, GCC 14, 219M instructions): 335 in
+    seven files:
+    * hand-written vector kernels loading Q registers two at a time
+      (`ldr q2, [x0], #16 ; ldr q3, [x0], #16`): onnxruntime 166,
+      XNNPACK 100, libcrypto 45;
+    * GCC's unrolled store loop in Qt's `QImage::fill` (`str x0, [x2],
+      #8` twice), 19 across Qt 5 and 6;
+    * libswscale 4, Boost.Log 1.
 
 ## adjacent zero stores foldable into STR xzr
 

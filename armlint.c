@@ -1592,6 +1592,24 @@ struct armlint_state {
     size_t lsp_offset;
     char lsp_disasm[ARMLINT_FINDING_LINE_LEN];
 
+    // check_ldp_stp_writeback_coalesce: the pending single access that
+    // moves its base by its own width -- post-indexed up or
+    // pre-indexed down -- awaiting the next instruction, which pairs
+    // with it if it is the same kind of access through the same base.
+    // Strict adjacency, as for lsp_*. lwp_post tells the two
+    // directions apart; lwp_rt_buf is the data register as written.
+    bool lwp_active;
+    bool lwp_post;
+    bool lwp_is_store;
+    bool lwp_is_fp;
+    unsigned lwp_scale;
+    char lwp_rt_wx;
+    unsigned lwp_rt;
+    unsigned lwp_rn;
+    size_t lwp_offset;
+    char lwp_rt_buf[8];
+    char lwp_disasm[ARMLINT_FINDING_LINE_LEN];
+
     // Pending zeroing MOVI (an all-zero vector in simd_zero_reg) awaiting
     // an adjacent SIMD compare against it. The compare must overwrite the
     // zero register (Vd == simd_zero_reg), proving the zero is dead, so the
@@ -2988,6 +3006,7 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     state->bfx_clear_seen = false;
     state->bfx_isolate_seen = false;
     state->lsp_active = false;
+    state->lwp_active = false;
     state->mul_pending = false;
     state->wmul_pending = false;
     state->neg_pending = false;
@@ -23216,6 +23235,125 @@ bool check_ldp_stp_coalesce(armlint_state *state, const cs_insn *insn,
     return produced;
 }
 
+// Two single accesses in a row through one base, each moving it by
+// the width it transfers: a pop or a push one register at a time.
+//
+//   ldr a, [n], #s ; ldr b, [n], #s        -> ldp a, b, [n], #2s
+//   str a, [n, #-s]! ; str b, [n, #-s]!    -> stp b, a, [n, #-2s]!
+//
+// The post-indexed pair reads n and n+s and leaves n+2s, which is
+// what the post-indexed LDP/STP does. The pre-indexed pair moves n to
+// n-s, accesses it, then to n-2s, and accesses that: the pre-indexed
+// pair at #-2s, with the second access's register first because it
+// sits at the lower address. Post-indexed down and pre-indexed up
+// have no single pair: its writeback and its first slot would differ.
+//
+// The kinds pair as check_ldp_stp_coalesce's do -- W, X, LDRSW (into
+// LDPSW) and the S/D/Q registers, the same kind, base and direction
+// both times -- and a load pair needs two different registers. An
+// integer data register equal to the base is UNPREDICTABLE under
+// writeback already (SP and ZR, both 31, are not the same register),
+// so such an access never opens or closes a pair.
+bool check_ldp_stp_writeback_coalesce(armlint_state *state,
+                                      const cs_insn *insn, size_t offset,
+                                      armlint_finding *out)
+{
+    mem_access a;
+    if (insn->size != 4 || !decode_mem_access(insn_word(insn), &a)
+            || a.is_pair || (a.mode != MEM_POST && a.mode != MEM_PRE)
+            || a.scale < 2u
+            || a.byte_off != (a.mode == MEM_POST ? 1 : -1)
+                             * (int32_t)(1u << a.scale)
+            || (!a.is_fp && a.rt == a.rn && a.rn != 31u)) {
+        state->lwp_active = false;
+        return false;
+    }
+    bool post = a.mode == MEM_POST;
+
+    if (state->lwp_active
+            && state->lwp_post == post
+            && state->lwp_is_store == a.is_store
+            && state->lwp_is_fp == a.is_fp
+            && state->lwp_scale == a.scale
+            && state->lwp_rt_wx == a.rt_wx
+            && state->lwp_rn == a.rn
+            && (a.is_store || a.rt != state->lwp_rt)) {
+        int32_t s = (int32_t)(1u << a.scale);
+        bool sw = !a.is_fp && !a.is_store && a.scale == 2u
+            && a.rt_wx == 'x';
+        const char *mnem = a.is_store ? "stp" : sw ? "ldpsw" : "ldp";
+        char rn_buf[8];
+        format_base_reg(rn_buf, sizeof(rn_buf), a.rn);
+
+        out->start_offset = state->lwp_offset;
+        out->insn_count = 2;
+        clear_finding_strings(out);
+        if (sw) {
+            out->name = "adjacent writeback LDRSWs foldable into a "
+                        "writeback LDPSW";
+        } else if (a.is_store) {
+            out->name = "adjacent writeback STRs foldable into a "
+                        "writeback STP";
+        } else {
+            out->name = "adjacent writeback LDRs foldable into a "
+                        "writeback LDP";
+        }
+        if (post) {
+            snprintf(out->detail, sizeof(out->detail),
+                "-> %s %s, %s, [%s], #%d", mnem, state->lwp_rt_buf,
+                a.rt_buf, rn_buf, 2 * s);
+        } else {
+            snprintf(out->detail, sizeof(out->detail),
+                "-> %s %s, %s, [%s, #%d]!", mnem, a.rt_buf,
+                state->lwp_rt_buf, rn_buf, -2 * s);
+        }
+        // The pair's slots, relative to the base before it for a load
+        // (whose scan looks back) and after it for a store (whose scan
+        // looks on): a post-indexed pair covers the 2s bytes above
+        // where it starts, a pre-indexed one the 2s bytes below.
+        int64_t lo;
+        if (a.is_store) {
+            lo = post ? -2 * (int64_t)s : 0;
+        } else {
+            lo = post ? 0 : -2 * (int64_t)s;
+        }
+        unsigned dist = pair_forwarding_distance(state, state->lwp_offset,
+            offset, !a.is_store, a.rn, lo, lo + 2 * (int64_t)s);
+        if (dist != 0) {
+            size_t len = strlen(out->detail);
+            snprintf(out->detail + len, sizeof(out->detail) - len,
+                a.is_store
+                    ? " (Apple cores: the pair would not forward to "
+                      "the load %u instruction%s later)"
+                    : " (Apple cores: the store %u instruction%s "
+                      "earlier would not forward to the pair)",
+                dist, dist == 1u ? "" : "s");
+        }
+        finding_rewrite_tail(out);
+        snprintf(out->lines[0], sizeof(out->lines[0]), "%s",
+                 state->lwp_disasm);
+        snprintf(out->lines[1], sizeof(out->lines[1]), "%s %s",
+                 insn->mnemonic, insn->op_str);
+        // As check_ldp_stp_coalesce: four pops are two pairs.
+        state->lwp_active = false;
+        return true;
+    }
+
+    state->lwp_active = true;
+    state->lwp_post = post;
+    state->lwp_is_store = a.is_store;
+    state->lwp_is_fp = a.is_fp;
+    state->lwp_scale = a.scale;
+    state->lwp_rt_wx = a.rt_wx;
+    state->lwp_rt = a.rt;
+    state->lwp_rn = a.rn;
+    state->lwp_offset = offset;
+    snprintf(state->lwp_rt_buf, sizeof(state->lwp_rt_buf), "%s", a.rt_buf);
+    snprintf(state->lwp_disasm, sizeof(state->lwp_disasm), "%s %s",
+             insn->mnemonic, insn->op_str);
+    return false;
+}
+
 // STP WZR, WZR, [Xn, #imm] (W-form, signed offset, no writeback) zeroes
 // eight contiguous bytes -- exactly what one STR XZR does -- but as a
 // store-pair op. Recognize the all-zero-source pair and suggest the
@@ -28785,6 +28923,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_bfxil_synth,
     check_and_orr_shift_bfi,
     check_ldp_stp_coalesce,
+    check_ldp_stp_writeback_coalesce,
     check_simd_cmp_zero,
     check_stp_wzr_to_str_xzr,
     check_redundant_cmp_after_s_variant,
