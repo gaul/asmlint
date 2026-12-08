@@ -99,6 +99,7 @@ not yet implemented live in [TODO.md](TODO.md).
 | [`mov #-1` + `csel`](analyses.md#mov-1--csel-foldable-to-csinccset) | `csinv Rd, Rn, wzr, cc` (`csetm` when the other operand is ZR) |
 | [`mov` + `mov` + `csel` of constants one apart, complementary or negated](analyses.md#mov--csel-of-two-constants-foldable-to-csinccsinvcsneg) | one `mov` + `csinc`/`csinv`/`csneg Rd, Rn, Rn, cc` |
 | [`mov #C` + `lsl`/`lsr`/`asr`/`ror` (register amount)](analyses.md#mov--variable-shift-foldable-to-immediate-shift) | immediate-form shift, amount `C mod 32`/`64` |
+| [`mov #32`/`#64`/`#31`/`#63` + `sub` read only as a shift amount](analyses.md#mov--sub-of-a-shift-amount-foldable-to-negmvn) | `neg`/`mvn` of the subtrahend |
 | [`mov #bits`/`#C` + `fmov`/`scvtf`/`ucvtf` from GPR](analyses.md#mov--fmovscvtfucvtf-foldable-to-fmov-immediate) | `fmov Sd`/`Dd, #imm` |
 | [`fmov`/`scvtf`/`dup` of `wzr`/`xzr` (or `mov #0` + transfer)](analyses.md#fpvector-zeroing-via-gpr-foldable-to-movi) | `movi dN, #0` / `movi vN.T, #0` |
 | [`sxtw`/`mov w, w` + `scvtf`/`ucvtf Xn`](analyses.md#widening-extend--scvtfucvtf-foldable-to-w-form-conversion) | `scvtf`/`ucvtf` of `Wn` |

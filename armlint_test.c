@@ -5987,6 +5987,60 @@ static void ands_imm_raw(uint8_t out[4], int is64, unsigned rd, unsigned rn,
     write_le32(out, op);
 }
 
+static void test_shift_amount_neg(void)
+{
+    static const char kName[] =
+        "MOV + SUB of a shift amount foldable to NEG/MVN";
+    const uint32_t mov_w8_32 = 0x52800408u, mov_w8_64 = 0x52800808u;
+    const uint32_t mov_w8_31 = 0x528003E8u, mov_w8_96 = 0x52800C08u;
+    const uint32_t sub_w8_w8_w13 = 0x4B0D0108u;
+    const uint32_t lsl_w8_w9_w8 = 0x1AC82128u, lsl_x8_x9_x8 = 0x9AC82128u;
+    const uint32_t mov_w8_1 = 0x52800028u;
+    const struct {
+        uint32_t words[6];
+        size_t n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // 0-1: Firefox's 1 << (32 - n), and GCC PR 123792's
+        // stdc_bit_ceil, whose 63 - clz feeds a 64-bit shift.
+        {{mov_w8_32, sub_w8_w8_w13, 0x52800049u, lsl_w8_w9_w8}, 4, 1,
+         "-> neg w8, w13"},
+        {{0x528007E2u, 0x4B010042u, 0x9AC22021u, 0x52800002u}, 4, 1,
+         "-> mvn w2, w1"},
+        // 2: 32 - n is not -n modulo 64.
+        {{mov_w8_32, sub_w8_w8_w13, lsl_x8_x9_x8}, 3, 0, NULL},
+        // 3-4: into another register, read by two shifts, then dead;
+        // the constant's register dead after, or not shown to be.
+        {{mov_w8_64, 0x4B0B010Au, 0x9ACA2483u, 0x1ACA28C5u, 0x5280000Au,
+          mov_w8_1}, 6, 1, "-> neg w10, w11"},
+        {{mov_w8_64, 0x4B0B010Au, 0x9ACA2483u, 0x1ACA28C5u, 0x5280000Au},
+         5, 0, NULL},
+        // 5: the difference added, not shifted by.
+        {{mov_w8_64, 0x4B0B010Au, 0x9ACA2483u, 0x0B0A00C5u}, 4, 0, NULL},
+        // 6-7: two shift amounts, then overwritten; the difference as
+        // the shifted value too.
+        {{mov_w8_31, 0x4B010108u, 0x1AC82000u, 0x1AC82C00u, mov_w8_1}, 5, 1,
+         "-> mvn w8, w1"},
+        {{mov_w8_31, 0x4B010108u, 0x1AC82108u}, 3, 0, NULL},
+        // 8-9: C - C, and a difference never read.
+        {{mov_w8_32, 0x4B080108u, lsl_w8_w9_w8}, 3, 0, NULL},
+        {{mov_w8_32, sub_w8_w8_w13, mov_w8_1}, 3, 0, NULL},
+        // 10-12: 96 is a multiple of 32 but not of 64; 0 is the MOV #0
+        // fold's.
+        {{mov_w8_96, 0x4B020108u, lsl_w8_w9_w8}, 3, 1, "-> neg w8, w2"},
+        {{mov_w8_96, 0xCB0D0108u, lsl_x8_x9_x8}, 3, 0, NULL},
+        {{0x52800008u, 0x4B020108u, lsl_w8_w9_w8}, 3, 0, NULL},
+        // 13: a gap between the MOV and an X-form SUB.
+        {{mov_w8_64, 0x52800049u, 0xCB0D0108u, lsl_x8_x9_x8}, 4, 1,
+         "-> neg x8, x13"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        check_word_case("shift amount neg", i, kName, cases[i].words,
+                        cases[i].n, cases[i].expect, cases[i].detail);
+    }
+}
+
 static void test_wshift_sxtw_fold(void)
 {
     static const char kName[] =
@@ -25791,6 +25845,7 @@ int main(void)
     test_redundant_sext();
     test_and_ext_chain();
     test_wshift_sxtw_fold();
+    test_shift_amount_neg();
     test_redundant_cmp_after_s_variant();
     test_zero_cmp_to_s_variant();
     test_sub_cmp_fold();

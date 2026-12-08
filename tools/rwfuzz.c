@@ -2208,8 +2208,8 @@ static void push_chain(char w, unsigned r, uint64_t v)
     }
 }
 
-// arith's shapes: cases 0..30, its default (31), and 32..44.
-#define ARITH_SHAPES 45u
+// arith's shapes: cases 0..30, its default (31), and 32..45.
+#define ARITH_SHAPES 46u
 
 static void plant_arith_at(unsigned shape)
 {
@@ -3363,6 +3363,40 @@ static void plant_arith_at(unsigned shape)
         }
         unsigned dst = rr(3) == 0 ? c : a;
         push_text("sxtw x%u, w%u", dst, a);
+        if (dst != a) {
+            mostly_kill(a);
+        }
+        break;
+    }
+    case 45: {
+        // A constant less a register, read as shift amounts: the
+        // constant a multiple of 32 or one less, now and then one the
+        // fold must refuse (33, 95, or 32 and 31 under a 64-bit
+        // shift); the difference into the constant's register or
+        // another, now and then read otherwise or shifted itself; a
+        // gap now and then.
+        static const unsigned cs[] = { 32, 64, 31, 63, 96, 95, 33 };
+        unsigned cv = cs[rr(7)];
+        unsigned dst = rr(2) == 0 ? a : c;
+        char sw = rr(2) == 0 ? 'x' : 'w';
+        push_text("mov w%u, #%u", a, cv);
+        if (rr(3) == 0) {
+            push_clear_gap(1u << a | 1u << b);
+        }
+        push_text("sub %c%u, %c%u, %c%u", sw, dst, sw, a, sw, b);
+        for (unsigned u = 1u + rr(2); u > 0; u--) {
+            static const char *const sh[] = { "lsl", "lsr", "asr", "ror" };
+            char tw = rr(2) == 0 ? 'x' : 'w';
+            unsigned val = rr(12) == 0 ? dst : reg_besides(dst, a);
+            unsigned out = rr(3) == 0 ? dst : reg_besides(dst, b);
+            if (rr(12) == 0) {
+                push_text("add %c%u, %c%u, %c%u", tw, out, tw, val, tw, dst);
+            } else {
+                push_text("%s %c%u, %c%u, %c%u", sh[rr(4)], tw, out, tw,
+                          val, tw, dst);
+            }
+        }
+        mostly_kill(dst);
         if (dst != a) {
             mostly_kill(a);
         }
@@ -5795,19 +5829,19 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 128, 146, 50, 50, 184, 50, 50, 50, 50, 50, 139, 58,
+    50, 129, 144, 50, 50, 175, 50, 50, 50, 50, 50, 138, 58,
     // mem 0..24
-    50, 200, 200, 68, 51, 50, 200, 50, 73, 159, 67, 139,
-    200, 90, 50, 50, 54, 72, 61, 200, 67, 140, 200, 200,
+    52, 200, 200, 59, 51, 50, 200, 50, 75, 158, 67, 143,
+    200, 91, 51, 51, 54, 74, 61, 200, 68, 146, 200, 200,
     50,
-    // arith 0..44
-    200, 200, 123, 124, 200, 183, 152, 59, 72, 200, 200, 200,
-    124, 200, 50, 200, 200, 136, 200, 200, 188, 200, 147, 50,
-    135, 50, 93, 50, 54, 159, 52, 50, 127, 50, 67, 62,
-    64, 50, 50, 56, 136, 50, 50, 200, 58,
+    // arith 0..45
+    200, 200, 126, 124, 200, 183, 152, 60, 78, 200, 200, 200,
+    125, 200, 50, 200, 200, 136, 200, 200, 187, 200, 149, 50,
+    144, 50, 89, 50, 54, 158, 52, 50, 126, 50, 68, 64,
+    63, 50, 50, 56, 134, 50, 50, 200, 58, 84,
     // fp 0..17
-    78, 92, 51, 54, 50, 55, 138, 77, 50, 50, 58, 110,
-    50, 62, 50, 105, 71, 74,
+    77, 91, 51, 55, 50, 56, 136, 78, 50, 50, 59, 110,
+    50, 62, 50, 106, 72, 75,
     // lse 0..2
     50, 50, 50,
     // frame 0..5

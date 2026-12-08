@@ -4052,6 +4052,35 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   forward register-liveness scan until the constant register is
   provably dead.
 
+## MOV + SUB of a shift amount foldable to NEG/MVN
+
+* A constant less a register, read only as the amount of register
+  shifts:
+  * `mov w8, #32 ; sub w8, w8, w13 ; lsl w8, w9, w8` -> `neg w8, w13`
+  * `mov w2, #63 ; sub w2, w2, w1 ; lsl x1, x1, x2` -> `mvn w2, w1`
+* Why it holds: `LSLV`/`LSRV`/`ASRV`/`RORV` take the amount modulo the
+  width. For `C` a multiple of the width, `C - n` is `-n` modulo it;
+  for `C` one less than a multiple, `C - n` is `~n`. A W-form
+  difference read by a 64-bit shift is fine too, since 64 divides 2^32.
+  So `C` is a nonzero multiple of 32 or one less, and a 64-bit shift
+  needs `C` modulo 64 to be 0 or 63: `32 - n` is `-n` only for 32-bit
+  shifts.
+* GCC asks for it in PR 123792 (`stdc_bit_ceil`, `63 - clz` feeding a
+  shift). Clang leaves it too: Firefox's XUL has `mov w8, #0x20 ; sub
+  w8, w8, w13 ; mov w9, #0x2 ; lsl w8, w9, w8`.
+* The proof, after the `SUB`: every read of the difference is the
+  amount (`Rm`) of a register shift, not its value, with at least one;
+  then the difference is overwritten. The constant's register must be
+  dead too, unless the `SUB` wrote it. Both edges of a branch count,
+  and under `-m aapcs64` a call or return ends a scratch register.
+  Gaps between the `MOV` and the `SUB` follow the field folds' rule
+  for the constant's register.
+* Corpus, 2026-12-08 (`-m aapcs64` in parentheses): Firefox XUL 1,556
+  (1,562), all `NEG`. Debian 13 on the Pi 5 2,384 (2,405): 2,040
+  `NEG` and 344 `MVN`, 207 in each of GCC's own `cc1`, `cc1plus`,
+  `lto1` and `lto-dump`. librustc_driver 12 (25). No other count
+  changed.
+
 ## MOV + FMOV/SCVTF/UCVTF foldable to FMOV immediate
 
 * `mov w8, #0x3f800000 ; fmov s0, w8` instead of `fmov s0, #1.0`.

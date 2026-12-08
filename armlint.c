@@ -215,6 +215,26 @@ struct armlint_state {
     char bts_mov_text[ARMLINT_FINDING_LINE_LEN];
     char bts_lsl_text[ARMLINT_FINDING_LINE_LEN];
     char bts_tst_text[ARMLINT_FINDING_LINE_LEN];
+    // check_shift_amount_neg: a MOVZ of C pending a SUB of its register
+    // (sam_*), then the finding pending the proof that the difference
+    // is read only as a shift amount and the constant's register dies
+    // (pending_sam_*). sam_x_ok: C's residue fits 64-bit shifts too.
+    bool sam_active;
+    unsigned sam_k;
+    unsigned sam_c;
+    unsigned sam_window;
+    size_t sam_offset;
+    char sam_disasm[ARMLINT_FINDING_LINE_LEN];
+    bool pending_sam_active;
+    bool pending_sam_a_done;
+    bool pending_sam_k_done;
+    bool pending_sam_x_ok;
+    unsigned pending_sam_a;
+    unsigned pending_sam_k;
+    unsigned pending_sam_uses;
+    unsigned pending_sam_window;
+    armlint_finding pending_sam_finding;
+
     bool pending_bts_active;
     bool pending_bts_flags_done;
     bool pending_bts_d_done;
@@ -2975,6 +2995,8 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     state->mcg_active = false;
     state->bts_stage = 0;
     state->pending_bts_active = false;
+    state->sam_active = false;
+    state->pending_sam_active = false;
     state->shf_active = false;
     state->bsx_active = false;
     state->lra_active = false;
@@ -18629,6 +18651,151 @@ bool armlint_advance_pending_bts(armlint_state *state, const cs_insn *insn,
     return false;
 }
 
+// === MOV #C + SUB read only as a shift amount -> NEG / MVN ===
+//
+// A register shift takes its amount modulo the width, so C - n there
+// is -n when C is a multiple of the width and ~n when it is one less:
+//   mov w8, #32 ; sub w8, w8, w13 ; lsl w8, w9, w8  -> neg w8, w13
+//   mov w2, #63 ; sub w2, w2, w1 ; lsl x1, x1, x2   -> mvn w2, w1
+
+// One instruction of the proof that the difference reaches nothing but
+// shift amounts: -1 fails, 0 goes on, 1 settles it (the difference
+// overwritten after at least one such read).
+static int sam_use_step(armlint_state *state, const cs_insn *insn,
+                        uint32_t op, bool branch, int64_t target,
+                        bool conditional)
+{
+    unsigned a = state->pending_sam_a;
+    // LSLV/LSRV/ASRV/RORV: sf 0 0 11010110 Rm 0010 op2 Rn Rd.
+    if ((op & 0x7FE0F000u) == 0x1AC02000u && ((op >> 16) & 0x1Fu) == a
+            && ((op >> 5) & 0x1Fu) != a) {
+        if (((op >> 31) & 1u) != 0 && !state->pending_sam_x_ok) {
+            return -1;
+        }
+        state->pending_sam_uses++;
+        return (op & 0x1Fu) == a ? 1 : 0;
+    }
+    int r = bts_reg_step(state, insn, op, branch, target, conditional, a);
+    if (r > 0 && state->pending_sam_uses == 0) {
+        return -1;      // never read: a dead SUB, another check's
+    }
+    return r;
+}
+
+bool armlint_advance_pending_sam(armlint_state *state, const cs_insn *insn,
+                                 size_t offset, armlint_finding *out)
+{
+    if (!state->pending_sam_active) {
+        return false;
+    }
+    if (insn->size != 4) {
+        state->pending_sam_active = false;
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+    int64_t target = -1;
+    bool conditional = false;
+    bool branch = direct_branch_target(op, offset, &target, &conditional);
+    if (!state->pending_sam_a_done) {
+        int r = sam_use_step(state, insn, op, branch, target, conditional);
+        if (r < 0) {
+            state->pending_sam_active = false;
+            return false;
+        }
+        state->pending_sam_a_done = r > 0;
+    }
+    if (!state->pending_sam_k_done) {
+        int r = bts_reg_step(state, insn, op, branch, target, conditional,
+                             state->pending_sam_k);
+        if (r < 0) {
+            state->pending_sam_active = false;
+            return false;
+        }
+        state->pending_sam_k_done = r > 0;
+    }
+    if (state->pending_sam_a_done && state->pending_sam_k_done) {
+        state->pending_sam_active = false;
+        *out = state->pending_sam_finding;
+        return true;
+    }
+    if (--state->pending_sam_window == 0) {
+        state->pending_sam_active = false;
+    }
+    return false;
+}
+
+bool check_shift_amount_neg(armlint_state *state, const cs_insn *insn,
+                            size_t offset, armlint_finding *out)
+{
+    (void)out;      // emission goes through armlint_advance_pending_sam
+    if (insn->size != 4) {
+        state->sam_active = false;
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+
+    // (1) Close: SUB Ra, Rk, Rb (shifted register, LSL #0) of the
+    //     pending constant. Anything else is a gap the constant
+    //     survives if it leaves the constant's register alone.
+    if (state->sam_active) {
+        unsigned k = state->sam_k;
+        if ((op & 0x7FE0FC00u) == 0x4B000000u && ((op >> 5) & 0x1Fu) == k) {
+            state->sam_active = false;
+            unsigned a = op & 0x1Fu;
+            unsigned b = (op >> 16) & 0x1Fu;
+            bool x = ((op >> 31) & 1u) != 0;
+            if (a != 31u && b != 31u && b != k) {
+                unsigned c = state->sam_c;
+                bool neg = c % 32u == 0u;
+                char w = x ? 'x' : 'w';
+                armlint_finding *f = &state->pending_sam_finding;
+                unsigned span = (unsigned)
+                    ((offset - state->sam_offset) / 4u + 1u);
+                f->name = "MOV + SUB of a shift amount foldable to NEG/MVN";
+                f->start_offset = state->sam_offset;
+                f->insn_count = span;
+                clear_finding_strings(f);
+                snprintf(f->detail, sizeof(f->detail), "-> %s %c%u, %c%u",
+                    neg ? "neg" : "mvn", w, a, w, b);
+                finding_delete(f, state->sam_offset);
+                finding_replace_with_detail(f, offset, 0);
+                char sub[ARMLINT_FINDING_LINE_LEN];
+                snprintf(sub, sizeof(sub), "%s %s", insn->mnemonic,
+                    insn->op_str);
+                field_fold_lines(f, state->sam_disasm, span, sub);
+                state->pending_sam_active = true;
+                state->pending_sam_a_done = false;
+                state->pending_sam_k_done = k == a;
+                state->pending_sam_x_ok = c % 64u == (neg ? 0u : 63u);
+                state->pending_sam_a = a;
+                state->pending_sam_k = k;
+                state->pending_sam_uses = 0;
+                state->pending_sam_window = LIVENESS_WINDOW;
+            }
+        } else if (!field_fold_gap_ok(insn, k, k, &state->sam_window)) {
+            state->sam_active = false;
+        }
+    }
+
+    // (2) Open: MOVZ Wk/Xk, #C (hw 0) with C a nonzero multiple of 32
+    //     or one less than one. A 64-bit shift needs C modulo 64 to be
+    //     0 or 63, which the proof checks shift by shift.
+    if ((op & 0x7FE00000u) == 0x52800000u) {
+        unsigned c = (op >> 5) & 0xFFFFu;
+        unsigned k = op & 0x1Fu;
+        if (k != 31u && c != 0u && (c % 32u == 0u || c % 32u == 31u)) {
+            state->sam_active = true;
+            state->sam_k = k;
+            state->sam_c = c;
+            state->sam_window = LIVENESS_WINDOW;
+            state->sam_offset = offset;
+            snprintf(state->sam_disasm, sizeof(state->sam_disasm), "%s %s",
+                insn->mnemonic, insn->op_str);
+        }
+    }
+    return false;
+}
+
 // Conditional compare, register form: CCMN (op = 0) / CCMP (op = 1),
 //   sf op 1 11010010 Rm cond 0 0 Rn 0 nzcv
 // Mask 0x3FE00C10 fixes S (bit 29), the class bits 28..21, the
@@ -29054,6 +29221,7 @@ const armlint_check_fn armlint_check_registry[] = {
     armlint_advance_pending_ccc,
     armlint_advance_pending_cwc,
     armlint_advance_pending_bts,
+    armlint_advance_pending_sam,
     armlint_advance_pending_fp,
     armlint_advance_pending_fp2,
     armlint_advance_pending_mz,
@@ -29124,6 +29292,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_bcond_over_one,
     check_cmp_cmn_w,
     check_bit_test_lsr,
+    check_shift_amount_neg,
     check_aut_ret,
     check_br_x30,
     check_branch_to_next,

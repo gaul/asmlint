@@ -2682,6 +2682,26 @@ bool check_bit_test_lsr(armlint_state *state, const cs_insn *insn,
 bool armlint_advance_pending_bts(armlint_state *state, const cs_insn *insn,
                                  size_t offset, armlint_finding *out);
 
+// Detect MOVZ Rk, #C and a SUB Ra, Rk, Rb of it whose difference is
+// read only as the amount of register shifts (LSLV/LSRV/ASRV/RORV)
+// before it dies: a shift takes its amount modulo the width, so for C
+// a multiple of the width C - b there is -b, and for C one less, ~b:
+//   mov w8, #32 ; sub w8, w8, w13 ; lsl w8, w9, w8 -> neg w8, w13
+//   mov w2, #63 ; sub w2, w2, w1 ; lsl x1, x1, x2  -> mvn w2, w1
+// C must be a nonzero multiple of 32 or one less than one (GCC PR
+// 123792); a 64-bit shift of the difference needs C modulo 64 to be 0
+// or 63. Gaps between the MOV and the SUB follow the field folds' rule
+// for the constant's register. The proof -- every read of the
+// difference a shift amount, at least one, until it is overwritten,
+// and the constant's register dead after the SUB unless the SUB wrote
+// it -- runs in armlint_advance_pending_sam, both edges of a branch
+// included. Reported as "MOV + SUB of a shift amount foldable to
+// NEG/MVN".
+bool check_shift_amount_neg(armlint_state *state, const cs_insn *insn,
+                            size_t offset, armlint_finding *out);
+bool armlint_advance_pending_sam(armlint_state *state, const cs_insn *insn,
+                                 size_t offset, armlint_finding *out);
+
 // Three-operand SHA3 logic synthesis (gated on ARMLINT_FEATURE_SHA3;
 // silent otherwise). FEAT_SHA3 -- optional from Armv8.2, never
 // mandatory -- carries four instructions that are general bit-mixing
