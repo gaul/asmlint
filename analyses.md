@@ -3439,8 +3439,9 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   decided-branch check](#conditional-branch-decided-by-known-values):
   a zeroing producer (an AND, a bitfield extract, a narrow or W-form
   load, any W-form write, a CSET, a CSEL of two bounded values, an
-  ADD or SUB that leaves bits of its operands known), the
-  fall-through of a TST + B.NE, a TBNZ or a compare, a copy. When all
+  ADD or SUB that leaves bits of its operands known, an RBIT, REV16,
+  REV32 or REV, which carry the known bits where they move the value's),
+  the fall-through of a TST + B.NE, a TBNZ or a compare, a copy. When all
   of them lie inside the mask the operation passes its input through.
   A W form in place deletes only when the register's top half is
   already zero (known bits, or an X range below 2^32), because the
@@ -3484,6 +3485,19 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
 * Not covered: an out-of-place copy whose producer could write the
   destination itself (`cset w0, lt` rather than `cset w8, lt ; mov w0,
   w8`) -- a retargeting that needs the source register dead.
+* **Through a byte swap, 2026-12-08.** GCC 14 masks the result of a
+  16-bit byte swap even when the swapped value was a halfword load
+  (GCC PR 122592), the shape of every big-endian 16-bit read:
+  `ldrh w10, [x5], #2 ; rev16 w10, w10 ; and w10, w10, #0xffff`. The
+  engine had left RBIT/REV16/REV32/REV results unknown; it now moves
+  the known bits with the value's. Debian 13 on the Pi 5: 11,418 more
+  findings (17,505 -> 28,923), harfbuzz-subset 1,796, harfbuzz 1,521,
+  libavcodec 1,193, libswscale 400, libfreetype 307. Firefox XUL: 140
+  more, and 2 more never-taken branches, a switch over a swapped
+  halfword now known not negative. librustc_driver: 14 more. Nothing
+  else changed. rwfuzz's and mode follows a producer with one of the
+  four now and then; treating them as passing the known bits through
+  unmoved gives 770 mismatches.
 
 ## MOV + AND/ORR/EOR/ANDS (or BIC/ORN/EON/BICS) foldable to bitmask immediate
 

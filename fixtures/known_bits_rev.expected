@@ -1,0 +1,23 @@
+AND/UBFX that known bits make a no-op at offset: 0x8 <_main+0x8>: -> delete; w10 has no bits outside 0xffff (known 0x4 bytes back) (1 instructions)
+  rev16 w10, w10
+  and w10, w10, #0xffff
+
+AND/UBFX that known bits make a no-op at offset: 0x20 <_main+0x20>: -> delete; w1 has no bits outside 0xffff (known 0x8 bytes back) (1 instructions)
+  rev16 w1, w1
+  and w1, w1, #0xffff
+
+AND/UBFX that known bits make a no-op at offset: 0x24 <_main+0x24>: -> delete; w2 has no bits outside 0xffff (known 0x8 bytes back) (1 instructions)
+  rev16 w2, w2
+  and w2, w2, #0xffff
+
+AND/UBFX that known bits make a no-op at offset: 0x34 <_main+0x34>: -> delete; w3 has no bits outside 0xff000000 (known 0x4 bytes back) (1 instructions)
+  rev w3, w3
+  and w3, w3, #0xff000000
+
+Optimization opportunities by type:
+       4  AND/UBFX that known bits make a no-op
+
+Optimization opportunities by function:
+       4  _main
+
+4 optimization opportunities in 20 instructions

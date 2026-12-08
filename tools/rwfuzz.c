@@ -863,6 +863,16 @@ static void plant_and(void)
     switch (how) {
     case 0:
         push(producer(r));
+        if (rr(3) == 0) {
+            // RBIT, REV16, REV32 or REV of it, which move its bits.
+            static const unsigned perm[][2] = {
+                { 0, 0 }, { 0, 1 }, { 0, 2 }, { 1, 0 }, { 1, 1 },
+                { 1, 2 }, { 1, 3 },
+            };
+            unsigned j = rr(7);
+            push(0x5AC00000u | perm[j][0] << 31 | perm[j][1] << 10
+                 | r << 5 | r);
+        }
         break;
     case 1:
         push(tst_w_low(r, lowmask_width(false)));
@@ -5829,13 +5839,13 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 129, 144, 50, 50, 175, 50, 50, 50, 50, 50, 138, 58,
+    50, 129, 144, 50, 50, 174, 50, 50, 50, 50, 50, 138, 58,
     // mem 0..24
     52, 200, 200, 59, 51, 50, 200, 50, 75, 158, 67, 143,
     200, 91, 51, 51, 54, 74, 61, 200, 68, 146, 200, 200,
     50,
     // arith 0..45
-    200, 200, 126, 124, 200, 183, 152, 60, 78, 200, 200, 200,
+    200, 200, 127, 124, 200, 183, 152, 60, 78, 200, 200, 200,
     125, 200, 50, 200, 200, 136, 200, 200, 187, 200, 149, 50,
     144, 50, 89, 50, 54, 158, 52, 50, 126, 50, 68, 64,
     63, 50, 50, 56, 134, 50, 50, 200, 58, 84,

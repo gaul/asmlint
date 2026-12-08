@@ -16518,6 +16518,16 @@ static void kv_op_fact(const armlint_state *state, uint32_t op,
             }
         }
     } else if ((op & 0x5FE00000u) == 0x5AC00000u
+            && ((op >> 10) & 0x3Fu) <= 3u) {
+        // RBIT/REV16/REV32/REV move every bit, known or not, to where
+        // they move the value's: `ldrh w2, [x1] ; rev16 w2, w2` leaves
+        // the top half clear, so an `and w2, w2, #0xffff` after it
+        // changes nothing (GCC PR 122592).
+        unsigned opc = (op >> 10) & 0x3Fu;
+        kv_in_bits(state, rn, &a0, &a1);
+        out->k0 = kv_one_source(opc, a0, sf);
+        out->k1 = kv_one_source(opc, a1, sf);
+    } else if ((op & 0x5FE00000u) == 0x5AC00000u
             && ((op >> 10) & 0x3Fu) >= 4u && ((op >> 10) & 0x3Fu) <= 7u) {
         // CLZ/CLS/CTZ/CNT count at most 64.
         out->k0 = ~(uint64_t)0x7F;

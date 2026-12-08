@@ -11149,6 +11149,39 @@ static void test_const_fold(void)
     }
 }
 
+// Known bits through RBIT/REV16/REV32/REV, which move them with the
+// value's bits (GCC PR 122592: ldrh ; rev16 ; and #0xffff).
+static void test_known_bits_rev(void)
+{
+    static const char N[] = "AND/UBFX that known bits make a no-op";
+    const uint32_t ldrh = 0x794000AAu, ldr_w = 0xB94000AAu;
+    const uint32_t ret = 0xD65F03C0u;
+    const struct {
+        uint32_t words[4];
+        int expect;
+    } cases[] = {
+        // ldrh w10, [x5] ; rev16 w10, w10 ; and w10, w10, #0xffff
+        {{ldrh, 0x5AC0054Au, 0x12003D4Au, ret}, 1},
+        // ... ; uxth w10, w10
+        {{ldrh, 0x5AC0054Au, 0x53003D4Au, ret}, 1},
+        // ldr w10 loads all 32 bits: the mask clears some
+        {{ldr_w, 0x5AC0054Au, 0x12003D4Au, ret}, 0},
+        // rbit w10, w10 ; and w10, w10, #0xffff0000
+        {{ldrh, 0x5AC0014Au, 0x12103D4Au, ret}, 1},
+        {{ldr_w, 0x5AC0014Au, 0x12103D4Au, ret}, 0},
+        // rev w10, w10 ; and w10, w10, #0xffff0000
+        {{ldrh, 0x5AC0094Au, 0x12103D4Au, ret}, 1},
+        // rev x10, x10 ; and x10, x10, #0xffff000000000000
+        {{ldrh, 0xDAC00D4Au, 0x92503D4Au, ret}, 1},
+        // ldrb w10, [x5] ; rev32 x10, x10 ; and x10, x10, #0xff000000
+        {{0x394000AAu, 0xDAC0094Au, 0x92681D4Au, ret}, 1},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        check_word_case("known bits rev", i, N, cases[i].words, 4,
+                        cases[i].expect, NULL);
+    }
+}
+
 // check_and_known_noop over instruction words with the buffer set.
 // The known bits of a sum or a difference whose operands are not
 // exact, seen through the checks that read them.
@@ -25906,6 +25939,7 @@ int main(void)
     test_const_fold();
     test_and_known_noop();
     test_known_bits_add();
+    test_known_bits_rev();
     test_mov_zero_to_xzr();
     test_mov_ccmp_imm_fold();
     test_mov_csel_fold();
