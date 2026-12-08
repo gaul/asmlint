@@ -1,0 +1,19 @@
+compare with 0 or -1 + CSEL/CSINV clamp foldable to a logical op of the sign at offset: 0x0 <_main>: -> bic w0, w20, w20, asr #31 (2 instructions)
+  cmp w20, #0
+  csel w0, w20, wzr, ge
+
+compare with 0 or -1 + CSEL/CSINV clamp foldable to a logical op of the sign at offset: 0xc <_main+0xc>: -> and x2, x3, x3, asr #63 (2 instructions)
+  cmp x3, #0
+  csel x2, xzr, x3, gt
+
+compare with 0 or -1 + CSEL/CSINV clamp foldable to a logical op of the sign at offset: 0x18 <_main+0x18>: -> orr w4, w5, w5, asr #31 (2 instructions)
+  cmn w5, #1
+  csinv w4, w5, wzr, ge
+
+Optimization opportunities by type:
+       3  compare with 0 or -1 + CSEL/CSINV clamp foldable to a logical op of the sign
+
+Optimization opportunities by function:
+       3  _main
+
+3 optimization opportunities in 17 instructions

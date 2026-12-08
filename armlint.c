@@ -261,6 +261,19 @@ struct armlint_state {
     unsigned pending_smi_window;
     armlint_finding pending_smi_finding;
 
+    // check_sign_clamp: CMP #0 / CMN #1 / TST of a register pending the
+    // select right after it (scl_*), then the finding pending NZCV's
+    // death (pending_scl_*).
+    bool scl_active;
+    bool scl_cmn;
+    bool scl_is64;
+    unsigned scl_rn;
+    size_t scl_offset;
+    char scl_disasm[ARMLINT_FINDING_LINE_LEN];
+    bool pending_scl_active;
+    unsigned pending_scl_window;
+    armlint_finding pending_scl_finding;
+
     bool pending_bts_active;
     bool pending_bts_flags_done;
     bool pending_bts_d_done;
@@ -3025,6 +3038,8 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     state->pending_sam_active = false;
     state->smi_active = false;
     state->pending_smi_active = false;
+    state->scl_active = false;
+    state->pending_scl_active = false;
     state->shf_active = false;
     state->bsx_active = false;
     state->lra_active = false;
@@ -8644,6 +8659,137 @@ bool check_cmp_cset_sign(armlint_state *state, const cs_insn *insn,
         }
     }
 
+    return false;
+}
+
+// === compare with 0 or -1 + CSEL/CSINV clamp -> one logical op ===
+//
+// max(x, 0), min(x, 0), max(x, -1) and min(x, -1) are a logical op of x
+// and its sign mask, x ASR (width - 1), which is 0 for x >= 0 and all
+// ones for x < 0:
+//   cmp x1, #0 ; csel x0, x1, xzr, gt    -> bic x0, x1, x1, asr #63
+//   cmp w1, #0 ; csel w0, w1, wzr, lt    -> and w0, w1, w1, asr #31
+//   cmn w1, #1 ; csinv w0, w1, wzr, ge   -> orr w0, w1, w1, asr #31
+//   cmp x1, #0 ; csinv x0, x1, xzr, lt   -> orn x0, x1, x1, asr #63
+
+bool armlint_advance_pending_scl(armlint_state *state, const cs_insn *insn,
+                                 size_t offset, armlint_finding *out)
+{
+    (void)offset;
+    if (insn->size != 4) {
+        state->pending_scl_active = false;
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+    return advance_one_pending(op, &state->pending_scl_active,
+                               &state->pending_scl_window,
+                               &state->pending_scl_finding, out);
+}
+
+// The logical op a clamp is, for the select's condition c as it picks
+// x (the other arm zero, or all ones for CSINV) after the compare: one
+// of "bic", "and", "orr", "orn", or NULL. After CMP x, #0 or TST x, x
+// the signed conditions read x's sign (V = 0), and MI/PL are LT/GE;
+// after CMN x, #1 they compare x with -1, and MI/PL test x + 1's sign,
+// which INT_MAX + 1 gets wrong.
+static const char *scl_op(bool cmn, bool csinv, unsigned c)
+{
+    if (!cmn && !csinv) {
+        if (c == 12u || c == 10u || c == 5u) {      // GT, GE, PL
+            return "bic";                           // max(x, 0)
+        }
+        if (c == 11u || c == 13u || c == 4u) {      // LT, LE, MI
+            return "and";                           // min(x, 0)
+        }
+    } else if (!cmn) {
+        if (c == 10u || c == 5u) {                  // GE, PL
+            return "orr";                           // max(x, -1)
+        }
+        if (c == 11u || c == 4u) {                  // LT, MI
+            return "orn";                           // min(x, -1)
+        }
+    } else if (csinv) {
+        if (c == 10u || c == 12u) {                 // GE, GT
+            return "orr";
+        }
+        if (c == 11u || c == 13u) {                 // LT, LE
+            return "orn";
+        }
+    }
+    return NULL;
+}
+
+bool check_sign_clamp(armlint_state *state, const cs_insn *insn,
+                      size_t offset, armlint_finding *out)
+{
+    if (insn->size != 4) {
+        state->scl_active = false;
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+
+    // (1) Close: the select right after the compare, at its width, of
+    //     the compared register and ZR. CSEL's arms may come either
+    //     way round (the inverted condition picks x); CSINV's x must
+    //     be the first, its ZR the inverted -1.
+    if (state->scl_active) {
+        state->scl_active = false;
+        bool sel = (op & 0x7FE00C00u) == 0x1A800000u;
+        bool inv = (op & 0x7FE00C00u) == 0x5A800000u;
+        unsigned rd = op & 0x1Fu, a = (op >> 5) & 0x1Fu;
+        unsigned b = (op >> 16) & 0x1Fu, cond = (op >> 12) & 0xFu;
+        unsigned x = state->scl_rn;
+        if ((sel || inv) && (((op >> 31) & 1u) != 0) == state->scl_is64
+                && rd != 31u) {
+            const char *lop = NULL;
+            if (a == x && b == 31u) {
+                lop = scl_op(state->scl_cmn, inv, cond);
+            } else if (sel && a == 31u && b == x) {
+                lop = scl_op(state->scl_cmn, false, cond ^ 1u);
+            }
+            if (lop != NULL) {
+                char w = state->scl_is64 ? 'x' : 'w';
+                out->name = "compare with 0 or -1 + CSEL/CSINV clamp "
+                            "foldable to a logical op of the sign";
+                out->start_offset = state->scl_offset;
+                out->insn_count = 2;
+                clear_finding_strings(out);
+                snprintf(out->detail, sizeof(out->detail),
+                    "-> %s %c%u, %c%u, %c%u, asr #%u", lop, w, rd, w, x,
+                    w, x, state->scl_is64 ? 63u : 31u);
+                finding_rewrite_tail(out);
+                snprintf(out->lines[0], sizeof(out->lines[0]), "%s",
+                    state->scl_disasm);
+                snprintf(out->lines[1], sizeof(out->lines[1]), "%s %s",
+                    insn->mnemonic, insn->op_str);
+                // The compare goes and the logical op sets no flags:
+                // NZCV must die unread.
+                state->pending_scl_finding = *out;
+                state->pending_scl_active = true;
+                state->pending_scl_window = LIVENESS_WINDOW;
+            }
+        }
+    }
+
+    // (2) Open: CMP Rn, #0 (either shift encoding of zero), CMN Rn, #1
+    //     or TST Rn, Rn. Rn = 31 is SP for the immediate forms and ZR
+    //     for TST, neither of them a clamp.
+    unsigned rn = (op >> 5) & 0x1Fu;
+    bool cmp0 = (op & 0x7F80001Fu) == 0x7100001Fu
+        && ((op >> 10) & 0xFFFu) == 0 && ((op >> 22) & 0x3u) < 2u;
+    bool cmn1 = (op & 0x7FC0001Fu) == 0x3100001Fu
+        && ((op >> 10) & 0xFFFu) == 1u;
+    bool tst = (op & 0x7FE0FC1Fu) == 0x6A00001Fu
+        && ((op >> 16) & 0x1Fu) == rn;
+    if ((cmp0 || cmn1 || tst) && rn != 31u) {
+        state->scl_active = true;
+        state->scl_cmn = cmn1;
+        state->scl_is64 = ((op >> 31) & 1u) != 0;
+        state->scl_rn = rn;
+        state->scl_offset = offset;
+        snprintf(state->scl_disasm, sizeof(state->scl_disasm), "%s %s",
+            insn->mnemonic, insn->op_str);
+    }
     return false;
 }
 
@@ -29460,6 +29606,7 @@ const armlint_check_fn armlint_check_registry[] = {
     armlint_advance_pending_zs,
     armlint_advance_pending_cssc,
     armlint_advance_pending_sgn,
+    armlint_advance_pending_scl,
     armlint_advance_pending_cbr,
     armlint_advance_pending_ccc,
     armlint_advance_pending_cwc,
@@ -29530,6 +29677,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_neg_cbz,
     check_cset_fold,
     check_cmp_cset_sign,
+    check_sign_clamp,
     check_cmpbr_fold,
     check_ccmp_chain,
     check_bcond_cmp_bcond,

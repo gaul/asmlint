@@ -77,6 +77,10 @@ CMP + CSEL foldable to MAX/MIN (CSSC) at offset: 0x60 <_main+0x60>: -> smax x0, 
   cmp x1, #0
   csel x0, x1, xzr, gt
 
+compare with 0 or -1 + CSEL/CSINV clamp foldable to a logical op of the sign at offset: 0x60 <_main+0x60>: -> bic x0, x1, x1, asr #63 (2 instructions)
+  cmp x1, #0
+  csel x0, x1, xzr, gt
+
 compare whose flags are overwritten unread at offset: 0x68 <_main+0x68>: -> delete; NZCV overwritten unread by cmp w1, #0xa (1 instructions)
   cmp x9, #0
 
@@ -104,8 +108,9 @@ Optimization opportunities by type:
        1  NEON popcount foldable to CNT (CSSC)
        1  RBIT + CLZ foldable to CTZ (CSSC)
        1  branch to the next instruction is a no-op
+       1  compare with 0 or -1 + CSEL/CSINV clamp foldable to a logical op of the sign
 
 Optimization opportunities by function:
-      24  _main
+      25  _main
 
-24 optimization opportunities in 38 instructions
+25 optimization opportunities in 38 instructions

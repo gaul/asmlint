@@ -622,6 +622,21 @@ bool check_cset_fold(armlint_state *state, const cs_insn *insn,
 bool check_cmp_cset_sign(armlint_state *state, const cs_insn *insn,
                          size_t offset, armlint_finding *out);
 
+// Detect CMP Rn, #0, TST Rn, Rn or CMN Rn, #1 directly followed by a
+// CSEL of Rn and ZR or a CSINV Rd, Rn, ZR at the same width whose
+// condition makes it a clamp at 0 or -1 -- max(x, 0), min(x, 0),
+// max(x, -1), min(x, -1) -- one BIC, AND, ORR or ORN of x and its sign
+// mask (GCC PR 125640):
+//   cmp x1, #0 ; csel x0, x1, xzr, gt   -> bic x0, x1, x1, asr #63
+//   cmn w1, #1 ; csinv w0, w1, wzr, ge  -> orr w0, w1, w1, asr #31
+// The compare goes, so the finding waits for NZCV to die unread
+// (armlint_advance_pending_scl). Reported as "compare with 0 or -1 +
+// CSEL/CSINV clamp foldable to a logical op of the sign".
+bool check_sign_clamp(armlint_state *state, const cs_insn *insn,
+                      size_t offset, armlint_finding *out);
+bool armlint_advance_pending_scl(armlint_state *state, const cs_insn *insn,
+                                 size_t offset, armlint_finding *out);
+
 // Detect the split pointer-authentication epilogue: AUTIASP or
 // AUTIBSP immediately followed by a plain RET. The Armv8.3 combined
 // forms do both steps in one instruction -- same key (IA/IB), same

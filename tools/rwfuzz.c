@@ -2268,8 +2268,8 @@ static void push_chain(char w, unsigned r, uint64_t v)
     }
 }
 
-// arith's shapes: cases 0..30, its default (31), and 32..45.
-#define ARITH_SHAPES 46u
+// arith's shapes: cases 0..30, its default (31), and 32..46.
+#define ARITH_SHAPES 47u
 
 static void plant_arith_at(unsigned shape)
 {
@@ -3459,6 +3459,51 @@ static void plant_arith_at(unsigned shape)
         mostly_kill(dst);
         if (dst != a) {
             mostly_kill(a);
+        }
+        break;
+    }
+    case 46: {
+        // A compare with 0 or -1 and a select of the compared register
+        // and ZR -- CSEL either way round or CSINV, any condition -- the
+        // clamp fold's; now and then a compare with 1, a select of
+        // another register or at the other width, the flags read
+        // after, or the register an edge value: 0, -1, or the signed
+        // extremes, where CMN #1's MI and PL part from LT and GE.
+        if (rr(4) == 0) {
+            static const uint64_t edge[] = { 0, ~0ull, 0x7FFFFFFFull,
+                                             0x80000000ull,
+                                             0x7FFFFFFFFFFFFFFFull,
+                                             0x8000000000000000ull };
+            unsigned e = rr(x ? 6 : 4);
+            push_chain(w, a, edge[e] & (x ? ~0ull : 0xFFFFFFFFull));
+        }
+        unsigned how = rr(8);
+        if (how < 3) {
+            push_text("cmp %c%u, #0", w, a);
+        } else if (how < 5) {
+            push_text("tst %c%u, %c%u", w, a, w, a);
+        } else if (how < 7) {
+            push_text("cmn %c%u, #1", w, a);
+        } else {
+            push_text("cmp %c%u, #1", w, a);
+        }
+        unsigned src = rr(10) == 0 ? b : a;
+        unsigned dst = rr(2) == 0 ? a : c;
+        unsigned k = rr(3);
+        char sw = rr(10) == 0 ? (x ? 'w' : 'x') : w;
+        // Mostly the signed conditions a clamp is made of.
+        static const unsigned sgn[] = { 4, 5, 10, 11, 12, 13 };
+        cc = cond_text[rr(4) == 0 ? rr(14) : sgn[rr(6)]];
+        if (k == 0) {
+            push_text("csel %c%u, %c%u, %czr, %s", sw, dst, sw, src, sw, cc);
+        } else if (k == 1) {
+            push_text("csel %c%u, %czr, %c%u, %s", sw, dst, sw, sw, src, cc);
+        } else {
+            push_text("csinv %c%u, %c%u, %czr, %s", sw, dst, sw, src, sw,
+                      cc);
+        }
+        if (rr(6) == 0) {
+            push_branch(2, 0, rr(14), 0);
         }
         break;
     }
@@ -5889,23 +5934,23 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    57, 115, 124, 64, 56, 156, 57, 56, 57, 74, 57, 118, 66,
+    50, 131, 139, 50, 50, 176, 50, 50, 50, 50, 50, 131, 59,
     // mem 0..25
-    68, 198, 200, 73, 64, 64, 200, 59, 73, 137, 69, 123,
-    200, 82, 62, 62, 64, 72, 68, 200, 69, 200, 200, 200,
-    57, 68,
-    // arith 0..45
-    200, 200, 110, 113, 200, 163, 135, 66, 74, 200, 200, 200,
-    110, 200, 57, 200, 200, 121, 195, 165, 162, 185, 120, 56,
-    104, 62, 81, 56, 64, 142, 63, 61, 112, 58, 70, 68,
-    67, 59, 59, 64, 122, 56, 56, 200, 65, 80,
+    56, 200, 200, 61, 50, 50, 200, 50, 73, 155, 67, 142,
+    200, 90, 51, 51, 55, 75, 62, 200, 67, 146, 200, 200,
+    50, 65,
+    // arith 0..46
+    200, 200, 124, 124, 200, 183, 154, 59, 75, 200, 200, 200,
+    125, 200, 50, 200, 200, 138, 200, 200, 184, 200, 147, 50,
+    139, 50, 85, 50, 54, 164, 52, 50, 129, 50, 69, 64,
+    64, 50, 50, 56, 136, 50, 50, 200, 57, 86, 138,
     // fp 0..17
-    74, 83, 62, 72, 59, 64, 117, 76, 58, 58, 65, 86,
-    60, 67, 61, 93, 71, 71,
+    76, 93, 51, 58, 50, 56, 135, 79, 50, 50, 59, 109,
+    50, 61, 50, 107, 71, 78,
     // lse 0..2
-    56, 56, 56,
+    50, 50, 50,
     // frame 0..5
-    57, 58, 58, 65, 56, 56,
+    50, 50, 50, 59, 50, 50,
 };
 
 // The weights all draws its shapes by, as running totals: shape_weights,

@@ -5987,6 +5987,43 @@ static void ands_imm_raw(uint8_t out[4], int is64, unsigned rd, unsigned rn,
     write_le32(out, op);
 }
 
+static void test_sign_clamp(void)
+{
+    static const char kName[] =
+        "compare with 0 or -1 + CSEL/CSINV clamp foldable to a logical op "
+        "of the sign";
+    const uint32_t ret = 0xD65F03C0u;
+    const uint32_t cmp_x1 = 0xF100003Fu, cmp_w1 = 0x7100003Fu;
+    const uint32_t cmn_w1 = 0x3100043Fu;
+    const struct {
+        uint32_t words[4];
+        size_t n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // 0-3: max(x, 0), min(x, 0), max(x, -1), min(x, -1).
+        {{cmp_x1, 0x9A9FC020u, ret}, 3, 1, "-> bic x0, x1, x1, asr #63"},
+        {{cmp_w1, 0x1A9FB020u, ret}, 3, 1, "-> and w0, w1, w1, asr #31"},
+        {{cmn_w1, 0x5A9FA020u, ret}, 3, 1, "-> orr w0, w1, w1, asr #31"},
+        {{cmp_x1, 0xDA9FB020u, ret}, 3, 1, "-> orn x0, x1, x1, asr #63"},
+        // 4: TST x, x, the arms the other way round.
+        {{0x6A01003Fu, 0x1A81D3E0u, ret}, 3, 1,
+         "-> bic w0, w1, w1, asr #31"},
+        // 5-6: x > 0 ? x : -1 is not a clamp; after CMN #1, PL tests
+        // the sign of x + 1.
+        {{cmp_w1, 0x5A9FC020u, ret}, 3, 0, NULL},
+        {{cmn_w1, 0x5A9F5020u, ret}, 3, 0, NULL},
+        // 7: the flags read after.
+        {{cmp_w1, 0x1A9FC020u, 0x54000040u, ret}, 4, 0, NULL},
+        // 8: an X compare, a W select.
+        {{cmp_x1, 0x1A9FC020u, ret}, 3, 0, NULL},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        check_word_case("sign clamp", i, kName, cases[i].words, cases[i].n,
+                        cases[i].expect, cases[i].detail);
+    }
+}
+
 static void test_shift_mask_index(void)
 {
     static const char kName[] =
@@ -25933,6 +25970,7 @@ int main(void)
     test_wshift_sxtw_fold();
     test_shift_amount_neg();
     test_shift_mask_index();
+    test_sign_clamp();
     test_redundant_cmp_after_s_variant();
     test_zero_cmp_to_s_variant();
     test_sub_cmp_fold();

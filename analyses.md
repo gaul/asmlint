@@ -2245,6 +2245,36 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   older compilers and hand-written assembly still carry the
   two-instruction shape.
 
+## compare with 0 or -1 + CSEL/CSINV clamp foldable to a logical op of the sign
+
+* A register clamped at 0 or -1 by a compare and a select of it and ZR
+  is one logical op of the register and its sign mask, `x ASR #(width -
+  1)`, which is 0 for `x >= 0` and all ones below:
+  * `cmp w20, #0 ; csel w0, w20, wzr, ge` (max(x, 0)) -> `bic w0, w20,
+    w20, asr #31`
+  * `cmp x3, #0 ; csel x2, xzr, x3, gt` (min(x, 0)) -> `and x2, x3, x3,
+    asr #63`
+  * `cmn w5, #1 ; csinv w4, w5, wzr, ge` (max(x, -1)) -> `orr w4, w5,
+    w5, asr #31`
+  * `cmp x1, #0 ; csinv x0, x1, xzr, lt` (min(x, -1)) -> `orn x0, x1,
+    x1, asr #63`
+* GCC asks for the ORR in PR 125640. GCC 14 emits the BIC shape most:
+  max(x, 0) is a CMP and a CSEL there.
+* The compare is `CMP Rn, #0`, `TST Rn, Rn` or `CMN Rn, #1`, directly
+  followed by a `CSEL` of `Rn` and ZR (either way round: the inverted
+  condition picks `Rn`) or a `CSINV Rd, Rn, ZR` at the same width.
+  After `CMP #0` or `TST` the signed conditions read the sign (`V = 0`),
+  and `MI`/`PL` are `LT`/`GE`. After `CMN #1` the signed conditions
+  compare with -1, but `MI`/`PL` test the sign of `x + 1`, which
+  `INT_MAX + 1` gets wrong, so they stay out. `x > 0 ? x : -1` is not a
+  clamp (`x = 0` gives -1) and stays out too.
+* The compare goes and the logical op sets no flags, so the finding
+  waits for NZCV to die unread. Under `-m cssc` the same pair is also
+  `smax`/`smin` with an immediate, and both findings are reported.
+* Corpus, 2026-12-08: Debian 13 on the Pi 5 1,318 (`-m aapcs64` the
+  same), Xvnc 304 and the two VNC servers 204 and 124 of them;
+  librustc_driver 3; Firefox XUL 1. No other count changed.
+
 ## MUL by constant foldable to shift/add
 
 * `mov xc, #(1<<N) ; mul xd, xa, xc` instead of `lsl xd, xa, #N`
