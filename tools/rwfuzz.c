@@ -1815,10 +1815,38 @@ static void plant_mem_shape(unsigned shape)
         bool cx = rr(2) == 0;
         unsigned j = rr(4);
         unsigned off = 8u * rr(16);
+        unsigned how = rr(8);
+        // An STP's base, set up before the copy: now and then the
+        // copy's source, which writeback must refuse to store.
+        unsigned base = rr(4) == 0 ? i : b;
+        if (how >= 2 && how < 4) {
+            push_base(base);
+        }
         push_text("mov %c%u, %c%u", cx ? 'x' : 'w', t, cx ? 'x' : 'w', i);
-        if (rr(4) == 0) {
+        if (how < 2) {
             push_text("stur %c%u, [x28, #%d]", j == 3 ? 'x' : 'w', t,
                       (int)rr(120) + 1);
+        } else if (how < 4) {
+            // An STP of the copy in either slot or both, at an offset
+            // or with writeback.
+            char pw = j == 3 ? 'x' : 'w';
+            unsigned o = reg_outside(1u << t | 1u << i | 1u << b);
+            unsigned r1 = rr(3) == 1 ? o : t;
+            unsigned r2 = r1 == o || rr(2) == 0 ? t : o;
+            switch (rr(3)) {
+            case 0:
+                push_text("stp %c%u, %c%u, [x%u, #%u]", pw, r1, pw, r2,
+                          base, off);
+                break;
+            case 1:
+                push_text("stp %c%u, %c%u, [x%u, #%u]!", pw, r1, pw, r2,
+                          base, off);
+                break;
+            default:
+                push_text("stp %c%u, %c%u, [x%u], #%u", pw, r1, pw, r2,
+                          base, off);
+                break;
+            }
         } else {
             push_text("%s%u, [x28, #%u]", st[j], t, off);
         }
@@ -5767,23 +5795,23 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 130, 148, 50, 50, 184, 50, 50, 50, 50, 50, 143, 58,
+    50, 128, 146, 50, 50, 184, 50, 50, 50, 50, 50, 139, 58,
     // mem 0..24
-    51, 200, 200, 71, 51, 50, 200, 50, 74, 161, 68, 140,
-    200, 92, 51, 51, 55, 73, 62, 200, 68, 59, 200, 200,
+    50, 200, 200, 68, 51, 50, 200, 50, 73, 159, 67, 139,
+    200, 90, 50, 50, 54, 72, 61, 200, 67, 140, 200, 200,
     50,
     // arith 0..44
-    200, 200, 125, 126, 200, 185, 154, 60, 73, 200, 200, 200,
-    126, 200, 50, 200, 200, 138, 200, 200, 189, 200, 150, 50,
-    139, 50, 96, 50, 55, 162, 52, 50, 128, 50, 68, 63,
-    65, 50, 50, 56, 137, 50, 50, 200, 59,
+    200, 200, 123, 124, 200, 183, 152, 59, 72, 200, 200, 200,
+    124, 200, 50, 200, 200, 136, 200, 200, 188, 200, 147, 50,
+    135, 50, 93, 50, 54, 159, 52, 50, 127, 50, 67, 62,
+    64, 50, 50, 56, 136, 50, 50, 200, 58,
     // fp 0..17
-    79, 93, 51, 55, 50, 56, 140, 79, 50, 50, 59, 112,
-    50, 63, 50, 107, 72, 76,
+    78, 92, 51, 54, 50, 55, 138, 77, 50, 50, 58, 110,
+    50, 62, 50, 105, 71, 74,
     // lse 0..2
     50, 50, 50,
     // frame 0..5
-    50, 50, 50, 59, 50, 50,
+    50, 50, 50, 58, 50, 50,
 };
 
 // The weights all draws its shapes by, as running totals: shape_weights,

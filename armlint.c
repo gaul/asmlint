@@ -3403,6 +3403,26 @@ static void mem_access_format_rt(const mem_access *a, char *buf,
     }
 }
 
+// A pair's address as written: [Rn, #off], [Rn, #off]! or [Rn], #off.
+static void mem_access_format_pair_addr(const mem_access *a, char *buf,
+                                        size_t bufsz)
+{
+    char base[8];
+    format_base_reg(base, sizeof(base), a->rn);
+    const char *sign = a->byte_off < 0 ? "-" : "";
+    unsigned mag = (unsigned)(a->byte_off < 0 ? -a->byte_off
+                                              : a->byte_off);
+    if (a->mode == MEM_PRE) {
+        snprintf(buf, bufsz, "[%s, #%s0x%x]!", base, sign, mag);
+    } else if (a->mode == MEM_POST) {
+        snprintf(buf, bufsz, "[%s], #%s0x%x", base, sign, mag);
+    } else if (mag == 0) {
+        snprintf(buf, bufsz, "[%s]", base);
+    } else {
+        snprintf(buf, bufsz, "[%s, #%s0x%x]", base, sign, mag);
+    }
+}
+
 static bool decode_mem_access(uint32_t op, mem_access *a)
 {
     unsigned opc = (op >> 22) & 0x3u;
@@ -22367,20 +22387,8 @@ bool check_mov_zero_to_xzr(armlint_state *state, const cs_insn *insn,
                 && !ma.is_fp && ma.mode != MEM_REG
                 && (ma.rt == state->mov_rd || ma.rt2 == state->mov_rd)
                 && ma.rn != state->mov_rd) {
-            char base_buf[8], addr_buf[32];
-            format_base_reg(base_buf, sizeof(base_buf), ma.rn);
-            int32_t off = ma.byte_off;
-            const char *sign = off < 0 ? "-" : "";
-            unsigned mag = (unsigned)(off < 0 ? -off : off);
-            if (ma.mode == MEM_PRE) {
-                snprintf(addr_buf, sizeof(addr_buf), "[%s, #%s0x%x]!",
-                    base_buf, sign, mag);
-            } else if (ma.mode == MEM_POST) {
-                snprintf(addr_buf, sizeof(addr_buf), "[%s], #%s0x%x",
-                    base_buf, sign, mag);
-            } else {
-                format_addr(addr_buf, sizeof(addr_buf), base_buf, off);
-            }
+            char addr_buf[32];
+            mem_access_format_pair_addr(&ma, addr_buf, sizeof(addr_buf));
             char t1[8], t2[8], n1[8], n2[8];
             format_reg(t1, sizeof(t1), ma.rt_wx, ma.rt);
             format_reg(t2, sizeof(t2), ma.rt_wx, ma.rt2);
@@ -28462,6 +28470,37 @@ bool check_copy_use_fold(armlint_state *state, const cs_insn *insn,
             snprintf(out->detail, sizeof(out->detail), "-> %s %c%u%s",
                 insn->mnemonic, ((op >> 30) & 0x3u) == 3u ? 'x' : 'w',
                 state->cpy_rs, comma);
+            finding_rewrite_tail(out);
+            snprintf(out->lines[0], sizeof(out->lines[0]), "%s",
+                state->cpy_disasm);
+            snprintf(out->lines[1], sizeof(out->lines[1]), "%s %s",
+                insn->mnemonic, insn->op_str);
+            return defer_dead_mov(state, out, t);
+        }
+        // An integer STP of the copy, in either data slot or both, at
+        // a signed offset or with writeback, not through the copy: it
+        // can store the source. A W copy feeds only a W pair, as for
+        // STR. Under writeback the source must not be the base: a data
+        // register equal to it is UNPREDICTABLE there.
+        mem_access ma = { 0 };
+        if (decode_mem_access(op, &ma) && ma.is_pair && ma.is_store
+                && !ma.is_fp && ma.mode != MEM_REG
+                && (ma.rt == t || ma.rt2 == t) && ma.rn != t
+                && (ma.mode == MEM_OFFSET || ma.rn != state->cpy_rs)
+                && (state->cpy_is_64bit || ma.rt_wx == 'w')) {
+            char addr[32], t1[8], t2[8];
+            mem_access_format_pair_addr(&ma, addr, sizeof(addr));
+            format_reg(t1, sizeof(t1), ma.rt_wx,
+                ma.rt == t ? state->cpy_rs : ma.rt);
+            format_reg(t2, sizeof(t2), ma.rt_wx,
+                ma.rt2 == t ? state->cpy_rs : ma.rt2);
+            out->name = "register copy + STP foldable to a store of the "
+                        "source";
+            out->start_offset = state->cpy_offset;
+            out->insn_count = 2;
+            clear_finding_strings(out);
+            snprintf(out->detail, sizeof(out->detail), "-> stp %s, %s, %s",
+                t1, t2, addr);
             finding_rewrite_tail(out);
             snprintf(out->lines[0], sizeof(out->lines[0]), "%s",
                 state->cpy_disasm);

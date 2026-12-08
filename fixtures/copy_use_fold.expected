@@ -78,13 +78,35 @@ register write overwritten unread at offset: 0x94 <_main+0x94>: -> delete; x9 is
   mov x9, #0xf
   mov w9, w0
 
+register copy + STP foldable to a store of the source at offset: 0xa4 <_main+0xa4>: -> stp x2, x5, [x0] (2 instructions)
+  mov x4, x2
+  stp x4, x5, [x0]
+
+register already holds the recomputed value at offset: 0xb0 <_main+0xb0>: -> delete; w9 already holds this value (set 0x18 bytes back) (1 instructions)
+  mov w9, w0
+  mov w9, w0
+
+register copy + STP foldable to a store of the source at offset: 0xb0 <_main+0xb0>: -> stp w0, w0, [x1, #-0x8]! (2 instructions)
+  mov w9, w0
+  stp w9, w9, [x1, #-8]!
+
+register write overwritten unread at offset: 0xb8 <_main+0xb8>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #0x11
+  mov w9, w0
+
+register write overwritten unread at offset: 0xc4 <_main+0xc4>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #0x12
+  mov x9, x1
+
 Optimization opportunities by type:
-      14  register write overwritten unread
+      16  register write overwritten unread
        3  register copy + CBZ/TBZ foldable to a branch on the source
+       2  register copy + STP foldable to a store of the source
        2  register copy + STR foldable to a store of the source
        1  conditional branch that is always taken
+       1  register already holds the recomputed value
 
 Optimization opportunities by function:
-      20  _main
+      25  _main
 
-20 optimization opportunities in 42 instructions
+25 optimization opportunities in 54 instructions

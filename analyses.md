@@ -6773,6 +6773,17 @@ there, so they would want the pool bit alone.
   feeds only stores of 32 bits or fewer: an `X` store of it writes
   the zeros the copy put in the top half. The copy must be dead
   afterwards, by the forward scan.
+* An integer `STP` of the copy folds too, reported as "register copy
+  + STP foldable to a store of the source": `mov x4, x2 ; stp x4, x5,
+  [x0]` -> `stp x2, x5, [x0]` (GCC PR 115984). Either data slot or
+  both, at a signed offset or with writeback, the copy not the base,
+  and a `W` copy only into a `W` pair. Under writeback the source must
+  not be the base either: a data register equal to the base is
+  UNPREDICTABLE there (`mov x9, x1 ; stp x9, x3, [x1, #16]!` stays).
+  Corpus, 2026-12-08: Debian 13 on the Pi 5 279 (296 with `-m
+  aapcs64`), librustc_driver 1 (16), Firefox XUL 0; verified by
+  `test_copy_store_fold` and rwfuzz's mem shape 21, which now stores
+  the copy with an `STP` one time in four.
 * The pair itself is far commoner than its findings -- SpiderMonkey's
   wasm code has 148,060 -- because a baseline compiler stores a value
   to its frame slot and keeps using the register, so the copy almost

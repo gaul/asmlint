@@ -70,4 +70,21 @@ _main:
     str     w9, [sp, #108]
     add     x2, x2, x9
 
+    // 6) An STP of the copy (GCC PR 115984), and one of a W copy in
+    //    both slots with writeback.
+    mov     x4, x2
+    stp     x4, x5, [x0]            // -> stp x2, x5, [x0]
+    mov     x4, #16
+    mov     w9, w0
+    stp     w9, w9, [x1, #-8]!      // -> stp w0, w0, [x1, #-8]!
+    mov     x9, #17
+
+    // N7) An X pair of a W copy; writeback through the source.
+    mov     w9, w0
+    stp     x9, x3, [sp, #16]
+    mov     x9, #18
+    mov     x9, x1
+    stp     x9, x3, [x1, #16]!
+    mov     x9, #19
+
     ret

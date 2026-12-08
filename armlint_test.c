@@ -16421,6 +16421,8 @@ static void test_copy_store_fold(void)
 {
     static const char *const C =
         "register copy + STR foldable to a store of the source";
+    static const char *const P =
+        "register copy + STP foldable to a store of the source";
     const struct {
         const char *name;
         uint32_t words[4];
@@ -16459,8 +16461,32 @@ static void test_copy_store_fold(void)
         // mov x9, x0 ; str x9, [x1], #8 ; mov x9, #0xd1ed: a writeback
         // store
         { C, { 0xAA0003E9u, 0xF8008429u, 0xD29A3DA9u }, 3, 0, NULL },
-        // mov x9, x0 ; stp x9, x2, [x1] ; mov x9, #0xd1ed: a pair
+        // mov x9, x0 ; stp x9, x2, [x1] ; mov x9, #0xd1ed: a pair is
+        // the STP fold's
         { C, { 0xAA0003E9u, 0xA9000829u, 0xD29A3DA9u }, 3, 0, NULL },
+        { P, { 0xAA0003E9u, 0xA9000829u, 0xD29A3DA9u }, 3, 1,
+          "-> stp x0, x2, [x1]" },
+        // mov x14, x0 ; stp x14, xzr, [sp, #0x80] ; mov x14, #1
+        { P, { 0xAA0003EEu, 0xA9087FEEu, 0xD280002Eu }, 3, 1,
+          "-> stp x0, xzr, [sp, #0x80]" },
+        // mov w1, w0 ; stp w1, w1, [x2, #-8]! ; mov w1, #1: both slots,
+        // pre-indexed
+        { P, { 0x2A0003E1u, 0x29BF0441u, 0x52800021u }, 3, 1,
+          "-> stp w0, w0, [x2, #-0x8]!" },
+        // mov w1, w0 ; stp x1, x3, [x2] ; mov w1, #1: an X pair of a W
+        // copy
+        { P, { 0x2A0003E1u, 0xA9000C41u, 0x52800021u }, 3, 0, NULL },
+        // mov x1, x0 ; stp x3, x4, [x1] ; mov x1, #1: the copy is the
+        // base
+        { P, { 0xAA0003E1u, 0xA9001023u, 0xD2800021u }, 3, 0, NULL },
+        // mov x1, x2 ; stp x1, x3, [x2, #-16]! ; mov x1, #1: the source
+        // as data under writeback through it is UNPREDICTABLE; at an
+        // offset it is fine
+        { P, { 0xAA0203E1u, 0xA9BF0C41u, 0xD2800021u }, 3, 0, NULL },
+        { P, { 0xAA0203E1u, 0xA9010C41u, 0xD2800021u }, 3, 1,
+          "-> stp x2, x3, [x2, #0x10]" },
+        // mov x1, x0 ; stp x1, x3, [x2] ; add x5, x1, #1: read again
+        { P, { 0xAA0003E1u, 0xA9000C41u, 0x91000425u }, 3, 0, NULL },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         check_word_case("test_copy_store_fold", i, cases[i].name, cases[i].words, cases[i].n,
