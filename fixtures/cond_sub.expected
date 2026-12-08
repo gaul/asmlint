@@ -1,0 +1,17 @@
+CMP + CSEL of the subtrahend or zero + SUB foldable to SUBS + CSEL at offset: 0x0 <_main>: -> subs x1, x0, x1 ; csel x0, x1, x0, hs (3 instructions)
+  cmp x0, x1
+  csel x1, x1, xzr, hs
+  sub x0, x0, x1
+
+CMP + CSEL of the subtrahend or zero + SUB foldable to SUBS + CSEL at offset: 0x14 <_main+0x14>: -> subs x8, x9, x8 ; csel x8, x9, x8, lo (3 instructions)
+  cmp x9, x8
+  csel x8, xzr, x8, lo
+  sub x8, x9, x8
+
+Optimization opportunities by type:
+       2  CMP + CSEL of the subtrahend or zero + SUB foldable to SUBS + CSEL
+
+Optimization opportunities by function:
+       2  _main
+
+2 optimization opportunities in 15 instructions

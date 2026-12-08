@@ -637,6 +637,20 @@ bool check_sign_clamp(armlint_state *state, const cs_insn *insn,
 bool armlint_advance_pending_scl(armlint_state *state, const cs_insn *insn,
                                  size_t offset, armlint_finding *out);
 
+// Detect CMP Rx, Rm directly followed by a CSEL Rt of Rm and ZR (either
+// way round, any condition c) and a SUB Rd, Rx, Rt, all at one width:
+// x - (c ? m : 0) is c ? x - m : x, and SUBS computes x - m with the
+// very flags the CMP set, so the three are two (GCC PR 127538, a GCC 16
+// regression; LLVM emits it too):
+//   cmp x0, x1 ; csel x1, x1, xzr, hs ; sub x0, x0, x1
+//     -> subs x1, x0, x1 ; csel x0, x1, x0, hs
+// Rt holds the difference instead of the select, so it must not be the
+// minuend and must be dead after the SUB unless the SUB wrote it
+// (defer_dead_mov). Reported as "CMP + CSEL of the subtrahend or zero
+// + SUB foldable to SUBS + CSEL".
+bool check_cond_sub_fold(armlint_state *state, const cs_insn *insn,
+                         size_t offset, armlint_finding *out);
+
 // Detect the split pointer-authentication epilogue: AUTIASP or
 // AUTIBSP immediately followed by a plain RET. The Armv8.3 combined
 // forms do both steps in one instruction -- same key (IA/IB), same

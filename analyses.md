@@ -2275,6 +2275,27 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   same), Xvnc 304 and the two VNC servers 204 and 124 of them;
   librustc_driver 3; Firefox XUL 1. No other count changed.
 
+## CMP + CSEL of the subtrahend or zero + SUB foldable to SUBS + CSEL
+
+* A conditional subtract, `x - (c ? m : 0)` after `CMP x, m`, is
+  `c ? x - m : x`, and `SUBS` computes `x - m` along with the very
+  flags the `CMP` set, so a `CSEL` of the difference and `x` replaces
+  the select and the `SUB`:
+  * `cmp x0, x1 ; csel x1, x1, xzr, hs ; sub x0, x0, x1` -> `subs x1,
+    x0, x1 ; csel x0, x1, x0, hs`
+  * `cmp x9, x8 ; csel x8, xzr, x8, lo ; sub x8, x9, x8` -> `subs x8,
+    x9, x8 ; csel x8, x9, x8, lo`
+* GCC 16 regressed into the first shape (PR 127538), so GCC 14 has
+  little of it; LLVM emits the second, ZR first.
+* Any condition works, since the flags are the compare's either way.
+  The three are adjacent and at one width. The `CSEL`'s register `Rt`
+  takes the difference instead of the select, so it must not be the
+  minuend (the `SUBS` would overwrite it before the `CSEL` reads it)
+  and must be dead after the `SUB` unless the `SUB` wrote it.
+* Corpus, 2026-12-08 (`-m aapcs64` in parentheses): librustc_driver 136
+  (224); Firefox XUL 159 (200); Debian 13 on the Pi 5 78 (90), 60 in
+  `sq`. No other count changed.
+
 ## MUL by constant foldable to shift/add
 
 * `mov xc, #(1<<N) ; mul xd, xa, xc` instead of `lsl xd, xa, #N`

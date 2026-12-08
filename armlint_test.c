@@ -5987,6 +5987,41 @@ static void ands_imm_raw(uint8_t out[4], int is64, unsigned rd, unsigned rn,
     write_le32(out, op);
 }
 
+static void test_cond_sub_fold(void)
+{
+    static const char kName[] =
+        "CMP + CSEL of the subtrahend or zero + SUB foldable to SUBS + CSEL";
+    const uint32_t kill_x1 = 0xD2800001u, kill_x12 = 0xD280000Cu;
+    const struct {
+        uint32_t words[5];
+        size_t n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // 0: GCC PR 127538's conditional subtract.
+        {{0xEB01001Fu, 0x9A9F2021u, 0xCB010000u, kill_x1}, 4, 1,
+         "-> subs x1, x0, x1 ; csel x0, x1, x0, hs"},
+        // 1-2: LLVM's, ZR first: into the minuend, and into the select.
+        {{0xEB0C017Fu, 0x9A8C33ECu, 0xCB0C016Bu, kill_x12}, 4, 1,
+         "-> subs x12, x11, x12 ; csel x11, x11, x12, lo"},
+        {{0xEB08013Fu, 0x9A8833E8u, 0xCB080128u}, 3, 1,
+         "-> subs x8, x9, x8 ; csel x8, x9, x8, lo"},
+        // 3: any condition: LT.
+        {{0xEB04007Fu, 0x9A9FB085u, 0xCB050066u, 0xD2800005u}, 4, 1,
+         "-> subs x5, x3, x4 ; csel x6, x5, x3, lt"},
+        // 4: the select read again.
+        {{0xEB04007Fu, 0x9A9FB085u, 0xCB050066u, 0x910004A7u}, 4, 0, NULL},
+        // 5: the select into the minuend.
+        {{0xEB01001Fu, 0x9A9F2020u, 0xCB010000u, kill_x1}, 4, 0, NULL},
+        // 6: a W compare and select, an X subtraction.
+        {{0x6B01001Fu, 0x1A9F2021u, 0xCB010000u, kill_x1}, 4, 0, NULL},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        check_word_case("cond sub", i, kName, cases[i].words, cases[i].n,
+                        cases[i].expect, cases[i].detail);
+    }
+}
+
 static void test_sign_clamp(void)
 {
     static const char kName[] =
@@ -25971,6 +26006,7 @@ int main(void)
     test_shift_amount_neg();
     test_shift_mask_index();
     test_sign_clamp();
+    test_cond_sub_fold();
     test_redundant_cmp_after_s_variant();
     test_zero_cmp_to_s_variant();
     test_sub_cmp_fold();

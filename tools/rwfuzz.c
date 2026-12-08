@@ -2268,8 +2268,8 @@ static void push_chain(char w, unsigned r, uint64_t v)
     }
 }
 
-// arith's shapes: cases 0..30, its default (31), and 32..46.
-#define ARITH_SHAPES 47u
+// arith's shapes: cases 0..30, its default (31), and 32..47.
+#define ARITH_SHAPES 48u
 
 static void plant_arith_at(unsigned shape)
 {
@@ -3504,6 +3504,31 @@ static void plant_arith_at(unsigned shape)
         }
         if (rr(6) == 0) {
             push_branch(2, 0, rr(14), 0);
+        }
+        break;
+    }
+    case 47: {
+        // A CMP of two registers, a CSEL of the subtrahend and ZR either
+        // way round under any condition, and the SUB of the select from
+        // the minuend -- the conditional-subtract fold's; now and then
+        // the select into the minuend, another register subtracted, or
+        // the select read after.
+        unsigned t = rr(8) == 0 ? a : rr(2) == 0 ? b : c;
+        push_text("cmp %c%u, %c%u", w, a, w, b);
+        if (rr(2) == 0) {
+            push_text("csel %c%u, %c%u, %czr, %s", w, t, w, b, w, cc);
+        } else {
+            push_text("csel %c%u, %czr, %c%u, %s", w, t, w, w, b, cc);
+        }
+        unsigned dd = rr(3) == 0 ? t : rr(2) == 0 ? a : reg_besides(a, t);
+        unsigned sub = rr(10) == 0 ? reg_besides(t, t) : t;
+        char sw = rr(10) == 0 ? (x ? 'w' : 'x') : w;
+        push_text("sub %c%u, %c%u, %c%u", sw, dd, sw, a, sw, sub);
+        if (rr(6) == 0) {
+            push_text("add x%u, x%u, #1", reg_besides(t, t), t);
+        }
+        if (dd != t) {
+            mostly_kill(t);
         }
         break;
     }
@@ -5934,19 +5959,19 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 131, 139, 50, 50, 176, 50, 50, 50, 50, 50, 131, 59,
+    50, 131, 141, 50, 50, 179, 50, 50, 50, 50, 50, 138, 59,
     // mem 0..25
-    56, 200, 200, 61, 50, 50, 200, 50, 73, 155, 67, 142,
-    200, 90, 51, 51, 55, 75, 62, 200, 67, 146, 200, 200,
-    50, 65,
-    // arith 0..46
-    200, 200, 124, 124, 200, 183, 154, 59, 75, 200, 200, 200,
-    125, 200, 50, 200, 200, 138, 200, 200, 184, 200, 147, 50,
-    139, 50, 85, 50, 54, 164, 52, 50, 129, 50, 69, 64,
-    64, 50, 50, 56, 136, 50, 50, 200, 57, 86, 138,
+    64, 200, 200, 60, 51, 50, 200, 50, 75, 159, 67, 141,
+    200, 92, 51, 51, 55, 72, 63, 200, 69, 148, 200, 200,
+    50, 64,
+    // arith 0..47
+    200, 200, 125, 126, 200, 182, 155, 59, 77, 200, 200, 200,
+    126, 200, 50, 200, 200, 133, 200, 200, 184, 196, 140, 50,
+    140, 50, 90, 50, 54, 159, 52, 50, 129, 50, 68, 65,
+    64, 50, 50, 56, 142, 50, 50, 200, 59, 87, 142, 70,
     // fp 0..17
-    76, 93, 51, 58, 50, 56, 135, 79, 50, 50, 59, 109,
-    50, 61, 50, 107, 71, 78,
+    76, 95, 51, 53, 50, 56, 137, 79, 50, 50, 59, 112,
+    50, 62, 50, 103, 71, 79,
     // lse 0..2
     50, 50, 50,
     // frame 0..5

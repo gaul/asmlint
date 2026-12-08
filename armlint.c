@@ -274,6 +274,20 @@ struct armlint_state {
     unsigned pending_scl_window;
     armlint_finding pending_scl_finding;
 
+    // check_cond_sub_fold: a CMP of two registers (ccs_stage 1), then a
+    // CSEL of its subtrahend and ZR (stage 2), pending the SUB of the
+    // select from the minuend.
+    unsigned ccs_stage;
+    unsigned ccs_sf;
+    unsigned ccs_x;
+    unsigned ccs_m;
+    unsigned ccs_t;
+    unsigned ccs_cond;
+    bool ccs_m_first;
+    size_t ccs_offset;
+    char ccs_d1[ARMLINT_FINDING_LINE_LEN];
+    char ccs_d2[ARMLINT_FINDING_LINE_LEN];
+
     bool pending_bts_active;
     bool pending_bts_flags_done;
     bool pending_bts_d_done;
@@ -3040,6 +3054,7 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     state->pending_smi_active = false;
     state->scl_active = false;
     state->pending_scl_active = false;
+    state->ccs_stage = 0;
     state->shf_active = false;
     state->bsx_active = false;
     state->lra_active = false;
@@ -8791,6 +8806,91 @@ bool check_sign_clamp(armlint_state *state, const cs_insn *insn,
             insn->mnemonic, insn->op_str);
     }
     return false;
+}
+
+// === CMP + CSEL of the subtrahend or zero + SUB -> SUBS + CSEL ===
+//
+// x - (c ? m : 0) after CMP x, m is c ? x - m : x, and SUBS computes
+// x - m and the very flags the CMP set:
+//   cmp x0, x1 ; csel x1, x1, xzr, hs ; sub x0, x0, x1
+//     -> subs x1, x0, x1 ; csel x0, x1, x0, hs
+
+bool check_cond_sub_fold(armlint_state *state, const cs_insn *insn,
+                         size_t offset, armlint_finding *out)
+{
+    bool produced = false;
+    if (insn->size != 4) {
+        state->ccs_stage = 0;
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+    unsigned sf = (op >> 31) & 1u;
+    unsigned rd = op & 0x1Fu, rn = (op >> 5) & 0x1Fu;
+    unsigned rm = (op >> 16) & 0x1Fu;
+    unsigned stage = state->ccs_stage;
+    state->ccs_stage = 0;
+
+    if (stage == 1u) {
+        // CSEL Rt, Rm, ZR, c or CSEL Rt, ZR, Rm, c at the compare's
+        // width, Rt not the minuend, which the SUBS in its place would
+        // overwrite before the CSEL reads it.
+        if ((op & 0x7FE00C00u) == 0x1A800000u && sf == state->ccs_sf
+                && rd != 31u && rd != state->ccs_x
+                && ((rn == state->ccs_m && rm == 31u)
+                    || (rn == 31u && rm == state->ccs_m))) {
+            state->ccs_stage = 2;
+            state->ccs_t = rd;
+            state->ccs_m_first = rn == state->ccs_m;
+            state->ccs_cond = (op >> 12) & 0xFu;
+            snprintf(state->ccs_d2, sizeof(state->ccs_d2), "%s %s",
+                insn->mnemonic, insn->op_str);
+        }
+    } else if (stage == 2u) {
+        // SUB Rd, Rx, Rt (LSL #0) at the same width.
+        if ((op & 0x7FE0FC00u) == 0x4B000000u && sf == state->ccs_sf
+                && rn == state->ccs_x && rm == state->ccs_t && rd != 31u) {
+            char w = sf ? 'x' : 'w';
+            unsigned t = state->ccs_t, x = state->ccs_x;
+            out->name = "CMP + CSEL of the subtrahend or zero + SUB "
+                        "foldable to SUBS + CSEL";
+            out->start_offset = state->ccs_offset;
+            out->insn_count = 3;
+            clear_finding_strings(out);
+            // c picked m: c ? x - m : x. c picked zero: c ? x : x - m.
+            snprintf(out->detail, sizeof(out->detail),
+                "-> subs %c%u, %c%u, %c%u ; csel %c%u, %c%u, %c%u, %s",
+                w, t, w, x, w, state->ccs_m, w, rd,
+                w, state->ccs_m_first ? t : x,
+                w, state->ccs_m_first ? x : t,
+                a64_cond_names[state->ccs_cond]);
+            finding_rewrite_tail(out);
+            snprintf(out->lines[0], sizeof(out->lines[0]), "%s",
+                state->ccs_d1);
+            snprintf(out->lines[1], sizeof(out->lines[1]), "%s",
+                state->ccs_d2);
+            snprintf(out->lines[2], sizeof(out->lines[2]), "%s %s",
+                insn->mnemonic, insn->op_str);
+            // The SUBS leaves x - m in Rt where the CSEL left m or 0:
+            // Rt must be dead after unless the SUB wrote it.
+            if (rd == t) {
+                produced = true;
+            } else {
+                defer_dead_mov(state, out, t);
+            }
+        }
+    }
+
+    // Open: CMP Rx, Rm (SUBS ZR, shifted register, LSL #0), neither ZR.
+    if ((op & 0x7FE0FC1Fu) == 0x6B00001Fu && rn != 31u && rm != 31u) {
+        state->ccs_stage = 1;
+        state->ccs_sf = sf;
+        state->ccs_x = rn;
+        state->ccs_m = rm;
+        state->ccs_offset = offset;
+        snprintf(state->ccs_d1, sizeof(state->ccs_d1), "%s %s",
+            insn->mnemonic, insn->op_str);
+    }
+    return produced;
 }
 
 // Prove NZCV dead at a branch target the fall-through scan never
@@ -29678,6 +29778,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_cset_fold,
     check_cmp_cset_sign,
     check_sign_clamp,
+    check_cond_sub_fold,
     check_cmpbr_fold,
     check_ccmp_chain,
     check_bcond_cmp_bcond,
