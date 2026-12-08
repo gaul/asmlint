@@ -2702,6 +2702,27 @@ bool check_shift_amount_neg(armlint_state *state, const cs_insn *insn,
 bool armlint_advance_pending_sam(armlint_state *state, const cs_insn *insn,
                                  size_t offset, armlint_finding *out);
 
+// Detect LSR or ASR Xt, Xs, #N, an AND Xi, Xt, #(C << s) of its result
+// with C a run of w ones from bit 0 and 1 <= s <= 4, and a load or store
+// of 2^s bytes indexed by it unscaled, [Xn, Xi]: the field extracted
+// and scaled by the access instead (GCC PR 124625),
+//   lsr x9, x24, #3 ; and x9, x9, #0x1ffc ; ldr w10, [x8, x9]
+//     -> ubfx x9, x24, #5, #11 ; ldr w10, [x8, x9, lsl #2]
+// when N + s + w <= 64 (the run within the source's bits, past any
+// copy of an ASR's sign). Gaps: between the shift and the AND the field
+// folds' rule; between the AND and the access nothing touches the
+// index, nor, when the shift wrote another register, reads that one.
+// The index changes value, so it must not be the base or a stored
+// register and must die after the access unless the access loads into
+// it; the shift's register, holding the source's old value once the
+// shift goes, must die too unless the AND overwrote it. Those proofs
+// run in armlint_advance_pending_smi. Reported as "shift + AND +
+// register-offset access foldable to UBFX + scaled index".
+bool check_shift_mask_index(armlint_state *state, const cs_insn *insn,
+                            size_t offset, armlint_finding *out);
+bool armlint_advance_pending_smi(armlint_state *state, const cs_insn *insn,
+                                 size_t offset, armlint_finding *out);
+
 // Three-operand SHA3 logic synthesis (gated on ARMLINT_FEATURE_SHA3;
 // silent otherwise). FEAT_SHA3 -- optional from Armv8.2, never
 // mandatory -- carries four instructions that are general bit-mixing

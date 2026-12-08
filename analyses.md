@@ -6600,6 +6600,44 @@ there, so they would want the pool bit alone.
   a shift other than the access's scale one time in eight, which the
   check must refuse.
 
+## shift + AND + register-offset access foldable to UBFX + scaled index
+
+* A field shifted down and masked to a multiple of an access's size,
+  then used as the access's unscaled index, is the field extracted and
+  scaled by the access:
+  * `lsr x9, x24, #3 ; and x9, x9, #0x1ffc ; ldr w10, [x8, x9]` ->
+    `ubfx x9, x24, #5, #11 ; ldr w10, [x8, x9, lsl #2]`
+  * `asr x0, x0, #54 ; add x1, x1, x2 ; and x0, x0, #504 ; ldr x0, [x1,
+    x0]` -> `ubfx x0, x0, #57, #6 ; ldr x0, [x1, x0, lsl #3]` (GCC PR
+    124625).
+* Why it holds: `(x >> N) & (C << s)` with `C` a run of `w` ones is
+  `((x >> (N + s)) & C) << s`, which is the UBFX of `w` bits from
+  `N + s`, scaled by `s` -- what `lsl #s` does for an access of `2^s`
+  bytes. It needs `N + s + w <= 64`: the run must lie within the
+  source's bits, which for an ASR is also where the copies of its sign
+  start, so ASR and LSR fold alike. `s` is 1 to 4, a halfword to a Q
+  register; a byte access has no scaling and a mask from bit 0 is the
+  [`LSR + AND` fold](#shift-and-mask-bitfield-extraction-foldable-into-ubfx)'s.
+* The shift goes; the AND becomes the UBFX; the access, in any size,
+  integer or FP, load or store, gains `lsl #s`. Only the X-form shift
+  and AND and the `[Xn, Xm]` access are matched.
+* Constraints checked:
+  * The index changes value, so it must not be the base or a stored
+    register, nothing between the AND and the access may touch it,
+    and it must be dead after the access unless an integer load
+    overwrites it. An FP load's data register is a V register whatever
+    its number, which rwfuzz caught the first version confusing.
+  * Once the shift is gone its register holds the source's old value,
+    so when the AND wrote another register nothing may read it from
+    the AND on, and it must die (or the access overwrite it).
+  * Gaps between the shift and the AND follow the field folds' rule.
+    The liveness proofs follow both edges of a branch, and under `-m
+    aapcs64` a call or return ends a scratch register.
+* Corpus, 2026-12-08 (`-m aapcs64` in parentheses): librustc_driver
+  408 (613); Firefox XUL 98 (104); Debian 13 on the Pi 5 532 (572),
+  libLLVM 271, libclang-cpp 112 and libclang 82 of them. No other count
+  changed.
+
 ## index shift + ADD + register-offset LDR/STR foldable to scaled register offset
 
 * An element of an array that sits behind a header. The index is

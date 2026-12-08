@@ -1285,7 +1285,7 @@ static void plant_mem_shape(unsigned shape);
 // its slots past the first are no landing place for a branch -- unless
 // the plant says otherwise (mem_open), its accesses all through x28.
 // plant_mem_shape's shape 13 is its default.
-#define MEM_SHAPES 25u
+#define MEM_SHAPES 26u
 
 static bool mem_open;
 
@@ -2146,6 +2146,56 @@ static void plant_mem_shape(unsigned shape)
             break;
         }
         mostly_kill(z);
+        break;
+    }
+    case 25: {
+        // A field shifted down by LSR or ASR, masked to a multiple of
+        // an access's size and used as its unscaled index -- the UBFX
+        // fold's -- the AND in place or into another register; now and
+        // then a mask of another size, an ASR field past the source's
+        // bits, gaps that touch the registers, the index read after.
+        // Masks stay below 0x1000, inside the buffer from any base.
+        static const struct { const char *ld, *st; char reg; unsigned s; }
+            ak[] = {
+            { "ldrh", "strh", 'w', 1 }, { "ldr", "str", 'w', 2 },
+            { "ldr", "str", 'x', 3 }, { "ldr", "str", 's', 2 },
+            { "ldr", "str", 'd', 3 }, { "ldr", "str", 'q', 4 },
+            { "ldrsh", NULL, 'w', 1 }, { "ldrsw", NULL, 'x', 2 },
+        };
+        unsigned j = rr(8);
+        unsigned s = rr(6) == 0 ? 1u + rr(4) : ak[j].s;
+        unsigned w = 1u + rr(12u - s);
+        bool asr = rr(2) == 0;
+        unsigned n = 1u + rr(63);
+        if (n + s + w > 64u && rr(4) != 0) {
+            n = 64u - s - w;
+        }
+        bool fp = ak[j].reg != 'w' && ak[j].reg != 'x';
+        unsigned idx = rr(3) == 0 ? reg_outside(1u << b | 1u << t | 1u << i)
+                                  : t;
+        bool ld = load || ak[j].st == NULL;
+        unsigned d = fp ? rr(8)
+            : ld && rr(4) == 0 ? idx
+            : reg_outside(1u << b | 1u << t | 1u << idx);
+        push_base(b);
+        push_text("%s x%u, x%u, #%u", asr ? "asr" : "lsr", t, i, n);
+        if (rr(4) == 0) {
+            push_clear_gap(1u << t | 1u << i | 1u << b);
+        }
+        push_text("and x%u, x%u, #0x%x", idx, t, ((1u << w) - 1u) << s);
+        if (rr(4) == 0) {
+            push_clear_gap(1u << idx | 1u << t | 1u << b);
+        }
+        push_text("%s %c%u, [x%u, x%u]", ld ? ak[j].ld : ak[j].st,
+                  ak[j].reg, d, b, idx);
+        if (rr(8) == 0) {
+            push_text("add x%u, x%u, #1", reg_outside(1u << b | 1u << idx),
+                      idx);
+        }
+        mostly_kill(idx);
+        if (t != idx) {
+            mostly_kill(t);
+        }
         break;
     }
     default: {
@@ -5839,23 +5889,23 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 129, 144, 50, 50, 174, 50, 50, 50, 50, 50, 138, 58,
-    // mem 0..24
-    52, 200, 200, 59, 51, 50, 200, 50, 75, 158, 67, 143,
-    200, 91, 51, 51, 54, 74, 61, 200, 68, 146, 200, 200,
-    50,
+    57, 115, 124, 64, 56, 156, 57, 56, 57, 74, 57, 118, 66,
+    // mem 0..25
+    68, 198, 200, 73, 64, 64, 200, 59, 73, 137, 69, 123,
+    200, 82, 62, 62, 64, 72, 68, 200, 69, 200, 200, 200,
+    57, 68,
     // arith 0..45
-    200, 200, 127, 124, 200, 183, 152, 60, 78, 200, 200, 200,
-    125, 200, 50, 200, 200, 136, 200, 200, 187, 200, 149, 50,
-    144, 50, 89, 50, 54, 158, 52, 50, 126, 50, 68, 64,
-    63, 50, 50, 56, 134, 50, 50, 200, 58, 84,
+    200, 200, 110, 113, 200, 163, 135, 66, 74, 200, 200, 200,
+    110, 200, 57, 200, 200, 121, 195, 165, 162, 185, 120, 56,
+    104, 62, 81, 56, 64, 142, 63, 61, 112, 58, 70, 68,
+    67, 59, 59, 64, 122, 56, 56, 200, 65, 80,
     // fp 0..17
-    77, 91, 51, 55, 50, 56, 136, 78, 50, 50, 59, 110,
-    50, 62, 50, 106, 72, 75,
+    74, 83, 62, 72, 59, 64, 117, 76, 58, 58, 65, 86,
+    60, 67, 61, 93, 71, 71,
     // lse 0..2
-    50, 50, 50,
+    56, 56, 56,
     // frame 0..5
-    50, 50, 50, 58, 50, 50,
+    57, 58, 58, 65, 56, 56,
 };
 
 // The weights all draws its shapes by, as running totals: shape_weights,

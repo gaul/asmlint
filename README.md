@@ -152,6 +152,7 @@ not yet implemented live in [TODO.md](TODO.md).
 | [`sxtw` + `ldr`/`str [xn, xt]`](analyses.md#sxtw--register-offset-ldr-foldable-into-the-load) | `ldr`/`str [xn, ws, sxtw {#s}]` |
 | [`mov wt, ws`/`ubfx xt, xs, #0, #32` + `ldr`/`str [xn, xt]`](analyses.md#zero-extend--register-offset-ldr-foldable-into-the-load) | `ldr`/`str [xn, ws, uxtw {#s}]` |
 | [`lsl`/`ubfiz`/`sbfiz` + `ldr`/`str [xn, xt]`](analyses.md#index-shift--register-offset-ldr-foldable-into-the-load) | `ldr`/`str [xn, xs, lsl #s]` (or `ws, uxtw`/`sxtw #s`) |
+| [`lsr`/`asr` + `and #(C << s)` + `ldr`/`str [xn, xt]`](analyses.md#shift--and--register-offset-access-foldable-to-ubfx--scaled-index) | `ubfx` + `ldr`/`str [xn, xt, lsl #s]` |
 | [`lsl`/`ubfiz`/`sbfiz` + `add #imm` + `ldr`/`str [xn, xt]`](analyses.md#index-shift--add--register-offset-ldrstr-foldable-to-scaled-register-offset) | `add xt, xn, #imm` + `ldr`/`str [xt, xs, lsl #s]` (or `ws, uxtw`/`sxtw #s`) |
 | [`ldrb`/`ldrh`/`ldr` (or `ldrsb`/`ldrsh Wt`) + `sxtb`/`sxth`/`sxtw`](analyses.md#load--sign-extend-foldable-to-ldrsbldrshldrsw) | `ldrsb`/`ldrsh`/`ldrsw` (`Xt` for the re-widened sign loads) |
 | [`ldr [sp, #a]` + `and`/`ubfx`/`lsr`/`asr`/extend keeping one aligned byte, halfword or word](analyses.md#load--field-extract-foldable-to-narrower-load) | `ldrb`/`ldrh`/`ldr w` (or `ldrsb`/`ldrsh`/`ldrsw`) at the field's offset |

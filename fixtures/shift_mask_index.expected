@@ -1,0 +1,34 @@
+shift + AND + register-offset access foldable to UBFX + scaled index at offset: 0x0 <_main>: -> ubfx x0, x0, #57, #6 ; ldr x0, [x1, x0, lsl #3] (4 instructions)
+  asr x0, x0, #0x36
+  ... 1 instruction ...
+  and x0, x0, #0x1f8
+  ldr x0, [x1, x0]
+
+shift + AND + register-offset access foldable to UBFX + scaled index at offset: 0x14 <_main+0x14>: -> ubfx x9, x24, #5, #11 ; ldr w10, [x8, x9, lsl #2] (3 instructions)
+  lsr x9, x24, #3
+  and x9, x9, #0x1ffc
+  ldr w10, [x8, x9]
+
+shift + AND + register-offset access foldable to UBFX + scaled index at offset: 0x28 <_main+0x28>: -> ubfx x11, x10, #8, #8 ; strh w12, [x8, x11, lsl #1] (3 instructions)
+  lsr x11, x10, #7
+  and x11, x11, #0x1fe
+  strh w12, [x8, x11]
+
+register write overwritten unread at offset: 0x20 <_main+0x20>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #0
+  ... 6 instructions ...
+  lsr x9, x24, #3
+
+register write overwritten unread at offset: 0x48 <_main+0x48>: -> delete; x9 is overwritten before any read (1 instructions)
+  mov x9, #0
+  ... 1 instruction ...
+  lsr x9, x24, #3
+
+Optimization opportunities by type:
+       3  shift + AND + register-offset access foldable to UBFX + scaled index
+       2  register write overwritten unread
+
+Optimization opportunities by function:
+       5  _main
+
+5 optimization opportunities in 26 instructions

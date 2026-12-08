@@ -5987,6 +5987,59 @@ static void ands_imm_raw(uint8_t out[4], int is64, unsigned rd, unsigned rn,
     write_le32(out, op);
 }
 
+static void test_shift_mask_index(void)
+{
+    static const char kName[] =
+        "shift + AND + register-offset access foldable to UBFX + scaled "
+        "index";
+    const uint32_t lsr_x9 = 0xD343FF09u;        // lsr x9, x24, #3
+    const uint32_t and_x9 = 0x927E2929u;        // and x9, x9, #0x1ffc
+    const uint32_t ldr_w10 = 0xB869690Au;       // ldr w10, [x8, x9]
+    const uint32_t kill_x9 = 0xD2800009u;       // mov x9, #0
+    const struct {
+        uint32_t words[5];
+        size_t n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // 0: rustc's shape, the index then dead.
+        {{lsr_x9, and_x9, ldr_w10, kill_x9}, 4, 1,
+         "-> ubfx x9, x24, #5, #11 ; ldr w10, [x8, x9, lsl #2]"},
+        // 1: GCC PR 124625's, an ASR across a gap, loading into the
+        // index.
+        {{0x9376FC00u, 0x8B020021u, 0x927D1400u, 0xF8606820u}, 4, 1,
+         "-> ubfx x0, x0, #57, #6 ; ldr x0, [x1, x0, lsl #3]"},
+        // 2: a halfword.
+        {{0xD347FD4Bu, 0x927F1D6Bu, 0x786B690Bu}, 3, 1,
+         "-> ubfx x11, x10, #8, #8 ; ldrh w11, [x8, x11, lsl #1]"},
+        // 3: an FP load.
+        {{lsr_x9, and_x9, 0xBC696900u, kill_x9}, 4, 1,
+         "-> ubfx x9, x24, #5, #11 ; ldr s0, [x8, x9, lsl #2]"},
+        // 4: an FP load's s9 is not x9: the index is not overwritten.
+        {{lsr_x9, and_x9, 0xBC696909u}, 3, 0, NULL},
+        // 4-5: the mask's step is not the access's size; the access is
+        // already scaled.
+        {{lsr_x9, and_x9, 0xF869690Au, kill_x9}, 4, 0, NULL},
+        {{lsr_x9, and_x9, 0xB869790Au, kill_x9}, 4, 0, NULL},
+        // 6: an ASR field reaching past the source's bits.
+        {{0x937CFC00u, 0x927D1000u, 0xF8606820u}, 3, 0, NULL},
+        // 7-8: the index stored, or the base.
+        {{lsr_x9, and_x9, 0xB8296909u, kill_x9}, 4, 0, NULL},
+        {{lsr_x9, and_x9, 0xB869692Au, kill_x9}, 4, 0, NULL},
+        // 9: the index read again.
+        {{lsr_x9, and_x9, ldr_w10, 0x91000522u, kill_x9}, 5, 0, NULL},
+        // 10-11: the AND into another register: the shift's then read,
+        // or overwritten by the load.
+        {{lsr_x9, 0x927E292Au, 0xB86A690Au, 0x91000521u}, 4, 0, NULL},
+        {{lsr_x9, 0x927E292Au, 0xB86A6909u, 0xD280000Au}, 4, 1,
+         "-> ubfx x10, x24, #5, #11 ; ldr w9, [x8, x10, lsl #2]"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        check_word_case("shift mask index", i, kName, cases[i].words,
+                        cases[i].n, cases[i].expect, cases[i].detail);
+    }
+}
+
 static void test_shift_amount_neg(void)
 {
     static const char kName[] =
@@ -25879,6 +25932,7 @@ int main(void)
     test_and_ext_chain();
     test_wshift_sxtw_fold();
     test_shift_amount_neg();
+    test_shift_mask_index();
     test_redundant_cmp_after_s_variant();
     test_zero_cmp_to_s_variant();
     test_sub_cmp_fold();

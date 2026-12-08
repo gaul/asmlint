@@ -235,6 +235,32 @@ struct armlint_state {
     unsigned pending_sam_window;
     armlint_finding pending_sam_finding;
 
+    // check_shift_mask_index: an LSR/ASR pending the AND of its result
+    // and then (smi_have_and) the register-offset access by the AND's,
+    // then the finding pending the proof that the index and the
+    // shift's register die (pending_smi_*).
+    bool smi_active;
+    bool smi_have_and;
+    bool smi_t_dead;
+    unsigned smi_t;
+    unsigned smi_s;
+    unsigned smi_n;
+    unsigned smi_i;
+    unsigned smi_lsb;
+    unsigned smi_w;
+    unsigned smi_window;
+    size_t smi_off1;
+    size_t smi_off2;
+    char smi_d1[ARMLINT_FINDING_LINE_LEN];
+    char smi_d2[ARMLINT_FINDING_LINE_LEN];
+    bool pending_smi_active;
+    bool pending_smi_i_done;
+    bool pending_smi_t_done;
+    unsigned pending_smi_i;
+    unsigned pending_smi_t;
+    unsigned pending_smi_window;
+    armlint_finding pending_smi_finding;
+
     bool pending_bts_active;
     bool pending_bts_flags_done;
     bool pending_bts_d_done;
@@ -2997,6 +3023,8 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     state->pending_bts_active = false;
     state->sam_active = false;
     state->pending_sam_active = false;
+    state->smi_active = false;
+    state->pending_smi_active = false;
     state->shf_active = false;
     state->bsx_active = false;
     state->lra_active = false;
@@ -18806,6 +18834,211 @@ bool check_shift_amount_neg(armlint_state *state, const cs_insn *insn,
     return false;
 }
 
+// === LSR/ASR + AND #(C << s) + register-offset access -> UBFX + scaled ===
+//
+// A field shifted down and masked to a multiple of the access size is
+// the field extracted and scaled by the access:
+//   lsr x9, x24, #3 ; and x9, x9, #0x1ffc ; ldr w10, [x8, x9]
+//     -> ubfx x9, x24, #5, #11 ; ldr w10, [x8, x9, lsl #2]
+
+bool armlint_advance_pending_smi(armlint_state *state, const cs_insn *insn,
+                                 size_t offset, armlint_finding *out)
+{
+    if (!state->pending_smi_active) {
+        return false;
+    }
+    if (insn->size != 4) {
+        state->pending_smi_active = false;
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+    int64_t target = -1;
+    bool conditional = false;
+    bool branch = direct_branch_target(op, offset, &target, &conditional);
+    if (!state->pending_smi_i_done) {
+        int r = bts_reg_step(state, insn, op, branch, target, conditional,
+                             state->pending_smi_i);
+        if (r < 0) {
+            state->pending_smi_active = false;
+            return false;
+        }
+        state->pending_smi_i_done = r > 0;
+    }
+    if (!state->pending_smi_t_done) {
+        int r = bts_reg_step(state, insn, op, branch, target, conditional,
+                             state->pending_smi_t);
+        if (r < 0) {
+            state->pending_smi_active = false;
+            return false;
+        }
+        state->pending_smi_t_done = r > 0;
+    }
+    if (state->pending_smi_i_done && state->pending_smi_t_done) {
+        state->pending_smi_active = false;
+        *out = state->pending_smi_finding;
+        return true;
+    }
+    if (--state->pending_smi_window == 0) {
+        state->pending_smi_active = false;
+    }
+    return false;
+}
+
+// The access closes the match: build the finding and leave the proof
+// that the index and the shift's register die to
+// armlint_advance_pending_smi -- or, when the access itself settles
+// both, report it now: true, with the finding in *out.
+static bool smi_open(armlint_state *state, const cs_insn *insn,
+                     size_t offset, const mem_access *ma,
+                     armlint_finding *out)
+{
+    unsigned i = state->smi_i, t = state->smi_t;
+    // Only an integer load overwrites a general register: an FP one's
+    // data register is a V register, whatever its number.
+    bool gpr_load = !ma->is_store && !ma->is_fp;
+    armlint_finding *f = &state->pending_smi_finding;
+    char base[8];
+    format_base_reg(base, sizeof(base), ma->rn);
+    f->name = "shift + AND + register-offset access foldable to UBFX + "
+              "scaled index";
+    f->start_offset = state->smi_off1;
+    f->insn_count = (unsigned)((offset - state->smi_off1) / 4u + 1u);
+    clear_finding_strings(f);
+    snprintf(f->detail, sizeof(f->detail),
+        "-> ubfx x%u, x%u, #%u, #%u ; %s %s, [%s, x%u, lsl #%u]",
+        i, state->smi_s, state->smi_n + state->smi_lsb, state->smi_w,
+        ma->mnem, ma->rt_buf, base, i, state->smi_lsb);
+    finding_delete(f, state->smi_off1);
+    finding_replace_with_detail(f, state->smi_off2, 0);
+    finding_replace_with_detail(f, offset, 1);
+    unsigned gap1 = (unsigned)((state->smi_off2 - state->smi_off1) / 4u - 1u);
+    unsigned gap2 = (unsigned)((offset - state->smi_off2) / 4u - 1u);
+    unsigned k = 0;
+    snprintf(f->lines[k++], sizeof(f->lines[0]), "%s", state->smi_d1);
+    if (gap1 != 0) {
+        snprintf(f->lines[k++], sizeof(f->lines[0]), "... %u instruction%s ...",
+            gap1, gap1 == 1 ? "" : "s");
+    }
+    snprintf(f->lines[k++], sizeof(f->lines[0]), "%s", state->smi_d2);
+    if (gap2 != 0) {
+        snprintf(f->lines[k++], sizeof(f->lines[0]), "... %u instruction%s ...",
+            gap2, gap2 == 1 ? "" : "s");
+    }
+    snprintf(f->lines[k], sizeof(f->lines[0]), "%s %s", insn->mnemonic,
+        insn->op_str);
+
+    state->pending_smi_active = true;
+    state->pending_smi_i = i;
+    state->pending_smi_t = t;
+    state->pending_smi_i_done = gpr_load && ma->rt == i;
+    state->pending_smi_t_done = t == i || state->smi_t_dead
+        || (gpr_load && ma->rt == t);
+    state->pending_smi_window = LIVENESS_WINDOW;
+    if (state->pending_smi_i_done && state->pending_smi_t_done) {
+        state->pending_smi_active = false;
+        *out = *f;
+        return true;
+    }
+    return false;
+}
+
+bool check_shift_mask_index(armlint_state *state, const cs_insn *insn,
+                            size_t offset, armlint_finding *out)
+{
+    bool produced = false;
+    if (insn->size != 4) {
+        state->smi_active = false;
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+
+    if (state->smi_active && !state->smi_have_and) {
+        // (1) The AND of the shift's result, a run of w ones from bit
+        //     s, 1 <= s <= 4: an access of 2^s bytes scales by it. The
+        //     run's top must be a bit of the source, N + s + w <= 64,
+        //     which is also where an ASR's copies of the sign start.
+        unsigned sf, rd, rn;
+        uint64_t mask;
+        if (decode_and_imm(op, &sf, &mask, &rd, &rn) && sf == 1u
+                && rn == state->smi_t) {
+            state->smi_active = false;
+            unsigned s = 0;
+            while (s < 64u && ((mask >> s) & 1u) == 0) {
+                s++;
+            }
+            uint64_t run = mask >> s;
+            unsigned w = bits_used64(run);
+            if (rd != 31u && s >= 1u && s <= 4u && (run & (run + 1u)) == 0
+                    && state->smi_n + s + w <= 64u) {
+                state->smi_active = true;
+                state->smi_have_and = true;
+                state->smi_i = rd;
+                state->smi_lsb = s;
+                state->smi_w = w;
+                state->smi_off2 = offset;
+                state->smi_window = LIVENESS_WINDOW;
+                state->smi_t_dead = rd == state->smi_t;
+                snprintf(state->smi_d2, sizeof(state->smi_d2), "%s %s",
+                    insn->mnemonic, insn->op_str);
+            }
+        } else if (!field_fold_gap_ok(insn, state->smi_t, state->smi_s,
+                                      &state->smi_window)) {
+            state->smi_active = false;
+        }
+    } else if (state->smi_active) {
+        // (2) An access by the index, unshifted, of 2^s bytes, which
+        //     the rewrite scales: [Xn, Xi] (LSL #0). The index changes
+        //     value, so nothing may read it in between, it may not be
+        //     the base or a stored register, and it must be dead after
+        //     unless the access loads into it. With the shift gone, its
+        //     register holds the source's old value: when it is not the
+        //     index nothing may read it from the AND on either.
+        unsigned i = state->smi_i, t = state->smi_t;
+        bool t_live = t != i && !state->smi_t_dead;
+        mem_access ma = { 0 };
+        if (decode_mem_access(op, &ma) && ma.mode == MEM_REG && ma.rm == i) {
+            state->smi_active = false;
+            bool gpr_store = ma.is_store && !ma.is_fp;
+            if (ma.option == 3u && ma.s == 0u && ma.scale == state->smi_lsb
+                    && ma.rn != i && !(gpr_store && ma.rt == i)
+                    && !(t_live && (ma.rn == t
+                                    || (gpr_store && ma.rt == t)))) {
+                produced = smi_open(state, insn, offset, &ma, out);
+            }
+        } else {
+            bool ok = classify_reg_liveness(insn, (int)i) == LIV_UNKNOWN;
+            if (ok && t_live) {
+                liveness_t l = classify_reg_liveness(insn, (int)t);
+                if (l == LIV_OVERWRITE) {
+                    state->smi_t_dead = true;
+                } else if (l != LIV_UNKNOWN) {
+                    ok = false;
+                }
+            }
+            if (!ok || state->smi_window == 0 || --state->smi_window == 0) {
+                state->smi_active = false;
+            }
+        }
+    }
+
+    // Open: LSR/ASR Xd, Xn, #N.
+    unsigned sf, rd, rn, n;
+    bool lsr = decode_lsr_imm(op, &sf, &rd, &rn, &n);
+    if ((lsr || decode_asr_imm(op, &sf, &rd, &rn, &n)) && sf == 1u
+            && rd != 31u && rn != 31u && n != 0u) {
+        state->smi_active = true;
+        state->smi_have_and = false;
+        state->smi_t = rd;
+        state->smi_s = rn;
+        state->smi_n = n;
+        state->smi_off1 = offset;
+        state->smi_window = LIVENESS_WINDOW;
+        snprintf(state->smi_d1, sizeof(state->smi_d1), "%s %s",
+            insn->mnemonic, insn->op_str);
+    }
+    return produced;
+}
+
 // Conditional compare, register form: CCMN (op = 0) / CCMP (op = 1),
 //   sf op 1 11010010 Rm cond 0 0 Rn 0 nzcv
 // Mask 0x3FE00C10 fixes S (bit 29), the class bits 28..21, the
@@ -29232,6 +29465,7 @@ const armlint_check_fn armlint_check_registry[] = {
     armlint_advance_pending_cwc,
     armlint_advance_pending_bts,
     armlint_advance_pending_sam,
+    armlint_advance_pending_smi,
     armlint_advance_pending_fp,
     armlint_advance_pending_fp2,
     armlint_advance_pending_mz,
@@ -29303,6 +29537,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_cmp_cmn_w,
     check_bit_test_lsr,
     check_shift_amount_neg,
+    check_shift_mask_index,
     check_aut_ret,
     check_br_x30,
     check_branch_to_next,
