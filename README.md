@@ -494,6 +494,7 @@ Commits that credit armlint, by project:
 
 * [Firefox (SpiderMonkey)](https://github.com/mozilla-firefox/firefox/search?q=armlint&type=commits)
 * [Go](https://github.com/golang/go/search?q=armlint&type=commits)
+* [LLVM](https://github.com/llvm/llvm-project/search?q=armlint&type=commits)
 * [V8](https://github.com/v8/v8/search?q=armlint&type=commits)
 * [WebKit (JavaScriptCore)](https://github.com/WebKit/WebKit/search?q=armlint&type=commits)
 
