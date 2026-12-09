@@ -11487,6 +11487,18 @@ static void test_and_known_noop(void)
         // cmp x0, #100 ; b.hs 1f ; and w0, w0, #0x7f ; 1: ret
         { { 0xF101901Fu, 0x54000042u, 0x12001800u, 0xD65F03C0u }, 4, NOOP,
           "-> delete; w0 has no bits outside 0x7f (known 0x4 bytes back)" },
+        // A mask right after an ORR or EOR immediate, which bounds
+        // nothing itself (GCC PR 77729's lowercased byte).
+        // ldrb w0, [x1] ; orr w0, w0, #0x20 ; uxtb w0, w0 ; ret
+        { { 0x39400020u, 0x321B0000u, 0x53001C00u, 0xD65F03C0u }, 4, NOOP,
+          "-> delete; w0 has no bits outside 0xff (known 0x4 bytes back)" },
+        // ldrh w9, [x0] ; eor w9, w9, #0x8000 ; and w10, w9, #0xffff ; ret
+        { { 0x79400009u, 0x52110129u, 0x12003D2Au, 0xD65F03C0u }, 4, NOOP,
+          "-> mov w10, w9; w9 has no bits outside 0xffff (known 0x4 "
+          "bytes back)" },
+        // The ORR sets a bit outside the mask.
+        // ldrb w9, [x0] ; orr w9, w9, #0x100 ; and w10, w9, #0xff ; ret
+        { { 0x39400009u, 0x32180129u, 0x12001D2Au, 0xD65F03C0u }, 4, NONE, NULL },
         // Negatives: unknown bits, a known value (check_const_fold's), a
         // mask right after its producer (the pair folds'), a W form in
         // place over an unknown top half, the zero-extension

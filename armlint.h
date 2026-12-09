@@ -1209,8 +1209,9 @@ bool check_redundant_zext(armlint_state *state, const cs_insn *insn,
 //
 // A known value is check_const_fold's, an X-form keep-the-low-half mask
 // out of place check_and_lo32_mov's, and a mask or extract right after
-// the instruction that bounded its input is the pair folds' (the
-// AND/extend chain, the shift + AND extraction). An in-place
+// the AND, bitfield operation or W-form copy that bounded its input is
+// the pair folds' (the AND/extend chain, the shift + AND extraction);
+// one right after an ORR or EOR immediate is this check's. An in-place
 // zero-extension check_redundant_zext reports is that check's; this one
 // runs just before it, so its per-register zeroing facts still describe
 // the input. Reported as "AND/UBFX that known bits make a no-op", with

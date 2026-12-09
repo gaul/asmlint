@@ -3523,8 +3523,9 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
 * **Left to other checks:** a known value (check_const_fold folds it
   to a MOV of the result), an X-form keep-the-low-half mask out of
   place (check_and_lo32_mov's `mov Wd, Wn`), a mask or extract directly
-  after the instruction that bounded its input (the AND/extend chain
-  and the shift + AND extraction fold those pairs whole), and an
+  after the AND, bitfield operation or W-form copy that bounded its
+  input (the AND/extend chain and the shift + AND extraction fold
+  those pairs whole), and an
   in-place zero-extension the redundant zero-extension check reports.
   This check runs just before that one, whose per-register facts at
   that point still describe the input, and defers exactly when it
@@ -3571,6 +3572,24 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   else changed. rwfuzz's and mode follows a producer with one of the
   four now and then; treating them as passing the known bits through
   unmoved gives 770 mismatches.
+* **After ORR or EOR, 2026-12-08.** The pair exclusion matched every
+  logical immediate, so a mask directly after an ORR or EOR immediate
+  was dropped, though an ORR or EOR bounds nothing. GCC PR 77729's
+  lowercased byte is the shape:
+
+  ```
+  ldrb w0, [x1]
+  orr  w0, w0, #0x20
+  uxtb w0, w0           ->  delete
+  ```
+
+  Limiting the exclusion to AND and ANDS adds 2,027 findings on Debian
+  13's 3,990 files (28,923 to 30,950), 13 on Firefox's XUL and 4 on
+  librustc_driver; no other check's count moved. Three word-level
+  cases and two fixture positives cover it; `tools/rwfuzz and` now puts
+  an ORR or EOR of a low mask or one bit directly before the mask in a
+  quarter of its programs: 100,000 programs, 20,907 rewrites executed
+  (17,586 with the exclusion as it was), 0 mismatches.
 
 ## MOV + AND/ORR/EOR/ANDS (or BIC/ORN/EON/BICS) foldable to bitmask immediate
 

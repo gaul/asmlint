@@ -848,8 +848,9 @@ static void plant_fold(void)
 }
 
 // and: bits of r bounded -- by a producer, a TST + B.NE, a TBNZ, or a
-// CMP + B.HS -- a gap, and an AND/UBFX of r, in place or not, whose mask
-// may or may not cover them.
+// CMP + B.HS -- a gap, now and then an ORR or EOR immediate of r, and
+// an AND/UBFX of r, in place or not, whose mask may or may not cover
+// them.
 static void plant_and(void)
 {
     unsigned r = body_reg();
@@ -905,6 +906,17 @@ static void plant_and(void)
         }
     }
     plant_gap();
+    if (rr(4) == 0) {
+        // An ORR or EOR of a low mask or one bit directly before the
+        // mask: it bounds nothing itself and passes the bound on, less
+        // the bits it may set.
+        bool g = rr(2) == 0;
+        uint32_t w = rr(2) == 0
+            ? and_bit(g, r, r, rr(g ? 64u : 32u))
+            : g ? and_x_low(r, r, lowmask_width(true))
+                : and_w_low(r, r, lowmask_width(false));
+        push(w | (rr(2) == 0 ? 0x20000000u : 0x40000000u));
+    }
     unsigned d = rr(2) == 0 ? r : body_reg();
     if (bit != 0 && bit < 32u && rr(2) == 0) {
         // The mask stopping at the bit the TBNZ found clear.

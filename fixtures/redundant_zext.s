@@ -70,7 +70,7 @@ _main:
 
     // Negative: ORR-imm can propagate the source's high bits; only
     // the generic W-form threshold applies (P = 32 > 8).
-    orr     w5, w6, #0xf
+    orr     w5, w17, #0xf
     uxtb    w5, w5
 
     ret

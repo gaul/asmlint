@@ -18094,10 +18094,14 @@ bool check_and_known_noop(armlint_state *state, const cs_insn *insn,
     // input is the pair folds' -- the AND/extend chain, the shift + AND
     // extraction -- and an in-place zero-extension the redundant
     // zero-extension check reports is its (that check runs next and has
-    // not yet seen this instruction).
+    // not yet seen this instruction). Of the logical immediates only
+    // AND and ANDS bound anything: an ORR or EOR passes on what its
+    // input was bounded to.
     uint32_t src = state->kv_src_op[rn];
+    unsigned src_opc = (src >> 29) & 3u;
     if (state->kv_src_offset[rn] + 4u == offset
-            && ((src & 0x1F800000u) == 0x12000000u
+            && (((src & 0x1F800000u) == 0x12000000u
+                    && (src_opc == 0 || src_opc == 3u))
                 || (src & 0x1F800000u) == 0x13000000u
                 || (src & 0x7FE0FFE0u) == 0x2A0003E0u)) {
         return false;

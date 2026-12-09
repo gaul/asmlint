@@ -37,6 +37,25 @@ _main:
     and     w9, w9, #0x7fffffff
     ret
 
+    // 5d) A mask right after an ORR or EOR immediate, which bounds
+    //     nothing itself: GCC PR 77729's lowercased byte, and a
+    //     halfword with its sign bit flipped.
+    ldrb    w0, [x1]
+    orr     w0, w0, #0x20
+    uxtb    w0, w0
+    ret
+
+    ldrh    w9, [x0]
+    eor     w9, w9, #0x8000
+    and     w10, w9, #0xffff
+    ret
+
+    // 5e) The ORR sets a bit outside the mask: no fold.
+    ldrb    w9, [x0]
+    orr     w9, w9, #0x100
+    and     w10, w9, #0xff
+    ret
+
     // Negatives:
     // 5a) An aligned value plus a multiple of its alignment is
     //     aligned: the known bits pass through the ADD.
