@@ -1,0 +1,54 @@
+index shift shared by register-offset accesses foldable into each at offset: 0x0 <_main>: -> delete; the 2 accesses index by x2, lsl #2 (3 instructions)
+  lsl x2, x2, #2
+  ldr w3, [x0, x2]
+  ldr w4, [x1, x2]
+
+index shift shared by register-offset accesses foldable into each at offset: 0x14 <_main+0x14>: -> delete; the 2 accesses index by x1, lsl #3 (4 instructions)
+  lsl x8, x1, #3
+  ldr x9, [x20, x8]
+  ... 1 instruction ...
+  str x9, [x20, x8]
+
+index shift shared by register-offset accesses foldable into each at offset: 0x28 <_main+0x28>: -> delete; the 2 accesses index by w0, uxtw #3 (4 instructions)
+  ubfiz x10, x0, #3, #0x20
+  str x20, [x6, x10]
+  ... 1 instruction ...
+  str xzr, [x7, x10]
+
+register write overwritten unread at offset: 0x38 <_main+0x38>: -> delete; x10 is overwritten before any read (1 instructions)
+  mov x10, x15
+  ... 1 instruction ...
+  ldr x10, [x0, x9, lsl #3]
+
+index extend shared by register-offset accesses foldable into each at offset: 0x3c <_main+0x3c>: -> delete; the 3 accesses index by w16, sxtw (4 instructions)
+  sxtw x9, w16
+  ldr x10, [x0, x9, lsl #3]
+  ldrb w12, [x1, x9]
+  ldr x9, [x4, x9]
+
+index shift shared by register-offset accesses foldable into each at offset: 0x4c <_main+0x4c>: -> delete; the 5 accesses index by x12, lsl #2 (6 instructions)
+  lsl x11, x12, #2
+  ldr w13, [x0, x11]
+  ldr w14, [x1, x11]
+  ldr s0, [x2, x11]
+  ... 2 more accesses ...
+
+register write overwritten unread at offset: 0x24 <_main+0x24>: -> delete; x8 is overwritten before any read (1 instructions)
+  mov x8, x15
+  ... 25 instructions ...
+  lsl x8, x1, #3
+
+index shift + register-offset LDR foldable into the load at offset: 0xe0 <_main+0xe0>: -> ldr w3, [x0, x2, lsl #2] (2 instructions)
+  lsl x2, x2, #2
+  ldr w3, [x0, x2]
+
+Optimization opportunities by type:
+       4  index shift shared by register-offset accesses foldable into each
+       2  register write overwritten unread
+       1  index extend shared by register-offset accesses foldable into each
+       1  index shift + register-offset LDR foldable into the load
+
+Optimization opportunities by function:
+       8  _main
+
+8 optimization opportunities in 60 instructions

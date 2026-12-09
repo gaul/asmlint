@@ -48,6 +48,11 @@ typedef struct {
 // per compare, and one for the flag reader.
 #define CCC_MAX_LINKS (ARMLINT_FINDING_LINES - 1)
 
+// check_shared_index: the accesses one finding rewrites (an edit each,
+// after the producer's deletion), and how many of them it prints.
+#define SHX_MAX_USES (ARMLINT_FINDING_EDITS - 1)
+#define SHX_SHOWN (ARMLINT_FINDING_LINES - 1)
+
 // Local value numbering (check_value_recompute): the numbered slots --
 // X0..X30 by encoding number, then SP and NZCV -- and the computations
 // remembered per region.
@@ -260,6 +265,23 @@ struct armlint_state {
     unsigned pending_smi_t;
     unsigned pending_smi_window;
     armlint_finding pending_smi_finding;
+
+    // check_shared_index: an index shift or extend pending the
+    // register-offset accesses that read its result, and the proof
+    // that nothing else does before it dies. rs_gone: the producer's
+    // source has been written, so no later access can name it.
+    bool pending_shx_active;
+    bool pending_shx_rs_gone;
+    unsigned pending_shx_rd;
+    unsigned pending_shx_rs;
+    unsigned pending_shx_kind;
+    unsigned pending_shx_shift;
+    unsigned pending_shx_uses;
+    unsigned pending_shx_window;
+    size_t pending_shx_use_off[SHX_SHOWN];
+    char pending_shx_use_text[SHX_SHOWN][ARMLINT_FINDING_LINE_LEN];
+    char pending_shx_disasm[ARMLINT_FINDING_LINE_LEN];
+    armlint_finding pending_shx_finding;
 
     // check_sign_clamp: CMP #0 / CMN #1 / TST of a register pending the
     // select right after it (scl_*), then the finding pending NZCV's
@@ -3070,6 +3092,7 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     state->pending_sam_active = false;
     state->smi_active = false;
     state->pending_smi_active = false;
+    state->pending_shx_active = false;
     state->scl_active = false;
     state->pending_scl_active = false;
     state->ccs_stage = 0;
@@ -24755,6 +24778,74 @@ static bool decode_ldr_reg_offset(uint32_t op, unsigned *out_size,
     return true;
 }
 
+// An instruction that only extends or scales an index: a 64-bit result
+// in Xd made from Xn or Wn alone (ZR as either is another check's
+// shape). kind: 0 SXTW, 1 a zero-extend (MOV Wd, Wm or UBFX #0, #32),
+// 2 LSL #k, 3 UBFIZ #k, #32, 4 SBFIZ #k, #32, with k from 1 to 4.
+static bool decode_index_producer(uint32_t op, unsigned *out_rd,
+                                  unsigned *out_rs, unsigned *out_kind,
+                                  unsigned *out_k)
+{
+    unsigned rd = op & 0x1Fu;
+    unsigned rs = (op >> 5) & 0x1Fu;
+    unsigned immr = (op >> 16) & 0x3Fu;
+    unsigned imms = (op >> 10) & 0x3Fu;
+    bool is_ubfm = (op & 0xFFC00000u) == 0xD3400000u;
+    bool is_sbfm = (op & 0xFFC00000u) == 0x93400000u;
+    unsigned k = (64u - immr) & 0x3Fu;
+    bool open = false;
+    unsigned kind = 0;
+    if ((op & 0xFFE0FFE0u) == 0x2A0003E0u) {
+        // MOV Wd, Wm (ORR Wd, WZR, Wm): the write clears the top half.
+        rs = (op >> 16) & 0x1Fu;
+        open = true;
+        kind = 1;
+        k = 0;
+    } else if ((is_ubfm || is_sbfm) && immr == 0 && imms == 31u) {
+        // SXTW Xd, Wn, or UBFX Xd, Xn, #0, #32.
+        open = true;
+        kind = is_sbfm ? 0u : 1u;
+        k = 0;
+    } else if ((is_ubfm || is_sbfm) && k >= 1 && k <= 4) {
+        // immr = 64 - k: LSL Xd, Xn, #k has imms = 63 - k, and
+        // UBFIZ/SBFIZ Xd, Xn, #k, #32 has imms = 31. A 32-bit LSL is
+        // not taken: it wraps at 32 bits where the access's scaling
+        // does not.
+        if (is_ubfm && imms == 63u - k) {
+            open = true;
+            kind = 2;
+        } else if (imms == 31u) {
+            open = true;
+            kind = is_ubfm ? 3u : 4u;
+        }
+    }
+    if (!open || rd == 31 || rs == 31) {
+        return false;
+    }
+    *out_rd = rd;
+    *out_rs = rs;
+    *out_kind = kind;
+    *out_k = k;
+    return true;
+}
+
+// The index operand an access takes once a producer of that kind is
+// folded into it: the producer's source, extended and scaled.
+static void format_folded_index(char *buf, size_t bufsz, unsigned kind,
+                                unsigned rs, unsigned shift,
+                                const mem_access *a)
+{
+    if (kind == 2u) {
+        snprintf(buf, bufsz, "x%u, lsl #%u", rs, shift);
+        return;
+    }
+    bool is_signed = kind == 0u || kind == 4u;
+    int n = snprintf(buf, bufsz, "w%u, %s", rs, is_signed ? "sxtw" : "uxtw");
+    if (kind >= 3u || a->s != 0) {
+        snprintf(buf + n, bufsz - (size_t)n, " #%u", a->scale);
+    }
+}
+
 // === index extend or shift + register-offset access -> its index ===
 //
 // A register offset extends a word index and scales it by the access
@@ -24823,18 +24914,8 @@ bool check_index_ldr_fold(armlint_state *state, const cs_insn *insn,
             clear_finding_strings(out);
 
             char index_buf[24];
-            if (kind == 2u) {
-                snprintf(index_buf, sizeof(index_buf), "x%u, lsl #%u",
-                    state->sxl_rs, state->sxl_shift);
-            } else {
-                bool is_signed = kind == 0u || kind == 4u;
-                int n = snprintf(index_buf, sizeof(index_buf), "w%u, %s",
-                    state->sxl_rs, is_signed ? "sxtw" : "uxtw");
-                if (kind >= 3u || a.s != 0) {
-                    snprintf(index_buf + n, sizeof(index_buf) - (size_t)n,
-                        " #%u", a.scale);
-                }
-            }
+            format_folded_index(index_buf, sizeof(index_buf), kind,
+                                state->sxl_rs, state->sxl_shift, &a);
             snprintf(out->detail, sizeof(out->detail),
                 "-> %s %s, [%s, %s]",
                 a.mnem, a.rt_buf, base_buf, index_buf);
@@ -24853,42 +24934,9 @@ bool check_index_ldr_fold(armlint_state *state, const cs_insn *insn,
         state->sxl_pending = false;
     }
 
-    // (2) Try to open. Every producer is a 64-bit result in Xd made
-    //     from Xn or Wn alone; ZR as either is another check's shape.
-    unsigned rd = op & 0x1Fu;
-    unsigned rs = (op >> 5) & 0x1Fu;
-    unsigned immr = (op >> 16) & 0x3Fu;
-    unsigned imms = (op >> 10) & 0x3Fu;
-    bool is_ubfm = (op & 0xFFC00000u) == 0xD3400000u;
-    bool is_sbfm = (op & 0xFFC00000u) == 0x93400000u;
-    unsigned k = (64u - immr) & 0x3Fu;
-    bool open = false;
-    unsigned kind = 0;
-    if ((op & 0xFFE0FFE0u) == 0x2A0003E0u) {
-        // MOV Wd, Wm (ORR Wd, WZR, Wm): the write clears the top half.
-        rs = (op >> 16) & 0x1Fu;
-        open = true;
-        kind = 1;
-        k = 0;
-    } else if ((is_ubfm || is_sbfm) && immr == 0 && imms == 31u) {
-        // SXTW Xd, Wn, or UBFX Xd, Xn, #0, #32.
-        open = true;
-        kind = is_sbfm ? 0u : 1u;
-        k = 0;
-    } else if ((is_ubfm || is_sbfm) && k >= 1 && k <= 4) {
-        // immr = 64 - k: LSL Xd, Xn, #k has imms = 63 - k, and
-        // UBFIZ/SBFIZ Xd, Xn, #k, #32 has imms = 31. A 32-bit LSL is
-        // not taken: it wraps at 32 bits where the access's scaling
-        // does not.
-        if (is_ubfm && imms == 63u - k) {
-            open = true;
-            kind = 2;
-        } else if (imms == 31u) {
-            open = true;
-            kind = is_ubfm ? 3u : 4u;
-        }
-    }
-    if (open && rd != 31 && rs != 31) {
+    // (2) Try to open.
+    unsigned rd, rs, kind, k;
+    if (decode_index_producer(op, &rd, &rs, &kind, &k)) {
         state->sxl_pending = true;
         state->sxl_rd = rd;
         state->sxl_rs = rs;
@@ -24900,6 +24948,193 @@ bool check_index_ldr_fold(armlint_state *state, const cs_insn *insn,
     }
 
     return produced;
+}
+
+// === index extend or shift shared by register-offset accesses ===
+//
+// The same producers, read by two or more accesses and nothing else:
+//   lsl x2, x2, #2
+//   ldr w3, [x0, x2]       -> ldr w3, [x0, x2, lsl #2]
+//   ldr w4, [x1, x2]       -> ldr w4, [x1, x2, lsl #2]
+// Each access takes the producer's source as its own index and the
+// producer goes. check_index_ldr_fold has the single access directly
+// after the producer; its proof that the index dies fails at a second
+// read, which is where this one starts.
+
+// The proof is over: report when two accesses or more were rewritten.
+static bool shx_finish(armlint_state *state, armlint_finding *out)
+{
+    state->pending_shx_active = false;
+    unsigned uses = state->pending_shx_uses;
+    if (uses < 2u) {
+        return false;
+    }
+    armlint_finding *f = &state->pending_shx_finding;
+    unsigned kind = state->pending_shx_kind;
+    char index[24];
+    mem_access any = { 0 };
+    any.scale = state->pending_shx_shift;
+    format_folded_index(index, sizeof(index), kind, state->pending_shx_rs,
+                        state->pending_shx_shift, &any);
+    if (kind <= 1u) {
+        snprintf(f->detail, sizeof(f->detail),
+            "-> delete; the %u accesses index by w%u, %s", uses,
+            state->pending_shx_rs, kind == 0u ? "sxtw" : "uxtw");
+    } else {
+        snprintf(f->detail, sizeof(f->detail),
+            "-> delete; the %u accesses index by %s", uses, index);
+    }
+    // The producer and the accesses, with the gaps marked when every
+    // line fits, then without, then the first accesses and a count.
+    unsigned shown = uses < SHX_SHOWN ? uses : SHX_SHOWN;
+    unsigned gaps = 0;
+    size_t prev = f->start_offset;
+    for (unsigned i = 0; i < shown; i++) {
+        gaps += state->pending_shx_use_off[i] != prev + 4u ? 1u : 0u;
+        prev = state->pending_shx_use_off[i];
+    }
+    bool mark = uses <= SHX_SHOWN
+        && 1u + uses + gaps <= ARMLINT_FINDING_LINES;
+    unsigned k = 0;
+    snprintf(f->lines[k++], sizeof(f->lines[0]), "%s",
+        state->pending_shx_disasm);
+    prev = f->start_offset;
+    for (unsigned i = 0; i < shown; i++) {
+        size_t at = state->pending_shx_use_off[i];
+        if (uses > SHX_SHOWN && i + 1u == shown) {
+            snprintf(f->lines[k++], sizeof(f->lines[0]),
+                "... %u more accesses ...", uses - i);
+            break;
+        }
+        if (mark && at != prev + 4u) {
+            unsigned gap = (unsigned)((at - prev) / 4u - 1u);
+            snprintf(f->lines[k++], sizeof(f->lines[0]),
+                "... %u instruction%s ...", gap, gap == 1 ? "" : "s");
+        }
+        snprintf(f->lines[k++], sizeof(f->lines[0]), "%s",
+            state->pending_shx_use_text[i]);
+        prev = at;
+    }
+    *out = *f;
+    return true;
+}
+
+bool armlint_advance_pending_shx(armlint_state *state, const cs_insn *insn,
+                                 size_t offset, armlint_finding *out)
+{
+    if (!state->pending_shx_active) {
+        return false;
+    }
+    if (insn->size != 4) {
+        state->pending_shx_active = false;
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+    unsigned rd = state->pending_shx_rd;
+    unsigned rs = state->pending_shx_rs;
+    unsigned kind = state->pending_shx_kind;
+    armlint_finding *f = &state->pending_shx_finding;
+    mem_access a = { 0 };
+    bool done;
+    if (decode_reg_offset_access(op, &a) && a.rm == rd) {
+        // An access indexed by the result. It folds under
+        // check_index_ldr_fold's conditions -- the index read whole,
+        // an extend keeping the access's scale bit, a shift needing an
+        // unscaled access of its own size, the result neither the base
+        // nor a stored register -- and while the producer's source
+        // still holds what the producer read. An index scaled by 2
+        // or 16 is refused: cores with a slow LSL #1 and #4 in an
+        // address pay for it at every access, where the producer paid
+        // once (LLVM's addr-lsl-slow-14 declines the same fold).
+        bool scaled = kind >= 2u || a.s != 0;
+        if ((a.option | 4u) != 7u || a.rn == rd
+                || (scaled && (a.scale == 1u || a.scale == 4u))
+                || (kind >= 2u
+                    && (a.s != 0 || a.scale != state->pending_shx_shift))
+                || (a.is_store && !a.is_fp && a.rt == rd)
+                || state->pending_shx_rs_gone
+                || state->pending_shx_uses >= SHX_MAX_USES) {
+            state->pending_shx_active = false;
+            return false;
+        }
+        char base[8], index[24];
+        format_base_reg(base, sizeof(base), a.rn);
+        format_folded_index(index, sizeof(index), kind, rs,
+                            state->pending_shx_shift, &a);
+        finding_replace(f, offset, "%s %s, [%s, %s]", a.mnem, a.rt_buf,
+                        base, index);
+        f->insn_count = (unsigned)((offset - f->start_offset) / 4u + 1u);
+        unsigned u = state->pending_shx_uses++;
+        if (u < SHX_SHOWN) {
+            state->pending_shx_use_off[u] = offset;
+            snprintf(state->pending_shx_use_text[u],
+                sizeof(state->pending_shx_use_text[0]), "%s %s",
+                insn->mnemonic, insn->op_str);
+        }
+        // An integer load into the index register ends its life here.
+        done = !a.is_store && !a.is_fp && a.rt == rd;
+    } else {
+        int64_t target = -1;
+        bool conditional = false;
+        bool branch = direct_branch_target(op, offset, &target,
+                                           &conditional);
+        int r = bts_reg_step(state, insn, op, branch, target, conditional,
+                             rd);
+        if (r < 0) {
+            state->pending_shx_active = false;
+            return false;
+        }
+        done = r > 0;
+    }
+    if (done) {
+        return shx_finish(state, out);
+    }
+    if (rs != rd && insn_writes_reg(insn, (int)rs)) {
+        state->pending_shx_rs_gone = true;
+    }
+    if (--state->pending_shx_window == 0) {
+        state->pending_shx_active = false;
+    }
+    return false;
+}
+
+bool check_shared_index(armlint_state *state, const cs_insn *insn,
+                        size_t offset, armlint_finding *out)
+{
+    (void)out;      // emission goes through armlint_advance_pending_shx
+    if (insn->size != 4) {
+        return false;
+    }
+    // One proof at a time: a producer met while an earlier one's
+    // accesses are being collected is left alone.
+    if (state->pending_shx_active && state->pending_shx_uses != 0) {
+        return false;
+    }
+    unsigned rd, rs, kind, k;
+    if (!decode_index_producer(insn_word(insn), &rd, &rs, &kind, &k)) {
+        return false;
+    }
+    armlint_finding *f = &state->pending_shx_finding;
+    f->name = kind <= 1u
+        ? "index extend shared by register-offset accesses foldable "
+          "into each"
+        : "index shift shared by register-offset accesses foldable "
+          "into each";
+    f->start_offset = offset;
+    f->insn_count = 1;
+    clear_finding_strings(f);
+    finding_delete(f, offset);
+    state->pending_shx_active = true;
+    state->pending_shx_rs_gone = false;
+    state->pending_shx_rd = rd;
+    state->pending_shx_rs = rs;
+    state->pending_shx_kind = kind;
+    state->pending_shx_shift = k;
+    state->pending_shx_uses = 0;
+    state->pending_shx_window = LIVENESS_WINDOW;
+    snprintf(state->pending_shx_disasm, sizeof(state->pending_shx_disasm),
+        "%s %s", insn->mnemonic, insn->op_str);
+    return false;
 }
 
 // === index shift + ADD #imm + register-offset access -> scaled index ===
@@ -29862,6 +30097,7 @@ const armlint_check_fn armlint_check_registry[] = {
     armlint_advance_pending_bts,
     armlint_advance_pending_sam,
     armlint_advance_pending_smi,
+    armlint_advance_pending_shx,
     armlint_advance_pending_sdc,
     armlint_advance_pending_fp,
     armlint_advance_pending_fp2,
@@ -29938,6 +30174,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_bit_test_lsr,
     check_shift_amount_neg,
     check_shift_mask_index,
+    check_shared_index,
     check_aut_ret,
     check_br_x30,
     check_branch_to_next,

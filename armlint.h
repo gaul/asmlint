@@ -2768,6 +2768,31 @@ bool check_shift_mask_index(armlint_state *state, const cs_insn *insn,
 bool armlint_advance_pending_smi(armlint_state *state, const cs_insn *insn,
                                  size_t offset, armlint_finding *out);
 
+// Detect an index extend or shift (check_index_ldr_fold's five
+// producers) whose result is read by two or more register-offset
+// accesses and by nothing else before it dies: each access takes the
+// producer's source as its own extended or scaled index and the
+// producer goes (GCC PR 114510),
+//   lsl x2, x2, #2
+//   ldr w3, [x0, x2]       -> ldr w3, [x0, x2, lsl #2]
+//   ldr w4, [x1, x2]       -> ldr w4, [x1, x2, lsl #2]
+// Every access must fold as the single one does there: the index read
+// whole (LSL/UXTX or SXTX), a shift's access unscaled and of the
+// shift's size, the result neither the base nor a stored register.
+// An index scaled by 2 or 16 is not taken: LSL #1 and #4 in an address
+// are slow on many cores (LLVM's addr-lsl-slow-14), a cost the
+// producer pays once and the accesses would each pay.
+// The producer's source must still hold its value at each access, and
+// any other read of the result, on either edge of a branch, ends the
+// match; the proof runs in armlint_advance_pending_shx. At most seven
+// accesses. Reported as "index shift shared by register-offset
+// accesses foldable into each", or "index extend shared by ..." for
+// SXTW and the zero-extends.
+bool check_shared_index(armlint_state *state, const cs_insn *insn,
+                        size_t offset, armlint_finding *out);
+bool armlint_advance_pending_shx(armlint_state *state, const cs_insn *insn,
+                                 size_t offset, armlint_finding *out);
+
 // Three-operand SHA3 logic synthesis (gated on ARMLINT_FEATURE_SHA3;
 // silent otherwise). FEAT_SHA3 -- optional from Armv8.2, never
 // mandatory -- carries four instructions that are general bit-mixing

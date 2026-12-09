@@ -1297,7 +1297,7 @@ static void plant_mem_shape(unsigned shape);
 // its slots past the first are no landing place for a branch -- unless
 // the plant says otherwise (mem_open), its accesses all through x28.
 // plant_mem_shape's shape 13 is its default.
-#define MEM_SHAPES 26u
+#define MEM_SHAPES 27u
 
 static bool mem_open;
 
@@ -2208,6 +2208,89 @@ static void plant_mem_shape(unsigned shape)
         if (t != idx) {
             mostly_kill(t);
         }
+        break;
+    }
+    case 26: {
+        // An index extended or shifted once and read by two to four
+        // register-offset accesses -- the shared-index fold's -- with
+        // gaps; now and then an access of another size, a shifted
+        // index scaled again by its access, one whose data
+        // register is the index (a load ends it, a store must refuse),
+        // another read of the index, or the producer's source
+        // overwritten between two accesses. A word index carries bits
+        // above the word; a signed or full-register one is now and
+        // then negative.
+        static const struct { const char *ld, *st; char reg; unsigned s; }
+            ak[] = {
+            { "ldr", "str", 'x', 3 }, { "ldr", "str", 'w', 2 },
+            { "ldrh", "strh", 'w', 1 }, { "ldrsw", NULL, 'x', 2 },
+            { "ldrb", "strb", 'w', 0 }, { "ldr", "str", 'd', 3 },
+            { "ldr", "str", 's', 2 }, { "ldr", "str", 'q', 4 },
+        };
+        // MOV W, UBFX, SXTW, LSL, UBFIZ, SBFIZ.
+        unsigned how = rr(6);
+        bool word = how != 3;
+        bool neg = how == 2 || how == 3 || how == 5;
+        unsigned x = rr(4) == 0 ? i : t;
+        unsigned j0 = rr(8);
+        unsigned sh = rr(8) == 0 ? 1u + rr(4)
+                    : ak[j0].s != 0 ? ak[j0].s : 3u;
+        int v = neg ? (int)rr(64) - 32 : (int)rr(32);
+        if (how >= 3 && sh == 4u) {
+            v /= 2;         // within the buffer once scaled by 16
+        }
+        push_text("mov %c%u, #%d", word ? 'w' : 'x', i, v);
+        if (word) {
+            push_text("movk x%u, #0x%x, lsl #32", i, 1u + rr(0xFFFFu));
+        }
+        switch (how) {
+        case 0: push_text("mov w%u, w%u", x, i); break;
+        case 1: push_text("ubfx x%u, x%u, #0, #32", x, i); break;
+        case 2: push_text("sxtw x%u, w%u", x, i); break;
+        case 3: push_text("lsl x%u, x%u, #%u", x, i, sh); break;
+        case 4: push_text("ubfiz x%u, x%u, #%u, #32", x, i, sh); break;
+        default: push_text("sbfiz x%u, x%u, #%u, #32", x, i, sh); break;
+        }
+        for (unsigned u = 2u + rr(3); u > 0; u--) {
+            if (rr(3) == 0) {
+                push_clear_gap(1u << x | 1u << i);
+            }
+            if (x != i && rr(16) == 0) {
+                push_text("mov x%u, #8", i);
+            }
+            if (rr(16) == 0) {
+                push_text("add x%u, x%u, #1",
+                          reg_outside(1u << x | 1u << i), x);
+            }
+            // The size: for a shift the one it scales by, for an
+            // extend any; now and then another.
+            unsigned j = rr(8);
+            if (how >= 3 && rr(8) != 0) {
+                while (ak[j].s != sh && sh <= 4u) {
+                    j = (j + 1u) % 8u;
+                }
+            }
+            bool st = rr(2) == 0 && ak[j].st != NULL;
+            bool fp = ak[j].reg != 'w' && ak[j].reg != 'x';
+            unsigned d = fp ? rr(8)
+                : rr(8) == 0 ? x : reg_outside(1u << x | 1u << i);
+            const char *mnem = st ? ak[j].st : ak[j].ld;
+            // Scaled by the access as well: an extend's index mostly,
+            // a shift's (which the fold must refuse) when the product
+            // stays inside the buffer.
+            int reach = (v < 0 ? -v : v) << (ak[j].s + (how >= 3 ? sh : 0u));
+            if (ak[j].s != 0 && ak[j].s <= 3u && reach <= 256
+                    && rr(how <= 2 ? 2 : 3) == 0) {
+                push_text("%s %c%u, [x28, x%u, lsl #%u]", mnem, ak[j].reg,
+                          d, x, ak[j].s);
+            } else {
+                push_text("%s %c%u, [x28, x%u]", mnem, ak[j].reg, d, x);
+            }
+            if (!fp && !st && d == x) {
+                break;      // the index is now whatever was loaded
+            }
+        }
+        mostly_kill(x);
         break;
     }
     default: {
@@ -6004,24 +6087,24 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 129, 139, 50, 50, 177, 50, 50, 50, 50, 50, 132, 59,
-    // mem 0..25
-    51, 200, 200, 68, 50, 50, 200, 50, 72, 159, 66, 142,
-    200, 93, 51, 51, 55, 72, 60, 200, 68, 145, 200, 200,
-    50, 64,
+    50, 128, 138, 50, 50, 182, 50, 50, 50, 50, 50, 128, 59,
+    // mem 0..26
+    50, 200, 200, 53, 50, 50, 200, 50, 71, 160, 66, 140,
+    200, 91, 50, 50, 54, 71, 60, 200, 67, 144, 200, 200,
+    50, 63, 190,
     // arith 0..48
-    200, 200, 125, 125, 200, 183, 154, 60, 73, 200, 200, 200,
-    125, 200, 50, 200, 200, 138, 200, 200, 191, 200, 145, 50,
-    142, 50, 90, 50, 54, 160, 52, 50, 128, 50, 68, 63,
-    64, 50, 50, 56, 138, 50, 50, 200, 58, 86, 134, 70,
+    200, 200, 123, 124, 200, 181, 152, 59, 75, 200, 200, 200,
+    121, 200, 50, 200, 200, 134, 200, 200, 186, 200, 138, 50,
+    138, 50, 88, 50, 54, 154, 52, 50, 126, 50, 67, 63,
+    62, 50, 50, 55, 132, 50, 50, 200, 58, 85, 138, 69,
     130,
     // fp 0..17
-    77, 93, 51, 53, 50, 55, 137, 78, 50, 50, 59, 109,
-    50, 62, 50, 104, 70, 74,
+    76, 91, 50, 52, 50, 55, 136, 76, 50, 50, 58, 108,
+    50, 62, 50, 106, 70, 72,
     // lse 0..2
     50, 50, 50,
     // frame 0..5
-    50, 50, 50, 58, 50, 50,
+    50, 50, 50, 57, 50, 50,
 };
 
 // The weights all draws its shapes by, as running totals: shape_weights,

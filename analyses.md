@@ -6692,6 +6692,72 @@ there, so they would want the pool bit alone.
   a shift other than the access's scale one time in eight, which the
   check must refuse.
 
+## index shift shared by register-offset accesses foldable into each
+
+* The [index shift](#index-shift--register-offset-ldr-foldable-into-the-load)
+  and index extend folds, for a result that two or more accesses read.
+  Each access takes the producer's source as its own scaled or extended
+  index, and the producer goes:
+
+  ```
+  lsl x2, x2, #2
+  ldr w3, [x0, x2]       ->  ldr w3, [x0, x2, lsl #2]
+  ldr w4, [x1, x2]       ->  ldr w4, [x1, x2, lsl #2]
+
+  lsl x1, x1, #3         ; GCC's cc1: one element read,
+  ldr x2, [x24, x1]      ->  ldr x2, [x24, x1, lsl #3]
+  ...                    ; changed,
+  str x0, [x24, x1]      ->  str x0, [x24, x1, lsl #3]
+
+  ubfiz x0, x0, #3, #32
+  str x20, [x6, x0]      ->  str x20, [x6, w0, uxtw #3]
+  str xzr, [x1, x0]      ->  str xzr, [x1, w0, uxtw #3]
+  ```
+
+  GCC 14 keeps the shift once it has a second use, which GCC PR 114510
+  reports as a regression from GCC 13. The producers are the single-use
+  folds' five: `lsl`, `ubfiz #k, #32` and `sbfiz #k, #32`, reported
+  under this name, and `sxtw` and the zero-extends (`mov wd, ws`,
+  `ubfx xd, xs, #0, #32`), reported as "index extend shared by
+  register-offset accesses foldable into each".
+* Constraints checked:
+  * Every read of the result, until it is overwritten, is a
+    register-offset access that folds as the single one does: the
+    index read whole (`lsl`/`uxtx` or `sxtx`), a shift's access
+    unscaled and of the shift's size, the result neither the base nor
+    a stored register. An integer load into the result ends its life
+    and counts as an access. Any other read ends the match, on either
+    edge of a branch; under `-m aapcs64` a call or return ends a
+    scratch register.
+  * The producer's source still holds its value at each access: a
+    write to it, when the producer wrote another register, refuses
+    any later access.
+  * An index scaled by 2 or by 16 is not taken. `lsl #1` and `lsl #4`
+    in an address cost an extra cycle on many cores; the producer pays
+    for the shift once, and the rewrite would pay at every access.
+    LLVM declines the same fold under its `addr-lsl-slow-14` tuning,
+    and with those scales allowed librustc_driver had 58 findings, 57
+    of them `lsl #4` under a Q-register load and store.
+  * At most seven accesses, an edit each. A branch into the window
+    drops the finding, as for every multi-instruction rewrite.
+* Corpus, 2026-12-08 (`-m aapcs64` in parentheses): Debian 13 on the
+  Pi 5 7,835 shifts (7,960) and 225 extends (236); libgallium 568,
+  libz3 434, GCC's cc1, cc1plus, lto1 and lto-dump about 345 each. By
+  producer: `lsl` 5,780, `sbfiz` 1,038, `ubfiz` 1,017, `sxtw` 131,
+  zero-extends 94. 7,207 have two accesses, 594 three, 259 four or
+  more. librustc_driver: 1 and 1 (5 and 5). Firefox XUL: 0 and 3. No
+  other count changed.
+* **Verification.** `test_shared_index` (13 word-level cases),
+  `fixtures/shared_index.s`, and rwfuzz's mem shape 26: an index
+  extended or shifted once and read by two to four accesses, now and
+  then one of another size, a shifted index scaled again, the index
+  stored or read otherwise, or the source overwritten between two
+  accesses. 100,000 programs under each name: 1,464 and 2,853 rewrites
+  executed, 0 mismatches. Removing the source-overwritten test, the
+  stored-index test, the other-read test or the unscaled-access test
+  gives mismatches; removing the size test gives a rewrite that does
+  not assemble.
+
 ## shift + AND + register-offset access foldable to UBFX + scaled index
 
 * A field shifted down and masked to a multiple of an access's size,

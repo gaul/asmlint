@@ -59,12 +59,15 @@ static bool g_selects_uncounted;
 // own word inside the window, and each replacement spelled in the
 // detail or the lines, so the edits are the advice a reader sees --
 // but for the findings that show the advice in another form: a
-// constant the one-instruction MOV of which is the rewrite, and the
-// new address of each access a multi-use ADD fold rebases.
+// constant the one-instruction MOV of which is the rewrite, the new
+// address of each access a multi-use ADD fold rebases, and the index
+// each access of a shared shift or extend takes.
 // Tallied by name for edit_coverage().
 static const char *const kEditsUnshown[] = {
     "suboptimal MOVZ/MOVK sequence",
     "ADD foldable into every access it feeds",
+    "index shift shared by register-offset accesses foldable into each",
+    "index extend shared by register-offset accesses foldable into each",
     NULL,
 };
 
@@ -6199,6 +6202,76 @@ static void test_shift_amount_neg(void)
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         check_word_case("shift amount neg", i, kName, cases[i].words,
+                        cases[i].n, cases[i].expect, cases[i].detail);
+    }
+}
+
+static void test_shared_index(void)
+{
+    static const char kShift[] =
+        "index shift shared by register-offset accesses foldable into each";
+    static const char kExtend[] =
+        "index extend shared by register-offset accesses foldable into each";
+    const uint32_t lsl_x2_x2_2 = 0xD37EF442u, lsl_x2_x5_2 = 0xD37EF4A2u;
+    const uint32_t lsl_x2_x2_3 = 0xD37DF042u;
+    const uint32_t ldr_w3_x0_x2 = 0xB8626803u, ldr_w4_x1_x2 = 0xB8626824u;
+    const uint32_t ldr_x3_x0_x2 = 0xF8626803u;
+    const uint32_t mov_x2_0 = 0xD2800002u, mov_x5_1 = 0xD2800025u;
+    const struct {
+        const char *name;
+        uint32_t words[6];
+        size_t n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // 0: GCC PR 114510: one shift, two accesses.
+        {kShift, {lsl_x2_x2_2, ldr_w3_x0_x2, ldr_w4_x1_x2, mov_x2_0}, 4, 1,
+         "-> delete; the 2 accesses index by x2, lsl #2"},
+        // 1: sxtw x9, w8 ; ldr x10, [x0, x9, lsl #3] ; ldrb w12, [x1, x9]
+        //    ; ldr x9, [x4, x9] -- the last load ends the index.
+        {kExtend, {0x93407D09u, 0xF869780Au, 0x3869682Cu, 0xF8696889u}, 4, 1,
+         "-> delete; the 3 accesses index by w8, sxtw"},
+        // 2: ubfiz x1, x0, #3, #32 ; str x20, [x6, x1] ; add x5, x5, #1
+        //    ; str xzr, [x7, x1] ; mov x1, #0
+        {kShift, {0xD37D7C01u, 0xF82168D4u, 0x910004A5u, 0xF82168FFu,
+                  0xD2800001u}, 5, 1,
+         "-> delete; the 2 accesses index by w0, uxtw #3"},
+        // 3: FP accesses, the shift into another register.
+        //    lsl x2, x5, #3 ; ldr d0, [x0, x2] ; str d0, [x1, x2]
+        {kShift, {0xD37DF0A2u, 0xFC626800u, 0xFC226820u, mov_x2_0}, 4, 1,
+         "-> delete; the 2 accesses index by x5, lsl #3"},
+        // 4: the source overwritten after the last access.
+        {kShift, {lsl_x2_x5_2, ldr_w3_x0_x2, ldr_w4_x1_x2, mov_x5_1,
+                  mov_x2_0}, 5, 1,
+         "-> delete; the 2 accesses index by x5, lsl #2"},
+        // 5: ... and between the two.
+        {kShift, {lsl_x2_x5_2, ldr_w3_x0_x2, mov_x5_1, ldr_w4_x1_x2,
+                  mov_x2_0}, 5, 0, NULL},
+        // 6: one access (check_index_ldr_fold's when adjacent).
+        {kShift, {lsl_x2_x2_2, 0x910004A5u, ldr_w3_x0_x2, mov_x2_0}, 4, 0,
+         NULL},
+        // 7: another read of the index: add x5, x2, #1.
+        {kShift, {lsl_x2_x2_2, ldr_w3_x0_x2, ldr_w4_x1_x2, 0x91000445u,
+                  mov_x2_0}, 5, 0, NULL},
+        // 8: an access of another size: ldr x4, [x1, x2].
+        {kShift, {lsl_x2_x2_2, ldr_w3_x0_x2, 0xF8626824u, mov_x2_0}, 4, 0,
+         NULL},
+        // 9: scaled by 2, slow in an address on many cores.
+        //    lsl x2, x2, #1 ; ldrh w3, [x0, x2] ; ldrh w4, [x1, x2]
+        {kShift, {0xD37FF842u, 0x78626803u, 0x78626824u, mov_x2_0}, 4, 0,
+         NULL},
+        // 10: the index as a base: ldr x4, [x2, x2].
+        {kShift, {lsl_x2_x2_3, ldr_x3_x0_x2, 0xF8626844u, mov_x2_0}, 4, 0,
+         NULL},
+        // 11: the index stored: str x2, [x1, x2].
+        {kShift, {lsl_x2_x2_3, ldr_x3_x0_x2, 0xF8226822u, mov_x2_0}, 4, 0,
+         NULL},
+        // 12: the index not shown dead (a return).
+        {kShift, {lsl_x2_x2_2, ldr_w3_x0_x2, ldr_w4_x1_x2, 0xD65F03C0u}, 4,
+         0, NULL},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        check_word_case("shared index", i, cases[i].name, cases[i].words,
                         cases[i].n, cases[i].expect, cases[i].detail);
     }
 }
@@ -26053,6 +26126,7 @@ int main(void)
     test_and_ext_chain();
     test_wshift_sxtw_fold();
     test_shift_amount_neg();
+    test_shared_index();
     test_shift_mask_index();
     test_sign_clamp();
     test_cond_sub_fold();
