@@ -1,0 +1,35 @@
+mask or extend read only by narrower stores at offset: 0x0 <_main>: -> delete; w3 is read only by stores of 16 bits or fewer (2 instructions)
+  and w3, w3, #0xffff
+  strh w3, [x0]
+
+mask or extend read only by narrower stores at offset: 0xc <_main+0xc>: -> strb w0, [x2, #5] (2 instructions)
+  uxtb w1, w0
+  strb w1, [x2, #5]
+
+mask or extend read only by narrower stores at offset: 0x18 <_main+0x18>: -> delete; the 2 stores write w0 (4 instructions)
+  sxth w1, w0
+  ... 1 instruction ...
+  strh w1, [x2, x4, lsl #1]
+  strb w1, [x5]
+
+mask or extend read only by narrower stores at offset: 0x2c <_main+0x2c>: -> delete; the 2 stores write w7 (3 instructions)
+  sxtw x6, w7
+  str w6, [x0]
+  stur w6, [x0, #-7]
+
+mask or extend read only by narrower stores at offset: 0x3c <_main+0x3c>: -> delete; w3 is read only by stores of 12 bits or fewer (2 instructions)
+  and w3, w3, #0xfff
+  strb w3, [x0, #1]
+
+redundant zero-extension after zeroing op at offset: 0x98 <_main+0x98>: and w3, w3, #0xff is a no-op (bits >= 8 already zero) (2 instructions)
+  ldrb w3, [x0]
+  and w3, w3, #0xff
+
+Optimization opportunities by type:
+       5  mask or extend read only by narrower stores
+       1  redundant zero-extension after zeroing op
+
+Optimization opportunities by function:
+       6  _main
+
+6 optimization opportunities in 43 instructions

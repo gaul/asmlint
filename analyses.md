@@ -1119,6 +1119,65 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   [AND/extend chain](#andextend-chain-foldable-to-one) fold's, which
   reports `uxtb w0, w1`, and the load shape is reported by neither.
 
+## mask or extend read only by narrower stores
+
+* A store writes the low bits of its data register. A mask or extend
+  that keeps at least those bits, made only to be stored, changes
+  nothing the store writes:
+
+  ```
+  and  w3, w3, #0xffff
+  strh w3, [x0]            ->  delete the AND
+
+  uxtb w1, w0
+  strb w1, [x2, #5]        ->  strb w0, [x2, #5]
+
+  sxth w1, w0              ; two stores, both of the low bits
+  strh w1, [x2, x4, lsl #1]  ->  strh w0, [x2, x4, lsl #1]
+  strb w1, [x5]              ->  strb w0, [x5]
+  ```
+
+  GCC PRs 104387, 95650 and 96031 report the shape; it is what a
+  narrowing conversion leaves when the value's only use is a store of
+  the narrow type.
+* The producers: `and` with an immediate whose low 8 bits or more are
+  set, and `ubfx` or `sbfx` from bit 0 of 8 bits or more -- `uxtb`,
+  `uxth`, `sxtb`, `sxth`, `sxtw`. The bits kept are the mask's trailing
+  ones or the field's width. The stores: integer `strb`, `strh` and
+  `str w` by unsigned, unscaled or register offset.
+* Constraints checked:
+  * Every read of the result, until it is overwritten, is the data of
+    a store no wider than the bits kept, whose address does not use
+    the result. A store with writeback, a pair, or any other read
+    ends the match, on either edge of a branch; under `-m aapcs64` a
+    call or return ends a scratch register.
+  * In place the producer deletes and the stores stay as they are.
+    Out of place each store takes the source, which must still hold
+    its value there: a write to it refuses any later store.
+  * At least one store (a result never read is the dead-write
+    check's), at most seven.
+* **Left to other checks:** a mask or extend that changes nothing at
+  all, which the [known-bits](#andubfx-that-known-bits-make-a-no-op),
+  [redundant zero-extension](#redundant-zero-extension-after-a-producer-that-already-zeroed-those-bits)
+  and [redundant sign-extension](#redundant-sign-extension-after-a-producer-that-already-replicated-the-sign)
+  checks report; this one runs after them and skips an instruction
+  one of them has just reported. Without that, 68 of libavcodec's 201
+  findings were reported twice.
+* Corpus, 2026-12-08 (`-m aapcs64` in parentheses): Debian 13 on the
+  Pi 5 6,886 (6,953). libslang has 5,481 of them: its code keeps every
+  local on the stack, as unoptimized code does, and narrows each `char`
+  before storing it. The other 3,989 files have 1,405: libavcodec 133,
+  libSvtAv1Enc 80, libx264 66. Firefox XUL: 8 (30). librustc_driver: 9
+  (16). No other count changed.
+* **Verification.** `test_narrow_store_mask` (14 word-level cases),
+  `fixtures/narrow_store_mask.s`, and rwfuzz's mem shape 27: a mask or
+  extend of 8, 12, 16, 24 or 32 bits and one to three stores of its
+  result, in place or not, now and then a store wider than the bits
+  kept, another read of the result, or the source overwritten. 100,000
+  programs: 7,500 rewrites executed, 0 mismatches. Removing the width
+  test, the source-overwritten test or the other-read test, or
+  counting four bits more than the mask keeps, gives mismatches.
+
 ## AND/extend chain foldable to one
 
 * The mirror of the two redundant-extension checks above. They delete

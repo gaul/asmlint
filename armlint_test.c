@@ -60,14 +60,16 @@ static bool g_selects_uncounted;
 // detail or the lines, so the edits are the advice a reader sees --
 // but for the findings that show the advice in another form: a
 // constant the one-instruction MOV of which is the rewrite, the new
-// address of each access a multi-use ADD fold rebases, and the index
-// each access of a shared shift or extend takes.
+// address of each access a multi-use ADD fold rebases, the index each
+// access of a shared shift or extend takes, and the source each store
+// of a mask or extend takes.
 // Tallied by name for edit_coverage().
 static const char *const kEditsUnshown[] = {
     "suboptimal MOVZ/MOVK sequence",
     "ADD foldable into every access it feeds",
     "index shift shared by register-offset accesses foldable into each",
     "index extend shared by register-offset accesses foldable into each",
+    "mask or extend read only by narrower stores",
     NULL,
 };
 
@@ -6272,6 +6274,61 @@ static void test_shared_index(void)
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         check_word_case("shared index", i, cases[i].name, cases[i].words,
+                        cases[i].n, cases[i].expect, cases[i].detail);
+    }
+}
+
+static void test_narrow_store_mask(void)
+{
+    static const char kName[] =
+        "mask or extend read only by narrower stores";
+    const uint32_t and_w3_ffff = 0x12003C63u, and_w3_ff = 0x12001C63u;
+    const uint32_t strh_w3_x0 = 0x79000003u, mov_w3_w15 = 0x2A0F03E3u;
+    const uint32_t uxtb_w1_w0 = 0x53001C01u, sxth_w1_w0 = 0x13003C01u;
+    const uint32_t mov_w1_w15 = 0x2A0F03E1u;
+    const struct {
+        uint32_t words[6];
+        size_t n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // 0: GCC PR 104387's shape, in place.
+        {{and_w3_ffff, strh_w3_x0, mov_w3_w15}, 3, 1,
+         "-> delete; w3 is read only by stores of 16 bits or fewer"},
+        // 1: out of place: uxtb w1, w0 ; strb w1, [x2, #5].
+        {{uxtb_w1_w0, 0x39001441u, mov_w1_w15}, 3, 1,
+         "-> strb w0, [x2, #5]"},
+        // 2: two stores across a gap, a halfword by register offset
+        //    and a byte: sxth w1, w0 ; add x9, x9, #1
+        //    ; strh w1, [x2, x4, lsl #1] ; strb w1, [x5].
+        {{sxth_w1_w0, 0x91000529u, 0x78247841u, 0x390000A1u, mov_w1_w15},
+         5, 1, "-> delete; the 2 stores write w0"},
+        // 3: sxtw x6, w7 ; str w6, [x0] ; stur w6, [x0, #-7] ; mov x6, x15
+        {{0x93407CE6u, 0xB9000006u, 0xB81F9006u, 0xAA0F03E6u}, 4, 1,
+         "-> delete; the 2 stores write w7"},
+        // 4: a halfword store of a byte mask writes the zeroed byte.
+        {{and_w3_ff, strh_w3_x0, mov_w3_w15}, 3, 0, NULL},
+        // 5: an X store of a sign-extended word: str x6, [x0].
+        {{0x93407CE6u, 0xF9000006u, 0xAA0F03E6u}, 3, 0, NULL},
+        // 6: the result read otherwise: add w5, w3, #1.
+        {{and_w3_ffff, strh_w3_x0, 0x11000465u, mov_w3_w15}, 4, 0, NULL},
+        // 7: the source overwritten before the store: mov w0, #1.
+        {{uxtb_w1_w0, 0x52800020u, 0x39001441u, mov_w1_w15}, 4, 0, NULL},
+        // 8-9: the result as the base, or the index.
+        {{uxtb_w1_w0, 0x39000021u, mov_w1_w15}, 3, 0, NULL},
+        {{uxtb_w1_w0, 0x38216841u, mov_w1_w15}, 3, 0, NULL},
+        // 10: a store with writeback: strb w1, [x2, #1]!.
+        {{uxtb_w1_w0, 0x38001C41u, mov_w1_w15}, 3, 0, NULL},
+        // 11: the result not shown dead.
+        {{and_w3_ffff, strh_w3_x0, 0xD65F03C0u}, 3, 0, NULL},
+        // 12: never stored: a dead write, another check's.
+        {{and_w3_ffff, mov_w3_w15}, 2, 0, NULL},
+        // 13: a byte already a byte is the redundant zero-extension's:
+        //     ldrb w3, [x0] ; and w3, w3, #0xff ; strb w3, [x1].
+        {{0x39400003u, and_w3_ff, 0x39000023u, mov_w3_w15}, 4, 0, NULL},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        check_word_case("narrow store mask", i, kName, cases[i].words,
                         cases[i].n, cases[i].expect, cases[i].detail);
     }
 }
@@ -26127,6 +26184,7 @@ int main(void)
     test_wshift_sxtw_fold();
     test_shift_amount_neg();
     test_shared_index();
+    test_narrow_store_mask();
     test_shift_mask_index();
     test_sign_clamp();
     test_cond_sub_fold();

@@ -283,6 +283,26 @@ struct armlint_state {
     char pending_shx_disasm[ARMLINT_FINDING_LINE_LEN];
     armlint_finding pending_shx_finding;
 
+    // check_narrow_store_mask: a mask or extend that keeps the low
+    // `bits` of its source, pending the stores of no more than that
+    // which read its result, and the proof that nothing else does
+    // before it dies. rs_gone as for the shared index.
+    // nsm_skip_end: the end of the last mask or extend another check
+    // reported as a no-op, which this one then leaves to it.
+    size_t nsm_skip_end;
+    bool pending_nsm_active;
+    bool pending_nsm_rs_gone;
+    unsigned pending_nsm_rd;
+    unsigned pending_nsm_rs;
+    unsigned pending_nsm_bits;
+    unsigned pending_nsm_uses;
+    unsigned pending_nsm_window;
+    size_t pending_nsm_use_off[SHX_SHOWN];
+    char pending_nsm_use_text[SHX_SHOWN][ARMLINT_FINDING_LINE_LEN];
+    char pending_nsm_first[ARMLINT_FINDING_EDIT_LEN];
+    char pending_nsm_disasm[ARMLINT_FINDING_LINE_LEN];
+    armlint_finding pending_nsm_finding;
+
     // check_sign_clamp: CMP #0 / CMN #1 / TST of a register pending the
     // select right after it (scl_*), then the finding pending NZCV's
     // death (pending_scl_*).
@@ -3093,6 +3113,8 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     state->smi_active = false;
     state->pending_smi_active = false;
     state->pending_shx_active = false;
+    state->pending_nsm_active = false;
+    state->nsm_skip_end = 0;
     state->scl_active = false;
     state->pending_scl_active = false;
     state->ccs_stage = 0;
@@ -11273,6 +11295,7 @@ bool check_redundant_zext(armlint_state *state, const cs_insn *insn,
         size_t start = state->wzx_offset[c_rd];
         unsigned span = (unsigned)((offset - start) / 4u + 1u);
         out->name = "redundant zero-extension after zeroing op";
+        state->nsm_skip_end = offset + 4u;
         out->start_offset = start;
         out->insn_count = span;
         clear_finding_strings(out);
@@ -11462,6 +11485,7 @@ bool check_redundant_sext(armlint_state *state, const cs_insn *insn,
                 && state->sxt_signed_from <= c_s
                 && state->sxt_upper == c_w) {
             out->name = "redundant sign-extension after sign-extending op";
+            state->nsm_skip_end = offset + 4u;
             out->start_offset = state->sxt_offset;
             out->insn_count = 2;
             clear_finding_strings(out);
@@ -18141,6 +18165,7 @@ bool check_and_known_noop(armlint_state *state, const cs_insn *insn,
     kv_reg_name(reg, sizeof(reg), rn, sf);
     kv_reg_name(dst, sizeof(dst), rd, sf);
     out->name = "AND/UBFX that known bits make a no-op";
+    state->nsm_skip_end = offset + 4u;
     out->start_offset = offset;
     out->insn_count = 1;
     clear_finding_strings(out);
@@ -24961,6 +24986,43 @@ bool check_index_ldr_fold(armlint_state *state, const cs_insn *insn,
 // after the producer; its proof that the index dies fails at a second
 // read, which is where this one starts.
 
+// A finding's lines for a producer and the `uses` instructions that
+// read it, the first SHX_SHOWN of them recorded: with the gaps marked
+// when every line fits, then without, then the first few and a count.
+static void shared_use_lines(armlint_finding *f, const char *producer,
+                             const size_t *use_off,
+                             char use_text[][ARMLINT_FINDING_LINE_LEN],
+                             unsigned uses, const char *noun)
+{
+    unsigned shown = uses < SHX_SHOWN ? uses : SHX_SHOWN;
+    unsigned gaps = 0;
+    size_t prev = f->start_offset;
+    for (unsigned i = 0; i < shown; i++) {
+        gaps += use_off[i] != prev + 4u ? 1u : 0u;
+        prev = use_off[i];
+    }
+    bool mark = uses <= SHX_SHOWN
+        && 1u + uses + gaps <= ARMLINT_FINDING_LINES;
+    unsigned k = 0;
+    snprintf(f->lines[k++], sizeof(f->lines[0]), "%s", producer);
+    prev = f->start_offset;
+    for (unsigned i = 0; i < shown; i++) {
+        size_t at = use_off[i];
+        if (uses > SHX_SHOWN && i + 1u == shown) {
+            snprintf(f->lines[k++], sizeof(f->lines[0]),
+                "... %u more %s ...", uses - i, noun);
+            break;
+        }
+        if (mark && at != prev + 4u) {
+            unsigned gap = (unsigned)((at - prev) / 4u - 1u);
+            snprintf(f->lines[k++], sizeof(f->lines[0]),
+                "... %u instruction%s ...", gap, gap == 1 ? "" : "s");
+        }
+        snprintf(f->lines[k++], sizeof(f->lines[0]), "%s", use_text[i]);
+        prev = at;
+    }
+}
+
 // The proof is over: report when two accesses or more were rewritten.
 static bool shx_finish(armlint_state *state, armlint_finding *out)
 {
@@ -24984,37 +25046,9 @@ static bool shx_finish(armlint_state *state, armlint_finding *out)
         snprintf(f->detail, sizeof(f->detail),
             "-> delete; the %u accesses index by %s", uses, index);
     }
-    // The producer and the accesses, with the gaps marked when every
-    // line fits, then without, then the first accesses and a count.
-    unsigned shown = uses < SHX_SHOWN ? uses : SHX_SHOWN;
-    unsigned gaps = 0;
-    size_t prev = f->start_offset;
-    for (unsigned i = 0; i < shown; i++) {
-        gaps += state->pending_shx_use_off[i] != prev + 4u ? 1u : 0u;
-        prev = state->pending_shx_use_off[i];
-    }
-    bool mark = uses <= SHX_SHOWN
-        && 1u + uses + gaps <= ARMLINT_FINDING_LINES;
-    unsigned k = 0;
-    snprintf(f->lines[k++], sizeof(f->lines[0]), "%s",
-        state->pending_shx_disasm);
-    prev = f->start_offset;
-    for (unsigned i = 0; i < shown; i++) {
-        size_t at = state->pending_shx_use_off[i];
-        if (uses > SHX_SHOWN && i + 1u == shown) {
-            snprintf(f->lines[k++], sizeof(f->lines[0]),
-                "... %u more accesses ...", uses - i);
-            break;
-        }
-        if (mark && at != prev + 4u) {
-            unsigned gap = (unsigned)((at - prev) / 4u - 1u);
-            snprintf(f->lines[k++], sizeof(f->lines[0]),
-                "... %u instruction%s ...", gap, gap == 1 ? "" : "s");
-        }
-        snprintf(f->lines[k++], sizeof(f->lines[0]), "%s",
-            state->pending_shx_use_text[i]);
-        prev = at;
-    }
+    shared_use_lines(f, state->pending_shx_disasm,
+                     state->pending_shx_use_off,
+                     state->pending_shx_use_text, uses, "accesses");
     *out = *f;
     return true;
 }
@@ -25133,6 +25167,195 @@ bool check_shared_index(armlint_state *state, const cs_insn *insn,
     state->pending_shx_uses = 0;
     state->pending_shx_window = LIVENESS_WINDOW;
     snprintf(state->pending_shx_disasm, sizeof(state->pending_shx_disasm),
+        "%s %s", insn->mnemonic, insn->op_str);
+    return false;
+}
+
+// === mask or extend + narrower stores -> stores of the source ===
+//
+// A store writes the low bits of its register, so a mask or extend
+// that keeps at least those, made only to be stored, changes nothing
+// the store writes:
+//   and  w3, w3, #0xffff ; strh w3, [x0]   -> strh w3, [x0]
+//   uxtb w1, w0 ; strb w1, [x2]            -> strb w0, [x2]
+//   sxth w1, w0 ; strh w1, [x2]            -> strh w0, [x2]
+
+// The low bits of the source the instruction passes through unchanged
+// (0 when it is none of these): AND with an immediate whose low bits
+// are set, UBFX or SBFX from bit 0 -- UXTB, UXTH, SXTB, SXTH and SXTW
+// among them. The source is in *out_rs, the result in *out_rd.
+static unsigned nsm_decode_producer(uint32_t op, unsigned *out_rd,
+                                    unsigned *out_rs)
+{
+    unsigned sf, rd, rn;
+    uint64_t mask;
+    unsigned bits = 0;
+    if (decode_and_imm(op, &sf, &mask, &rd, &rn)) {
+        while (bits < 64u && ((mask >> bits) & 1u) != 0) {
+            bits++;
+        }
+    } else if (((op & 0x7F800000u) == 0x53000000u
+                || (op & 0x7F800000u) == 0x13000000u)
+            && ((op >> 22) & 1u) == (op >> 31)
+            && ((op >> 16) & 0x3Fu) == 0) {
+        // UBFM/SBFM with immr = 0: the low imms + 1 bits.
+        rd = op & 0x1Fu;
+        rn = (op >> 5) & 0x1Fu;
+        bits = ((op >> 10) & 0x3Fu) + 1u;
+        if ((op >> 31) == 0 && bits > 32u) {
+            return 0;
+        }
+    } else {
+        return 0;
+    }
+    // Rd = 31 is SP for AND and ZR for a bitfield; Rn = 31 is ZR.
+    if (rd == 31u || rn == 31u) {
+        return 0;
+    }
+    *out_rd = rd;
+    *out_rs = rn;
+    return bits;
+}
+
+static bool nsm_finish(armlint_state *state, armlint_finding *out)
+{
+    state->pending_nsm_active = false;
+    unsigned uses = state->pending_nsm_uses;
+    if (uses == 0) {
+        return false;       // never read: a dead write, another check's
+    }
+    armlint_finding *f = &state->pending_nsm_finding;
+    unsigned rd = state->pending_nsm_rd, rs = state->pending_nsm_rs;
+    if (rd == rs) {
+        snprintf(f->detail, sizeof(f->detail),
+            "-> delete; w%u is read only by stores of %u bits or fewer",
+            rd, state->pending_nsm_bits);
+    } else if (uses == 1) {
+        snprintf(f->detail, sizeof(f->detail), "-> %s",
+            state->pending_nsm_first);
+    } else {
+        snprintf(f->detail, sizeof(f->detail),
+            "-> delete; the %u stores write w%u", uses, rs);
+    }
+    shared_use_lines(f, state->pending_nsm_disasm,
+                     state->pending_nsm_use_off,
+                     state->pending_nsm_use_text, uses, "stores");
+    *out = *f;
+    return true;
+}
+
+bool armlint_advance_pending_nsm(armlint_state *state, const cs_insn *insn,
+                                 size_t offset, armlint_finding *out)
+{
+    if (!state->pending_nsm_active) {
+        return false;
+    }
+    if (insn->size != 4) {
+        state->pending_nsm_active = false;
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+    unsigned rd = state->pending_nsm_rd;
+    unsigned rs = state->pending_nsm_rs;
+    armlint_finding *f = &state->pending_nsm_finding;
+    // An integer store of the result, by unsigned, unscaled or
+    // register offset and without writeback.
+    bool st_uimm = (op & 0x3FC00000u) == 0x39000000u;
+    bool st_simm = (op & 0x3FE00C00u) == 0x38000000u;
+    bool st_roff = (op & 0x3FE00C00u) == 0x38200800u;
+    bool done = false;
+    if ((st_uimm || st_simm || st_roff) && (op & 0x1Fu) == rd) {
+        // It must write no more than the producer kept and must not
+        // use the result in its address, and the producer's source
+        // must still hold what the producer read.
+        const char *comma = strchr(insn->op_str, ',');
+        char text[ARMLINT_FINDING_DETAIL_LEN];
+        int n = snprintf(text, sizeof(text), "%s w%u%s", insn->mnemonic,
+                         rs, comma != NULL ? comma : "");
+        if ((8u << (op >> 30)) > state->pending_nsm_bits
+                || ((op >> 5) & 0x1Fu) == rd
+                || (st_roff && ((op >> 16) & 0x1Fu) == rd)
+                || state->pending_nsm_rs_gone
+                || state->pending_nsm_uses >= SHX_MAX_USES
+                || comma == NULL || n >= ARMLINT_FINDING_EDIT_LEN) {
+            state->pending_nsm_active = false;
+            return false;
+        }
+        if (rd != rs) {
+            finding_replace(f, offset, "%s", text);
+        }
+        f->insn_count = (unsigned)((offset - f->start_offset) / 4u + 1u);
+        unsigned u = state->pending_nsm_uses++;
+        if (u == 0) {
+            snprintf(state->pending_nsm_first,
+                sizeof(state->pending_nsm_first), "%s", text);
+        }
+        if (u < SHX_SHOWN) {
+            state->pending_nsm_use_off[u] = offset;
+            snprintf(state->pending_nsm_use_text[u],
+                sizeof(state->pending_nsm_use_text[0]), "%s %s",
+                insn->mnemonic, insn->op_str);
+        }
+    } else {
+        int64_t target = -1;
+        bool conditional = false;
+        bool branch = direct_branch_target(op, offset, &target,
+                                           &conditional);
+        int r = bts_reg_step(state, insn, op, branch, target, conditional,
+                             rd);
+        if (r < 0) {
+            state->pending_nsm_active = false;
+            return false;
+        }
+        done = r > 0;
+    }
+    if (done) {
+        return nsm_finish(state, out);
+    }
+    if (rs != rd && insn_writes_reg(insn, (int)rs)) {
+        state->pending_nsm_rs_gone = true;
+    }
+    if (--state->pending_nsm_window == 0) {
+        state->pending_nsm_active = false;
+    }
+    return false;
+}
+
+bool check_narrow_store_mask(armlint_state *state, const cs_insn *insn,
+                             size_t offset, armlint_finding *out)
+{
+    (void)out;      // emission goes through armlint_advance_pending_nsm
+    if (insn->size != 4) {
+        return false;
+    }
+    // One proof at a time, as for the shared index.
+    if (state->pending_nsm_active && state->pending_nsm_uses != 0) {
+        return false;
+    }
+    unsigned rd, rs;
+    unsigned bits = nsm_decode_producer(insn_word(insn), &rd, &rs);
+    if (bits < 8u) {
+        return false;
+    }
+    // A mask or extend that changes nothing at all is the known-bits
+    // and redundant-extension checks', which run before this one.
+    if (state->nsm_skip_end == offset + 4u) {
+        return false;
+    }
+    armlint_finding *f = &state->pending_nsm_finding;
+    f->name = "mask or extend read only by narrower stores";
+    f->start_offset = offset;
+    f->insn_count = 1;
+    clear_finding_strings(f);
+    finding_delete(f, offset);
+    state->pending_nsm_active = true;
+    state->pending_nsm_rs_gone = false;
+    state->pending_nsm_rd = rd;
+    state->pending_nsm_rs = rs;
+    state->pending_nsm_bits = bits;
+    state->pending_nsm_uses = 0;
+    state->pending_nsm_window = LIVENESS_WINDOW;
+    snprintf(state->pending_nsm_disasm, sizeof(state->pending_nsm_disasm),
         "%s %s", insn->mnemonic, insn->op_str);
     return false;
 }
@@ -30098,6 +30321,7 @@ const armlint_check_fn armlint_check_registry[] = {
     armlint_advance_pending_sam,
     armlint_advance_pending_smi,
     armlint_advance_pending_shx,
+    armlint_advance_pending_nsm,
     armlint_advance_pending_sdc,
     armlint_advance_pending_fp,
     armlint_advance_pending_fp2,
@@ -30192,6 +30416,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_and_known_noop, // reads wzx_*: must precede its owner
     check_redundant_zext,
     check_redundant_sext,
+    check_narrow_store_mask, // reads nsm_skip_end: after its writers
     check_and_ext_chain,
     check_wshift_sxtw_fold,
     check_lsl_lsr_to_ubfx,

@@ -2793,6 +2793,27 @@ bool check_shared_index(armlint_state *state, const cs_insn *insn,
 bool armlint_advance_pending_shx(armlint_state *state, const cs_insn *insn,
                                  size_t offset, armlint_finding *out);
 
+// Detect a mask or extend whose result is read only as the data of
+// stores no wider than the bits it keeps, before it dies: a store
+// writes the low bits of its register, which the producer passed
+// through from its source (GCC PRs 104387, 95650, 96031),
+//   and  w3, w3, #0xffff ; strh w3, [x0]   -> strh w3, [x0]
+//   uxtb w1, w0 ; strb w1, [x2]            -> strb w0, [x2]
+//   sxth w1, w0 ; strh w1, [x2]            -> strh w0, [x2]
+// The producers: AND with an immediate whose low 8 bits or more are
+// set, and UBFX or SBFX from bit 0 of 8 bits or more (UXTB, UXTH,
+// SXTB, SXTH, SXTW). The stores: integer STRB/STRH/STR W by unsigned,
+// unscaled or register offset, without writeback, whose address does
+// not use the result. In place the producer deletes; out of place
+// each store takes the source, which must still hold its value there.
+// Any other read of the result, on either edge of a branch, ends the
+// match; the proof runs in armlint_advance_pending_nsm. Reported as
+// "mask or extend read only by narrower stores".
+bool check_narrow_store_mask(armlint_state *state, const cs_insn *insn,
+                             size_t offset, armlint_finding *out);
+bool armlint_advance_pending_nsm(armlint_state *state, const cs_insn *insn,
+                                 size_t offset, armlint_finding *out);
+
 // Three-operand SHA3 logic synthesis (gated on ARMLINT_FEATURE_SHA3;
 // silent otherwise). FEAT_SHA3 -- optional from Armv8.2, never
 // mandatory -- carries four instructions that are general bit-mixing
