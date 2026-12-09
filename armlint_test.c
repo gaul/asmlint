@@ -6333,6 +6333,66 @@ static void test_narrow_store_mask(void)
     }
 }
 
+static void test_add_carry_cmp(void)
+{
+    static const char kName[] =
+        "ADD + CMP of the sum with an operand foldable to ADDS";
+    const uint32_t add_x8_x9_x10 = 0x8B0A0128u, cmp_x8_x9 = 0xEB09011Fu;
+    const uint32_t cset_w5_lo = 0x1A9F27E5u, cset_w5_hi = 0x1A9F97E5u;
+    const uint32_t kill = 0xEB02003Fu;      // cmp x1, x2
+    const uint32_t ret = 0xD65F03C0u;
+    const struct {
+        uint32_t words[6];
+        size_t n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // 0: the overflow test under a branch, the flags dead on both
+        //    edges: b.lo .+12.
+        {{add_x8_x9_x10, cmp_x8_x9, 0x54000063u, kill, ret, kill}, 6, 1,
+         "-> adds x8, x9, x10 ; b.hs 0x14"},
+        // 1: under a CSET.
+        {{add_x8_x9_x10, cmp_x8_x9, cset_w5_lo, kill}, 4, 1,
+         "-> adds x8, x9, x10 ; cset w5, hs"},
+        // 2: an immediate, the compare turned round, two readers:
+        //    add w3, w4, #16 ; cmp w4, w3 ; cset w5, hi
+        //    ; csel x6, x7, x8, ls.
+        {{0x11004083u, 0x6B03009Fu, cset_w5_hi, 0x9A8890E6u, kill}, 5, 1,
+         "-> adds w3, w4, #0x10 ; cset w5, hs ; csel x6, x7, x8, lo"},
+        // 3: in place, compared with the other addend, under a CCMP,
+        //    which rewrites the flags:
+        //    add x8, x8, x10 ; cmp x8, x10 ; ccmp x1, x2, #0, hs.
+        {{0x8B0A0108u, 0xEB0A011Fu, 0xFA422020u}, 3, 1,
+         "-> adds x8, x8, x10 ; ccmp x1, x2, #0, lo"},
+        // 4: a reader of Z: b.eq .+8.
+        {{add_x8_x9_x10, cmp_x8_x9, 0x54000040u, kill, kill}, 5, 0, NULL},
+        // 5: HI belongs to the compare turned round.
+        {{add_x8_x9_x10, cmp_x8_x9, cset_w5_hi, kill}, 4, 0, NULL},
+        // 6: the compare at the other width: cmp w8, w9.
+        {{add_x8_x9_x10, 0x6B09011Fu, cset_w5_lo, kill}, 4, 0, NULL},
+        // 7: ... with a third register: cmp x8, x11.
+        {{add_x8_x9_x10, 0xEB0B011Fu, cset_w5_lo, kill}, 4, 0, NULL},
+        // 8: ... of the sum with itself, the ADD in place.
+        {{0x8B0A0108u, 0xEB08011Fu, cset_w5_lo, kill}, 4, 0, NULL},
+        // 9: the carry read as a value: adc x0, x1, x2.
+        {{add_x8_x9_x10, cmp_x8_x9, 0x9A020020u, kill}, 4, 0, NULL},
+        // 10: the flags read at the branch's target: b.lo .+8.
+        {{add_x8_x9_x10, cmp_x8_x9, 0x54000043u, kill, cset_w5_lo}, 5, 0,
+         NULL},
+        // 11: a shifted addend: add x8, x9, x10, lsl #1.
+        {{0x8B0A0528u, cmp_x8_x9, cset_w5_lo, kill}, 4, 0, NULL},
+        // 12: not adjacent: mov x0, x1 between.
+        {{add_x8_x9_x10, 0xAA0103E0u, cmp_x8_x9, cset_w5_lo, kill}, 5, 0,
+         NULL},
+        // 13: no reader: a dead compare, another check's.
+        {{add_x8_x9_x10, cmp_x8_x9, kill}, 3, 0, NULL},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        check_word_case("add carry cmp", i, kName, cases[i].words,
+                        cases[i].n, cases[i].expect, cases[i].detail);
+    }
+}
+
 static void test_wshift_sxtw_fold(void)
 {
     static const char kName[] =
@@ -26185,6 +26245,7 @@ int main(void)
     test_shift_amount_neg();
     test_shared_index();
     test_narrow_store_mask();
+    test_add_carry_cmp();
     test_shift_mask_index();
     test_sign_clamp();
     test_cond_sub_fold();

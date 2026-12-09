@@ -2809,6 +2809,26 @@ bool armlint_advance_pending_shx(armlint_state *state, const cs_insn *insn,
 // Any other read of the result, on either edge of a branch, ends the
 // match; the proof runs in armlint_advance_pending_nsm. Reported as
 // "mask or extend read only by narrower stores".
+// Detect an ADD without flags, directly followed by a CMP of its sum
+// with one of its operands, whose flags only carry tests read: an
+// unsigned sum is below an operand exactly when the addition carried,
+// which ADDS leaves in C (GCC PR 116815),
+//   add x8, x9, x10 ; cmp x8, x9 ; b.lo L  -> adds x8, x9, x10 ; b.hs L
+// The ADD is the plain register form or the immediate form; the CMP
+// the plain register form at the same width, the operand not the
+// sum's own register. Every reader of the compare until NZCV is
+// overwritten is rewritten: LO to HS and HS to LO after `cmp sum,
+// operand`, HI to HS and LS to LO after `cmp operand, sum` -- B.cond,
+// the CSEL family and its aliases, FCSEL, CCMP/CCMN and FCCMP. A
+// reader under any other condition, or of the flags themselves (ADC,
+// MRS), ends the match, as does a branch whose target may read the
+// flags; the proof runs in armlint_advance_pending_acf. Reported as
+// "ADD + CMP of the sum with an operand foldable to ADDS".
+bool check_add_carry_cmp(armlint_state *state, const cs_insn *insn,
+                         size_t offset, armlint_finding *out);
+bool armlint_advance_pending_acf(armlint_state *state, const cs_insn *insn,
+                                 size_t offset, armlint_finding *out);
+
 bool check_narrow_store_mask(armlint_state *state, const cs_insn *insn,
                              size_t offset, armlint_finding *out);
 bool armlint_advance_pending_nsm(armlint_state *state, const cs_insn *insn,

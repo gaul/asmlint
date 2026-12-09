@@ -2148,6 +2148,64 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   separately compares the same operands: hand-written bounds checks
   and naive codegen; optimizing compilers emit the `SUBS` directly.
 
+## ADD + CMP of the sum with an operand foldable to ADDS
+
+* An unsigned sum is below either of its operands exactly when the
+  addition carried out of the top bit, and `adds` leaves that carry in
+  C. A compare of the sum with an operand, read only for that, folds
+  into the addition:
+
+  ```
+  add  x1, x24, x0         ; librustc_driver: a + b < b,
+  cmp  x1, x0          ->  adds x1, x24, x0
+  b.lo L                   b.hs L
+
+  add  x13, x13, x0        ; the overflow as a value
+  cmp  x13, x0         ->  adds x13, x13, x0
+  cset w27, hs             cset w27, lo
+  ```
+
+  This is the unsigned overflow test written as a comparison (GCC PR
+  116815). It is the addition's counterpart of the
+  [SUB + CMP](#sub--cmp-of-identical-operands-foldable-to-subs) fold,
+  but not flag-exact as that one is: the compare's flags and the
+  `adds`'s agree only on what the carry tests ask, so the readers
+  change condition.
+* The conditions: after `cmp sum, operand`, LO is "carried" and
+  becomes HS, and HS becomes LO. After `cmp operand, sum`, HI is
+  "carried" and becomes HS, and LS becomes LO. An alias that names the
+  inverse of its encoded condition (`cset`, `cinc`, ...) maps the same
+  way, since the map commutes with inversion.
+* Constraints checked:
+  * The `add` is the plain register form or the immediate form,
+    without flags, and the `cmp` directly follows it in the plain
+    register form at the same width. The operand compared is one the
+    `add` read and not the sum's own register, so it still holds its
+    value (`add x8, x8, x10 ; cmp x8, x10` folds; `cmp x8, x8` does
+    not).
+  * Every reader of the compare, until NZCV is overwritten, is one of
+    the two mapped conditions: `b.cond`, the `csel` family and its
+    aliases, `fcsel`, `ccmp`/`ccmn` and `fccmp` (which then overwrite
+    the flags). Any other condition, a read of the flags as a value
+    (`adc`, `mrs`), a call or an unknown transfer ends the match.
+  * A branch's taken edge is not followed, so the flags must be dead
+    at its target.
+  * The rewritten readers must fit the detail line with the `adds`.
+* Corpus, 2026-12-08 (the same with `-m aapcs64`): librustc_driver
+  411 -- 251 under a branch, 119 a `cset`, 34 a `csel`, 7 a `ccmp`.
+  Firefox XUL 141. Debian 13 on the Pi 5 922, libLLVM 246 of them. No
+  other count changed.
+* **Verification.** `test_add_carry_cmp` (14 word-level cases),
+  `fixtures/add_carry_cmp.s`, and rwfuzz's arith shape 49: a sum
+  compared with an operand in either order under one or two readers,
+  now and then another condition, an `adc`, a third register, the
+  other width, an addend of 0 or the flags left live. 100,000
+  programs: 2,494 rewrites executed, 0 mismatches. Seven guards
+  removed one at a time each give mismatches: the condition filter,
+  the map for the compare turned round, the operand test, the width
+  test, the flags-read test, the branch-target test, and the test
+  that the operand is not the sum's register.
+
 ## SUBS/ADDS + CMP/CMN of identical operands: redundant compare
 
 * The S-producer sibling of the fold above: when the ALU is ALREADY

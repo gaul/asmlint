@@ -79,6 +79,7 @@ not yet implemented live in [TODO.md](TODO.md).
 | [`adds`/`subs`/`ands` + `cmp #0` + `b.eq`/`b.ne`](analyses.md#redundant-zero-cmptst-after-a-flag-setting-alu) | drop the redundant `cmp`/`tst` |
 | [`add`/`sub`/`and`/`bic` + `cmp #0` + `b.eq`/`b.ne`](analyses.md#addsubandbic--zero-cmp-foldable-to-s-variant) | `adds`/`subs`/`ands`/`bics` (drop the `cmp`/`tst`) |
 | [`sub` + `cmp` / `add` + `cmn` of the same operands (either order)](analyses.md#sub--cmp-of-identical-operands-foldable-to-subs) | `subs`/`adds` (flag-exact; drop the compare) |
+| [`add` + `cmp` of the sum with an operand, read by `lo`/`hs` (or `hi`/`ls`)](analyses.md#add--cmp-of-the-sum-with-an-operand-foldable-to-adds) | `adds`, readers on `hs`/`lo` (the carry) |
 | [`subs`/`adds` + `cmp`/`cmn` of its own operands](analyses.md#subsadds--cmpcmn-of-identical-operands-redundant-compare) | drop the compare (flags already set) |
 | [`cmp`/`cmn`/`tst`/`ccmp` whose flags are overwritten unread](analyses.md#compare-whose-flags-are-overwritten-unread) | delete (the compare writes no register) |
 | [`cmp #0` + `cset`/`csetm` of `lt`/`mi`](analyses.md#compare-zero-sign-csetcsetm-foldable-into-lsrasr) | `lsr`/`asr Rd, Rn, #(msb)` (the sign bit; drop the compare) |

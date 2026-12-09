@@ -1,0 +1,45 @@
+ADD + CMP of the sum with an operand foldable to ADDS at offset: 0x0 <_main>: -> adds x8, x9, x10 ; b.hs 0xac (3 instructions)
+  add x8, x9, x10
+  cmp x8, x9
+  b.lo #0xac
+
+ADD + CMP of the sum with an operand foldable to ADDS at offset: 0x10 <_main+0x10>: -> adds x13, x13, x0 ; cset w27, lo (3 instructions)
+  add x13, x13, x0
+  cmp x13, x0
+  cset w27, hs
+
+ADD + CMP of the sum with an operand foldable to ADDS at offset: 0x20 <_main+0x20>: -> adds w3, w4, #0x10 ; cset w5, hs ; csel x6, x7, x8, lo (5 instructions)
+  add w3, w4, #0x10
+  cmp w4, w3
+  cset w5, hi
+  ... 1 instruction ...
+  csel x6, x7, x8, ls
+
+ADD + CMP of the sum with an operand foldable to ADDS at offset: 0x38 <_main+0x38>: -> adds x8, x9, x10 ; ccmp x1, x2, #0, lo (3 instructions)
+  add x8, x9, x10
+  cmp x8, x10
+  ccmp x1, x2, #0, hs
+
+register write overwritten unread at offset: 0x64 <_main+0x64>: -> delete; w5 is overwritten before any read (1 instructions)
+  cset w5, hi
+  ... 7 instructions ...
+  cset w5, lo
+
+register write overwritten unread at offset: 0x84 <_main+0x84>: -> delete; w5 is overwritten before any read (1 instructions)
+  cset w5, lo
+  ... 3 instructions ...
+  cset w5, lo
+
+register write overwritten unread at offset: 0x94 <_main+0x94>: -> delete; w5 is overwritten before any read (1 instructions)
+  cset w5, lo
+  ... 3 instructions ...
+  cset w5, lo
+
+Optimization opportunities by type:
+       4  ADD + CMP of the sum with an operand foldable to ADDS
+       3  register write overwritten unread
+
+Optimization opportunities by function:
+       7  _main
+
+7 optimization opportunities in 44 instructions

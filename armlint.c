@@ -283,6 +283,22 @@ struct armlint_state {
     char pending_shx_disasm[ARMLINT_FINDING_LINE_LEN];
     armlint_finding pending_shx_finding;
 
+    // check_add_carry_cmp: an ADD pending the compare of its sum with
+    // one of its operands (acf_*), then the finding pending the
+    // rewrite of every reader of that compare and the proof that the
+    // flags then die (pending_acf_*). swapped: the compare was of the
+    // operand with the sum, read by HI/LS rather than LO/HS.
+    bool acf_active;
+    uint32_t acf_op;
+    size_t acf_offset;
+    char acf_disasm[ARMLINT_FINDING_LINE_LEN];
+    bool pending_acf_active;
+    bool pending_acf_swapped;
+    unsigned pending_acf_uses;
+    unsigned pending_acf_window;
+    unsigned pending_acf_lines;
+    armlint_finding pending_acf_finding;
+
     // check_narrow_store_mask: a mask or extend that keeps the low
     // `bits` of its source, pending the stores of no more than that
     // which read its result, and the proof that nothing else does
@@ -3115,6 +3131,8 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     state->pending_shx_active = false;
     state->pending_nsm_active = false;
     state->nsm_skip_end = 0;
+    state->acf_active = false;
+    state->pending_acf_active = false;
     state->scl_active = false;
     state->pending_scl_active = false;
     state->ccs_stage = 0;
@@ -25171,6 +25189,239 @@ bool check_shared_index(armlint_state *state, const cs_insn *insn,
     return false;
 }
 
+// === ADD + CMP of the sum with an operand -> ADDS, readers on carry ===
+//
+// An unsigned sum is below either of its operands exactly when the
+// addition carried out, and ADDS leaves that carry in C:
+//   add x8, x9, x10
+//   cmp x8, x9           -> adds x8, x9, x10
+//   b.lo L                  b.hs L
+// The compare's flags and the ADDS's agree on nothing else, so every
+// reader of the compare is rewritten -- LO to HS and HS to LO, or for
+// the compare spelled the other way round, HI to HS and LS to LO --
+// and any other reader ends the match.
+
+// The reader at `insn`, if it tests the pending compare by one of the
+// two conditions the fold maps: its text under the mapped condition in
+// buf. 1 a reader rewritten, 2 one that also rewrites the flags
+// (CCMP), 0 not a conditional reader, -1 one the fold cannot rewrite.
+static int acf_reader(const armlint_state *state, const cs_insn *insn,
+                      uint32_t op, char *buf, size_t cap)
+{
+    unsigned cond;
+    bool is_b = false, rewrites = false;
+    if ((op & 0xFF000000u) == 0x54000000u) {
+        cond = op & 0xFu;                   // B.cond, BC.cond
+        is_b = true;
+    } else if ((op & 0x3FE00800u) == 0x1A800000u
+            || (op & 0xFF200C00u) == 0x1E200C00u) {
+        cond = (op >> 12) & 0xFu;           // CSEL family, FCSEL
+    } else if ((op & 0x3FE00410u) == 0x3A400000u
+            || (op & 0xFF200C00u) == 0x1E200400u) {
+        cond = (op >> 12) & 0xFu;           // CCMP/CCMN, FCCMP/FCCMPE
+        rewrites = true;
+    } else {
+        return 0;
+    }
+    // LO/HS after `cmp sum, operand`, HI/LS after `cmp operand, sum`.
+    unsigned lo = state->pending_acf_swapped ? 8u : 2u;
+    if ((cond & ~1u) != lo) {
+        return -1;
+    }
+    if (is_b) {
+        if ((op & 0x10u) != 0) {
+            return -1;                      // BC.cond: left alone
+        }
+        // Carry set is the sum below its operand: LO and HI.
+        bool below = cond == 3u || cond == 8u;
+        int64_t disp = (int64_t)(int32_t)((op >> 5) & 0x7FFFFu);
+        if (disp & 0x40000) {
+            disp -= 0x80000;
+        }
+        snprintf(buf, cap, "b.%s 0x%" PRIx64, below ? "hs" : "lo",
+            insn->address + (uint64_t)(disp * 4));
+        return 1;
+    }
+    // The other readers name their condition last, an alias (CSET,
+    // CINC, ...) the inverse of the encoded one; the map commutes with
+    // inversion, so it applies to the name as written.
+    static const char *const from[2][2] = { { "lo", "hs" }, { "hi", "ls" } };
+    static const char *const to[2] = { "hs", "lo" };
+    size_t len = strlen(insn->op_str);
+    if (len < 4u || insn->op_str[len - 4u] != ','
+            || insn->op_str[len - 3u] != ' ') {
+        return -1;
+    }
+    const char *name = insn->op_str + len - 2u;
+    unsigned sw = state->pending_acf_swapped ? 1u : 0u;
+    unsigned which = strcmp(name, from[sw][0]) == 0 ? 0u
+                   : strcmp(name, from[sw][1]) == 0 ? 1u : 2u;
+    if (which == 2u) {
+        return -1;
+    }
+    snprintf(buf, cap, "%s %.*s%s", insn->mnemonic, (int)(len - 2u),
+        insn->op_str, to[which]);
+    return rewrites ? 2 : 1;
+}
+
+bool armlint_advance_pending_acf(armlint_state *state, const cs_insn *insn,
+                                 size_t offset, armlint_finding *out)
+{
+    if (!state->pending_acf_active) {
+        return false;
+    }
+    if (insn->size != 4) {
+        state->pending_acf_active = false;
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+    armlint_finding *f = &state->pending_acf_finding;
+    int64_t target = -1;
+    bool conditional = false;
+    bool branch = direct_branch_target(op, offset, &target, &conditional);
+    char text[ARMLINT_FINDING_DETAIL_LEN];
+    int r = acf_reader(state, insn, op, text, sizeof(text));
+    bool done = false;
+    if (r != 0) {
+        // The rewritten reader joins the detail, which must hold every
+        // one; a branch's taken edge is not followed, so the flags
+        // must be dead at its target.
+        size_t have = strlen(f->detail);
+        if (r < 0 || have + 3u + strlen(text) >= sizeof(f->detail)
+                || (branch && !nzcv_dead_at_target(state, target))) {
+            state->pending_acf_active = false;
+            return false;
+        }
+        snprintf(f->detail + have, sizeof(f->detail) - have, " ; %s", text);
+        finding_replace(f, offset, "%s", text);
+        size_t end = f->start_offset + 4u * (size_t)f->insn_count;
+        unsigned k = state->pending_acf_lines;
+        if (k + (offset != end ? 1u : 0u) < ARMLINT_FINDING_LINES) {
+            if (offset != end) {
+                unsigned gap = (unsigned)((offset - end) / 4u);
+                snprintf(f->lines[k++], sizeof(f->lines[0]),
+                    "... %u instruction%s ...", gap, gap == 1 ? "" : "s");
+            }
+            snprintf(f->lines[k++], sizeof(f->lines[0]), "%s %s",
+                insn->mnemonic, insn->op_str);
+            state->pending_acf_lines = k;
+        }
+        f->insn_count = (unsigned)((offset - f->start_offset) / 4u + 1u);
+        state->pending_acf_uses++;
+        done = r == 2;
+    } else {
+        switch (classify_liveness(op)) {
+        case LIV_OVERWRITE:
+        case LIV_TERM_SAFE:
+            done = true;
+            break;
+        case LIV_READ:
+            state->pending_acf_active = false;
+            return false;
+        case LIV_TERM_UNSAFE:
+            // CBZ/TBZ leave for a target but keep the flags; B leaves
+            // for good. BR and the rest go somewhere unknown.
+            if (!branch || !nzcv_dead_at_target(state, target)) {
+                state->pending_acf_active = false;
+                return false;
+            }
+            done = !conditional;
+            break;
+        case LIV_UNKNOWN:
+            break;
+        }
+    }
+    if (done) {
+        state->pending_acf_active = false;
+        if (state->pending_acf_uses == 0) {
+            return false;   // flags never read: a dead compare
+        }
+        *out = *f;
+        return true;
+    }
+    if (--state->pending_acf_window == 0) {
+        state->pending_acf_active = false;
+    }
+    return false;
+}
+
+bool check_add_carry_cmp(armlint_state *state, const cs_insn *insn,
+                         size_t offset, armlint_finding *out)
+{
+    (void)out;      // emission goes through armlint_advance_pending_acf
+    if (insn->size != 4) {
+        state->acf_active = false;
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+
+    // (1) Close: CMP of the pending ADD's sum with one of its
+    //     operands, in either order, at the ADD's width and directly
+    //     after it. The operand must still hold what the ADD read, so
+    //     it is not the sum's register.
+    if (state->acf_active) {
+        state->acf_active = false;
+        uint32_t add = state->acf_op;
+        bool imm = (add & 0x1F000000u) == 0x11000000u;
+        unsigned t = add & 0x1Fu;
+        unsigned a = (add >> 5) & 0x1Fu;
+        unsigned b = imm ? 32u : (add >> 16) & 0x1Fu;
+        // SUBS ZR, Rn, Rm (shifted register, LSL #0).
+        if ((op & 0x7FE0FC1Fu) == 0x6B00001Fu && (op >> 31) == (add >> 31)
+                && !state->pending_acf_active) {
+            unsigned n = (op >> 5) & 0x1Fu;
+            unsigned m = (op >> 16) & 0x1Fu;
+            unsigned other = n == t ? m : n;
+            if ((n == t) != (m == t) && (other == a || other == b)) {
+                char w = (add >> 31) != 0 ? 'x' : 'w';
+                armlint_finding *f = &state->pending_acf_finding;
+                f->name = "ADD + CMP of the sum with an operand foldable "
+                          "to ADDS";
+                f->start_offset = state->acf_offset;
+                f->insn_count = 2;
+                clear_finding_strings(f);
+                if (imm) {
+                    snprintf(f->detail, sizeof(f->detail),
+                        "-> adds %c%u, %c%u, #0x%x%s", w, t, w, a,
+                        (add >> 10) & 0xFFFu,
+                        ((add >> 22) & 1u) != 0 ? ", lsl #12" : "");
+                } else {
+                    snprintf(f->detail, sizeof(f->detail),
+                        "-> adds %c%u, %c%u, %c%u", w, t, w, a, w, b);
+                }
+                finding_replace_with_detail(f, state->acf_offset, 0);
+                finding_delete(f, offset);
+                snprintf(f->lines[0], sizeof(f->lines[0]), "%s",
+                    state->acf_disasm);
+                snprintf(f->lines[1], sizeof(f->lines[1]), "%s %s",
+                    insn->mnemonic, insn->op_str);
+                state->pending_acf_active = true;
+                state->pending_acf_swapped = m == t;
+                state->pending_acf_uses = 0;
+                state->pending_acf_lines = 2;
+                state->pending_acf_window = LIVENESS_WINDOW;
+            }
+        }
+    }
+
+    // (2) Open: ADD Rt, Ra, Rb (shifted register, LSL #0) or ADD Rt,
+    //     Ra, #imm, without flags. Register 31 is ZR in the first and
+    //     SP in the second, where ADDS cannot write it and the
+    //     compare cannot name it; an immediate of 0 is a copy.
+    bool reg = (op & 0x7FE0FC00u) == 0x0B000000u
+        && ((op >> 16) & 0x1Fu) != 31u;
+    bool imm = (op & 0x7F800000u) == 0x11000000u
+        && ((op >> 10) & 0xFFFu) != 0;
+    if ((reg || imm) && (op & 0x1Fu) != 31u && ((op >> 5) & 0x1Fu) != 31u) {
+        state->acf_active = true;
+        state->acf_op = op;
+        state->acf_offset = offset;
+        snprintf(state->acf_disasm, sizeof(state->acf_disasm), "%s %s",
+            insn->mnemonic, insn->op_str);
+    }
+    return false;
+}
+
 // === mask or extend + narrower stores -> stores of the source ===
 //
 // A store writes the low bits of its register, so a mask or extend
@@ -30322,6 +30573,7 @@ const armlint_check_fn armlint_check_registry[] = {
     armlint_advance_pending_smi,
     armlint_advance_pending_shx,
     armlint_advance_pending_nsm,
+    armlint_advance_pending_acf,
     armlint_advance_pending_sdc,
     armlint_advance_pending_fp,
     armlint_advance_pending_fp2,
@@ -30390,6 +30642,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_sign_clamp,
     check_cond_sub_fold,
     check_sat_dec,
+    check_add_carry_cmp,
     check_cmpbr_fold,
     check_ccmp_chain,
     check_bcond_cmp_bcond,

@@ -2412,8 +2412,8 @@ static void push_chain(char w, unsigned r, uint64_t v)
     }
 }
 
-// arith's shapes: cases 0..30, its default (31), and 32..48.
-#define ARITH_SHAPES 49u
+// arith's shapes: cases 0..30, its default (31), and 32..49.
+#define ARITH_SHAPES 50u
 
 static void plant_arith_at(unsigned shape)
 {
@@ -3706,6 +3706,56 @@ static void plant_arith_at(unsigned shape)
         }
         if (dd != t) {
             mostly_kill(t);
+        }
+        break;
+    }
+    case 49: {
+        // A sum compared with one of its operands, in either order,
+        // and one or two readers of the compare -- the carry fold's --
+        // mostly under the pair of conditions it maps (LO/HS, or HI/LS
+        // for the compare turned round); now and then another
+        // condition, an ADC, a compare with a third register or at
+        // the other width, an operand of 0, the flags left live.
+        unsigned t = rr(3) == 0 ? a : c;
+        bool immf = rr(4) == 0;
+        if (rr(6) == 0) {
+            push_chain(w, b, 0);
+        }
+        if (immf) {
+            push_text("add %c%u, %c%u, #%u%s", w, t, w, a, 1u + rr(4095),
+                      rr(4) == 0 ? ", lsl #12" : "");
+        } else {
+            push_text("add %c%u, %c%u, %c%u", w, t, w, a, w, b);
+        }
+        unsigned o = rr(10) == 0 ? d : immf || rr(2) == 0 ? a : b;
+        bool turned = rr(2) == 0;
+        char cw = rr(12) == 0 ? (x ? 'w' : 'x') : w;
+        push_text("cmp %c%u, %c%u", cw, turned ? o : t, cw, turned ? t : o);
+        for (unsigned u = 1u + rr(2); u > 0; u--) {
+            unsigned rc = rr(6) == 0 ? rr(14)
+                        : (turned ? 8u : 2u) + rr(2);
+            unsigned q = reg_besides(t, o);
+            switch (rr(6)) {
+            case 0:
+            case 1: push_branch(2, 0, rc, 0); break;
+            case 2: push_text("cset w%u, %s", q, cond_text[rc]); break;
+            case 3: push_text("csel %c%u, %c%u, %c%u, %s", w, q, w, a, w, b,
+                              cond_text[rc]); break;
+            case 4: push_text("cinc x%u, x%u, %s", q, q, cond_text[rc]);
+                    break;
+            default:
+                if (rr(3) == 0) {
+                    push_text("adc x%u, x%u, x%u", q, a, b);
+                } else {
+                    push_text("ccmp %c%u, %c%u, #%u, %s", w, a, w, b, rr(16),
+                              cond_text[rc]);
+                    push_text("cset w%u, %s", q, cond_text[rr(14)]);
+                }
+                break;
+            }
+        }
+        if (rr(8) != 0) {
+            push_text("cmp x%u, x%u", a, b);
         }
         break;
     }
@@ -6136,24 +6186,24 @@ static void plant_shape(unsigned s)
 // all's shapes is refused.
 static const unsigned short shape_weights[] = {
     // zext ubfx ccmp lvn dead cmn branch fold and cbz split cbc hammock
-    50, 128, 135, 50, 50, 183, 50, 50, 50, 50, 50, 129, 58,
+    56, 116, 127, 61, 55, 148, 56, 55, 57, 69, 56, 128, 65,
     // mem 0..27
-    53, 200, 200, 60, 51, 50, 200, 50, 74, 154, 65, 139,
-    200, 91, 50, 51, 54, 72, 61, 200, 68, 146, 200, 200,
-    50, 64, 186, 65,
-    // arith 0..48
-    200, 200, 124, 125, 200, 180, 151, 59, 83, 200, 200, 200,
-    125, 200, 50, 200, 200, 132, 200, 200, 185, 200, 147, 50,
-    138, 50, 95, 50, 54, 157, 52, 50, 126, 50, 67, 63,
-    63, 50, 50, 55, 135, 50, 50, 200, 57, 85, 135, 69,
-    125,
+    70, 200, 200, 70, 64, 63, 200, 58, 71, 141, 68, 122,
+    200, 82, 61, 61, 63, 71, 67, 200, 69, 200, 200, 200,
+    56, 68, 173, 68,
+    // arith 0..49
+    200, 200, 114, 111, 200, 164, 137, 65, 72, 200, 200, 200,
+    113, 200, 56, 200, 200, 117, 196, 160, 159, 189, 119, 55,
+    112, 60, 86, 55, 63, 142, 62, 58, 113, 57, 70, 67,
+    67, 58, 57, 63, 122, 55, 55, 200, 65, 80, 118, 70,
+    117, 85,
     // fp 0..17
-    76, 93, 51, 56, 50, 55, 133, 76, 50, 50, 58, 108,
-    50, 61, 50, 107, 71, 75,
+    73, 83, 61, 71, 58, 63, 121, 75, 57, 58, 64, 87,
+    59, 66, 60, 93, 71, 71,
     // lse 0..2
-    50, 50, 50,
+    55, 55, 55,
     // frame 0..5
-    50, 50, 50, 57, 50, 50,
+    56, 57, 57, 64, 55, 55,
 };
 
 // The weights all draws its shapes by, as running totals: shape_weights,
