@@ -25456,6 +25456,11 @@ static unsigned nsm_decode_producer(uint32_t op, unsigned *out_rd,
         if ((op >> 31) == 0 && bits > 32u) {
             return 0;
         }
+        // All 64 bits (LSR or ASR by 0) is a register copy, and a
+        // 64-bit store of it could not be rewritten with a W register.
+        if (bits == 64u) {
+            return 0;
+        }
     } else {
         return 0;
     }

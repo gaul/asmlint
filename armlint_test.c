@@ -6326,6 +6326,9 @@ static void test_narrow_store_mask(void)
         // 13: a byte already a byte is the redundant zero-extension's:
         //     ldrb w3, [x0] ; and w3, w3, #0xff ; strb w3, [x1].
         {{0x39400003u, and_w3_ff, 0x39000023u, mov_w3_w15}, 4, 0, NULL},
+        // 14: a shift by 0 keeps all 64 bits and is a copy, whose X
+        //     store has no W form: lsr x5, x7, #0 ; str x5, [x6].
+        {{0xD340FCE5u, 0xF90000C5u, 0xAA0F03E5u}, 3, 0, NULL},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         check_word_case("narrow store mask", i, kName, cases[i].words,
