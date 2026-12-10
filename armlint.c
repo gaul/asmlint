@@ -23191,6 +23191,74 @@ static bool mov_zero_emit_or_defer(armlint_state *state, armlint_finding *out,
     return mov_zero_defer(state, out);
 }
 
+// ADC or SBC of an all-ones constant. SBC is ADC of the complement --
+// both are AddWithCarry(Rn, Rm or NOT(Rm), C) -- so all ones under one
+// is zero under the other, and the zero register serves:
+//
+//   mov x16, #-1 ; adc x0, x1, x16   ->  sbc x0, x1, xzr
+//   mov x16, #-1 ; sbc x0, x1, x16   ->  adc x0, x1, xzr
+//
+// The result and, for ADCS and SBCS, all four flags are the same,
+// since the adder sees the same three inputs. ADC is commutative, so
+// the constant may be either of its operands; SBC complements only Rm.
+// Both operands being the constant would leave the rewrite reading it,
+// and is skipped. The constant must be all ones at the consumer's
+// width: a W chain's value is zero-extended, and does not serve an X
+// consumer.
+static bool mov_ones_carry_fold(armlint_state *state, uint32_t op,
+                                armlint_finding *out)
+{
+    if ((op & 0x1FE0FC00u) != 0x1A000000u) {
+        return false;
+    }
+    unsigned sf = (op >> 31) & 1u;
+    bool is_sbc = ((op >> 30) & 1u) != 0;
+    bool is_s = ((op >> 29) & 1u) != 0;
+    unsigned rd = op & 0x1Fu;
+    unsigned rn = (op >> 5) & 0x1Fu;
+    unsigned rm = (op >> 16) & 0x1Fu;
+    uint64_t ones = (sf != 0) ? UINT64_MAX : 0xFFFFFFFFu;
+    uint64_t value = (sf != 0) ? state->mov_value
+                               : (state->mov_value & 0xFFFFFFFFu);
+    if (value != ones) {
+        return false;
+    }
+    bool rn_hit = rn == state->mov_rd;
+    bool rm_hit = rm == state->mov_rd;
+    if (rn_hit == rm_hit || (is_sbc && rn_hit)) {
+        return false;
+    }
+    unsigned other = rm_hit ? rn : rm;
+
+    char wx = (sf != 0) ? 'x' : 'w';
+    const char *mnem, *new_mnem;
+    if (is_sbc) {
+        mnem = is_s ? "sbcs" : "sbc";
+        new_mnem = is_s ? "adcs" : "adc";
+    } else {
+        mnem = is_s ? "adcs" : "adc";
+        new_mnem = is_s ? "sbcs" : "sbc";
+    }
+    char rd_buf[8], rn_buf[8], rm_buf[8], other_buf[8];
+    format_reg(rd_buf, sizeof(rd_buf), wx, rd);
+    format_reg(rn_buf, sizeof(rn_buf), wx, rn);
+    format_reg(rm_buf, sizeof(rm_buf), wx, rm);
+    format_reg(other_buf, sizeof(other_buf), wx, other);
+
+    out->name = "MOV #-1 + ADC/SBC foldable to SBC/ADC of ZR";
+    out->start_offset = state->mov_start_offset;
+    out->insn_count = state->mov_insn_count + 1;
+    clear_finding_strings(out);
+
+    char consumer_line[ARMLINT_FINDING_LINE_LEN];
+    snprintf(out->detail, sizeof(out->detail), "-> %s %s, %s, %czr",
+        new_mnem, rd_buf, other_buf, wx);
+    snprintf(consumer_line, sizeof(consumer_line), "%s %s, %s, %s",
+        mnem, rd_buf, rn_buf, rm_buf);
+    mov_zero_finding_render_lines(state, out, consumer_line);
+    return mov_zero_emit_or_defer(state, out, rd);
+}
+
 bool check_mov_zero_to_xzr(armlint_state *state, const cs_insn *insn,
                            size_t offset, armlint_finding *out)
 {
@@ -23202,7 +23270,7 @@ bool check_mov_zero_to_xzr(armlint_state *state, const cs_insn *insn,
         return false;
     }
     if (state->mov_value != 0) {
-        return false;
+        return mov_ones_carry_fold(state, insn_word(insn), out);
     }
 
     uint32_t op = insn_word(insn);

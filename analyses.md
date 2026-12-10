@@ -6184,6 +6184,29 @@ there, so they would want the pool bit alone.
   and two other apps (367M instructions) it reports 458,846 sites, all
   X-form copies.
 
+## MOV #-1 + ADC/SBC foldable to SBC/ADC of ZR
+
+* `mov x16, #-1 ; adc x0, x1, x16` -> `sbc x0, x1, xzr`, and `mov x16,
+  #-1 ; sbc x0, x1, x16` -> `adc x0, x1, xzr`. SBC is ADC of the
+  complement: both are `AddWithCarry(Rn, Rm or NOT(Rm), C)`, so an
+  all-ones operand under one is a zero operand under the other, which
+  the zero register supplies. The adder sees the same three inputs,
+  so the result and all four flags of `ADCS`/`SBCS` are unchanged.
+  It is the borrow and carry idiom of multi-word arithmetic with a
+  sign-extended -1 as the upper word.
+* `ADC` is commutative and takes the constant in either slot; `SBC`
+  complements only Rm, so `sbc x0, x16, x1` does not fold. Both slots
+  holding the constant would leave the rewrite still reading it and
+  is skipped. The constant must be all ones at the consumer's width:
+  `mov w16, #-1` leaves `0xffffffff` in x16 and serves a W consumer
+  only.
+* The MOV is deleted, so its register must be dead afterward, by the
+  [zero fold's](#mov-0--use-foldable-to-zr) rule: at once when the
+  consumer writes it, otherwise after the forward scan.
+* VIXL's `Adc(x0, x1, -1)` emits `mov x0, #-1 ; adc x0, x1, x0`.
+* **Verification.** The all-ones cases of `test_mov_zero_to_xzr` and
+  `fixtures/mov_ones_carry.s`.
+
 ## MOV + register-offset LDR/STR foldable to immediate offset
 
 * `mov x8, #256 ; ldr x0, [x1, x8]` instead of `ldr x0, [x1, #256]`.

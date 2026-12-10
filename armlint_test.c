@@ -13457,6 +13457,40 @@ static void test_mov_zero_to_xzr(void)
                == 0);
     }
 
+    // ADC/SBC of all ones: the other of the two, of ZR.
+    {
+        const char *ones = "MOV #-1 + ADC/SBC foldable to SBC/ADC of ZR";
+        static const struct {
+            uint32_t movn;
+            uint32_t carry;
+            bool kills;
+            int expect;
+        } cases[] = {
+            { 0x92800000u, 0x9A000043u, false, 1 }, // adc x3, x2, x0
+            { 0x92800000u, 0x9A020003u, false, 1 }, // adc x3, x0, x2
+            { 0x92800000u, 0xDA000043u, false, 1 }, // sbc x3, x2, x0
+            { 0x92800000u, 0xDA020003u, false, 0 }, // sbc x3, x0, x2
+            { 0x92800000u, 0x9A000003u, false, 0 }, // adc x3, x0, x0
+            { 0x12800000u, 0x3A000043u, false, 1 }, // adcs w3, w2, w0
+            { 0x92800000u, 0x1A000043u, false, 1 }, // adc w3, w2, w0
+            // movn w0 leaves 0xffffffff, not all ones, in x0.
+            { 0x12800000u, 0x9A000043u, false, 0 }, // adc x3, x2, x0
+            { 0x92800000u, 0xBA000020u, true, 1 },  // adcs x0, x1, x0
+            { 0x92800020u, 0x9A000043u, false, 0 }, // movn x0, #1
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            write_le32(&code[0], cases[i].movn);
+            write_le32(&code[4], cases[i].carry);
+            if (cases[i].kills) {
+                str_x_uimm(&code[8], 0, 1, 0);
+                assert(run_named_check(code, 12, ones) == cases[i].expect);
+            } else {
+                assert(run_named_reg_dead(code, 8, 0, ones)
+                       == cases[i].expect);
+            }
+        }
+    }
+
     // (c) AND/ORR/EOR shifted-LSL0:
     // AND with Rm = mov_rd (the known-bits fold's MOV #0 too; not
     // counted here).

@@ -1,0 +1,45 @@
+MOV #-1 + ADC/SBC foldable to SBC/ADC of ZR at offset: 0x0 <_main>: -> sbc x0, x1, xzr (2 instructions)
+  movn x16, #0x0
+  adc x0, x1, x16
+
+register write overwritten unread at offset: 0x8 <_main+0x8>: -> delete; x16 is overwritten before any read (1 instructions)
+  mov x16, #1
+  mov x16, #-1
+
+MOV #-1 + ADC/SBC foldable to SBC/ADC of ZR at offset: 0xc <_main+0xc>: -> sbc x2, x1, xzr (2 instructions)
+  movn x16, #0x0
+  adc x2, x16, x1
+
+register write overwritten unread at offset: 0x14 <_main+0x14>: -> delete; x16 is overwritten before any read (1 instructions)
+  mov x16, #2
+  mov w16, #-1
+
+MOV #-1 + ADC/SBC foldable to SBC/ADC of ZR at offset: 0x18 <_main+0x18>: -> adcs w3, w1, wzr (2 instructions)
+  movn w16, #0x0
+  sbcs w3, w1, w16
+
+MOV #-1 + ADC/SBC foldable to SBC/ADC of ZR at offset: 0x24 <_main+0x24>: -> sbc x4, x1, xzr (2 instructions)
+  movn x4, #0x0
+  adc x4, x1, x4
+
+register write overwritten unread at offset: 0x20 <_main+0x20>: -> delete; x16 is overwritten before any read (1 instructions)
+  mov x16, #3
+  ... 3 instructions ...
+  mov x16, #-1
+
+register write overwritten unread at offset: 0x38 <_main+0x38>: -> delete; x16 is overwritten before any read (1 instructions)
+  mov x16, #4
+  mov w16, #-1
+
+register write overwritten unread at offset: 0x44 <_main+0x44>: -> delete; x16 is overwritten before any read (1 instructions)
+  mov x16, #5
+  mov x16, #-2
+
+Optimization opportunities by type:
+       5  register write overwritten unread
+       4  MOV #-1 + ADC/SBC foldable to SBC/ADC of ZR
+
+Optimization opportunities by function:
+       9  _main
+
+9 optimization opportunities in 22 instructions
