@@ -13394,6 +13394,42 @@ static void test_mov_zero_to_xzr(void)
     cmn_x_reg_sr(&code[4], 2, 0);
     assert(run_x0_dead(code, 8) == 1);
 
+    // (f) ADC/ADCS/SBC/SBCS, in either slot and at either width. A
+    // consumer that writes the zero's register needs no later
+    // overwrite: it is found with the register read afterward.
+    {
+        static const struct {
+            uint32_t carry;
+            bool kills;
+            int expect;
+        } carries[] = {
+            { 0x9A000043u, false, 1 },  // adc x3, x2, x0
+            { 0x9A020003u, false, 1 },  // adc x3, x0, x2
+            { 0xDA020003u, false, 1 },  // sbc x3, x0, x2 (ngc x3, x2)
+            { 0x7A000043u, false, 1 },  // sbcs w3, w2, w0
+            { 0xBA000020u, true, 1 },   // adcs x0, x1, x0
+            { 0x1A000020u, true, 1 },   // adc w0, w1, w0
+            { 0x9A020023u, false, 0 },  // adc x3, x1, x2
+        };
+        for (size_t i = 0; i < sizeof(carries) / sizeof(carries[0]); i++) {
+            movz_x(&code[0], 0, 0, 0);
+            write_le32(&code[4], carries[i].carry);
+            if (carries[i].kills) {
+                str_x_uimm(&code[8], 0, 1, 0);
+                assert(run_check(code, 12) == carries[i].expect);
+            } else {
+                assert(run_named_reg_dead(code, 8, 0,
+                           "MOV #0 + use foldable to ZR")
+                       == carries[i].expect);
+            }
+        }
+        // Unproven while the zero may still be read.
+        movz_x(&code[0], 0, 0, 0);
+        write_le32(&code[4], 0x9A000043u);  // adc x3, x2, x0
+        str_x_uimm(&code[8], 0, 1, 0);
+        assert(run_check(code, 12) == 0);
+    }
+
     // (c) AND/ORR/EOR shifted-LSL0:
     // AND with Rm = mov_rd (the known-bits fold's MOV #0 too; not
     // counted here).

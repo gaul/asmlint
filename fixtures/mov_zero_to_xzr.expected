@@ -293,20 +293,45 @@ register already holds the recomputed value at offset: 0x168 <_main+0x168>: -> d
 register write overwritten unread at offset: 0x13c <_main+0x13c>: -> delete; w3 is overwritten before any read (1 instructions)
   csneg w3, w2, w0, lt
   ... 11 instructions ...
-  csel x3, x0, x0, ne
+  adc x3, x2, x0
 
-CSEL same-operand identity at offset: 0x16c <_main+0x16c>: csel x3, x0, x0, ne -> mov x3, x0 (cond irrelevant: both branches = x0) (1 instructions)
+MOV #0 + use foldable to ZR at offset: 0x168 <_main+0x168>: -> adc x3, x2, xzr (2 instructions)
+  movz x0, #0x0
+  adc x3, x2, x0
+
+register already holds the recomputed value at offset: 0x170 <_main+0x170>: -> delete; w0 already holds this value (set 0x40 bytes back) (1 instructions)
+  mov x0, #0
+  mov w0, #0
+
+register write overwritten unread at offset: 0x16c <_main+0x16c>: -> delete; x3 is overwritten before any read (1 instructions)
+  adc x3, x2, x0
+  ... 1 instruction ...
+  sbcs w3, w0, w2
+
+MOV #0 + use foldable to ZR at offset: 0x178 <_main+0x178>: -> adcs x4, x1, xzr (2 instructions)
+  movz x4, #0x0
+  adcs x4, x1, x4
+
+MOV #0 + use foldable to ZR at offset: 0x170 <_main+0x170>: -> sbcs w3, wzr, w2 (2 instructions)
+  movz w0, #0x0
+  sbcs w3, w0, w2
+
+register already holds the recomputed value at offset: 0x184 <_main+0x184>: -> delete; x0 already holds this value (set 0x54 bytes back) (1 instructions)
+  mov x0, #0
+  mov x0, #0
+
+CSEL same-operand identity at offset: 0x188 <_main+0x188>: csel x3, x0, x0, ne -> mov x3, x0 (cond irrelevant: both branches = x0) (1 instructions)
   csel x3, x0, x0, ne
 
 Optimization opportunities by type:
-      33  register already holds the recomputed value
-      27  MOV #0 + use foldable to ZR
-       7  register write overwritten unread
+      35  register already holds the recomputed value
+      30  MOV #0 + use foldable to ZR
+       8  register write overwritten unread
        6  compare whose flags are overwritten unread
        1  CSEL same-operand identity
        1  operation on known values foldable to MOV #imm
 
 Optimization opportunities by function:
-      75  _main
+      81  _main
 
-75 optimization opportunities in 93 instructions
+81 optimization opportunities in 100 instructions

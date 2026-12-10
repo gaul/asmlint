@@ -205,6 +205,17 @@ _main:
     mov     x0, #0
     stp     x1, x2, [x0]
 
+    // P) ADC/SBC of the zero, which adds or subtracts only the carry.
+    //    The last borrows its destination for the zero, as VIXL's
+    //    Adcs(x0, x1, 0) does, and needs no later overwrite.
+    mov     x0, #0
+    adc     x3, x2, x0              // -> adc x3, x2, xzr
+    mov     w0, #0
+    sbcs    w3, w0, w2              // -> sbcs w3, wzr, w2
+    mov     x4, #0
+    adcs    x4, x1, x4              // -> adcs x4, x1, xzr
+    str     x4, [x1]
+
     // N12) Both select slots zero: csel_self owns that shape.
     mov     x0, #0
     csel    x3, x0, x0, ne

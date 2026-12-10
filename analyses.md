@@ -6071,7 +6071,7 @@ there, so they would want the pool bit alone.
 
 ## MOV #0 + use foldable to ZR
 
-* `mov xd, #0 ; <use xd>` instead of `<use xzr>`. Six consumer
+* `mov xd, #0 ; <use xd>` instead of `<use xzr>`. Seven consumer
   families:
   * An integer **store** (B/H/W/X) with `Rt == mov_rd`, in either
     spelling -> `st(u)r <wzr/xzr>, [...]`. Saves the MOV when
@@ -6102,6 +6102,13 @@ there, so they would want the pool bit alone.
     folds to the `#0` immediate form via the
     [CCMP fold](#mov--ccmpccmn-foldable-to-immediate-form), which
     deletes the register read outright.
+  * `ADC/ADCS/SBC/SBCS` with Rn or Rm, or both, == mov_rd -> the same
+    op with ZR in those slots. They have no immediate form, so adding
+    or subtracting only the carry needs a zero operand. A consumer
+    that writes mov_rd kills the zero itself and is reported without
+    waiting for a later overwrite: `mov x0, #0 ; adcs x0, x1, x0` is
+    what VIXL's `Adcs(x0, x1, 0)` emits, the destination borrowed as
+    the scratch. The other arms still wait in that shape.
 * The consumer's instruction count does not change, but the MOV
   becomes dead (assuming no other read of `xd`). Further
   simplification of forms like `ADD Rd, Rn, XZR -> MOV Rd, Rn` or

@@ -23501,6 +23501,62 @@ bool check_mov_zero_to_xzr(armlint_state *state, const cs_insn *insn,
         }
     }
 
+    // (f) ADC/ADCS/SBC/SBCS with mov_rd as Rn or Rm, or both. These
+    // have no immediate form, so adding or subtracting just the carry
+    // takes a zero operand, and ZR is legal in either slot. A consumer
+    // that writes mov_rd kills the zero itself, which is the shape a
+    // macro assembler emits when it borrows the destination as its
+    // scratch (`mov x0, #0 ; adc x0, x1, x0`): nothing is left to wait
+    // for, so that finding is emitted on the spot.
+    {
+        if ((op & 0x1FE0FC00u) == 0x1A000000u) {
+            unsigned sf = (op >> 31) & 1u;
+            bool is_sbc = ((op >> 30) & 1u) != 0;
+            bool is_s = ((op >> 29) & 1u) != 0;
+            unsigned rd = op & 0x1Fu;
+            unsigned rn = (op >> 5) & 0x1Fu;
+            unsigned rm = (op >> 16) & 0x1Fu;
+            if (rn == state->mov_rd || rm == state->mov_rd) {
+                char wx = (sf != 0) ? 'x' : 'w';
+                const char *mnem;
+                if (is_sbc) {
+                    mnem = is_s ? "sbcs" : "sbc";
+                } else {
+                    mnem = is_s ? "adcs" : "adc";
+                }
+                unsigned new_rn = (rn == state->mov_rd) ? 31u : rn;
+                unsigned new_rm = (rm == state->mov_rd) ? 31u : rm;
+
+                char rd_buf[8], orig_rn_buf[8], orig_rm_buf[8];
+                char new_rn_buf[8], new_rm_buf[8];
+                format_reg(rd_buf, sizeof(rd_buf), wx, rd);
+                format_reg(orig_rn_buf, sizeof(orig_rn_buf), wx, rn);
+                format_reg(orig_rm_buf, sizeof(orig_rm_buf), wx, rm);
+                format_reg(new_rn_buf, sizeof(new_rn_buf), wx, new_rn);
+                format_reg(new_rm_buf, sizeof(new_rm_buf), wx, new_rm);
+
+                out->name = "MOV #0 + use foldable to ZR";
+                out->start_offset = state->mov_start_offset;
+                out->insn_count = state->mov_insn_count + 1;
+                clear_finding_strings(out);
+
+                char consumer_line[ARMLINT_FINDING_LINE_LEN];
+                snprintf(out->detail, sizeof(out->detail),
+                    "-> %s %s, %s, %s",
+                    mnem, rd_buf, new_rn_buf, new_rm_buf);
+                snprintf(consumer_line, sizeof(consumer_line),
+                    "%s %s, %s, %s",
+                    mnem, rd_buf, orig_rn_buf, orig_rm_buf);
+                mov_zero_finding_render_lines(state, out, consumer_line);
+                if (rd == state->mov_rd) {
+                    finding_rewrite_tail(out);
+                    return true;
+                }
+                return mov_zero_defer(state, out);
+            }
+        }
+    }
+
     return false;
 }
 
