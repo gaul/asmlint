@@ -23175,6 +23175,22 @@ static bool mov_zero_defer(armlint_state *state, armlint_finding *out)
     return defer_dead_mov(state, out, state->mov_rd);
 }
 
+// A consumer that writes the zero's own register kills it, so there
+// is nothing to wait for and the finding is emitted on the spot. It is
+// what a macro assembler emits when it borrows the destination as its
+// scratch (`mov x0, #0 ; add x0, x1, x0`), and the forward scan, which
+// starts after the consumer, would see only the result's later reads.
+// Any other consumer defers.
+static bool mov_zero_emit_or_defer(armlint_state *state, armlint_finding *out,
+                                   unsigned rd)
+{
+    if (rd == state->mov_rd) {
+        finding_rewrite_tail(out);
+        return true;
+    }
+    return mov_zero_defer(state, out);
+}
+
 bool check_mov_zero_to_xzr(armlint_state *state, const cs_insn *insn,
                            size_t offset, armlint_finding *out)
 {
@@ -23332,7 +23348,7 @@ bool check_mov_zero_to_xzr(armlint_state *state, const cs_insn *insn,
                         mnem, rd_buf, orig_rn_buf, orig_rm_buf);
                 }
                 mov_zero_finding_render_lines(state, out, consumer_line);
-                return mov_zero_defer(state, out);
+                return mov_zero_emit_or_defer(state, out, rd);
             }
         }
     }
@@ -23394,6 +23410,9 @@ bool check_mov_zero_to_xzr(armlint_state *state, const cs_insn *insn,
                 // even when the zero stays live, as nonzero constants
                 // do in check_cheap_const_copy.
                 bool copy = opc_l == 1 && rn == 31 && rd != 31 && rd != rm;
+                if (rd == state->mov_rd) {
+                    return mov_zero_emit_or_defer(state, out, rd);
+                }
                 armlint_finding fb = *out;
                 bool deferred = mov_zero_defer(state, out);
                 if (copy) {
@@ -23455,7 +23474,7 @@ bool check_mov_zero_to_xzr(armlint_state *state, const cs_insn *insn,
                     sel_mnems[opsel], rd_buf, orig_rn_buf, orig_rm_buf,
                     a64_cond_names[cond]);
                 mov_zero_finding_render_lines(state, out, consumer_line);
-                return mov_zero_defer(state, out);
+                return mov_zero_emit_or_defer(state, out, rd);
             }
         }
     }
@@ -23503,11 +23522,7 @@ bool check_mov_zero_to_xzr(armlint_state *state, const cs_insn *insn,
 
     // (f) ADC/ADCS/SBC/SBCS with mov_rd as Rn or Rm, or both. These
     // have no immediate form, so adding or subtracting just the carry
-    // takes a zero operand, and ZR is legal in either slot. A consumer
-    // that writes mov_rd kills the zero itself, which is the shape a
-    // macro assembler emits when it borrows the destination as its
-    // scratch (`mov x0, #0 ; adc x0, x1, x0`): nothing is left to wait
-    // for, so that finding is emitted on the spot.
+    // takes a zero operand, and ZR is legal in either slot.
     {
         if ((op & 0x1FE0FC00u) == 0x1A000000u) {
             unsigned sf = (op >> 31) & 1u;
@@ -23548,11 +23563,7 @@ bool check_mov_zero_to_xzr(armlint_state *state, const cs_insn *insn,
                     "%s %s, %s, %s",
                     mnem, rd_buf, orig_rn_buf, orig_rm_buf);
                 mov_zero_finding_render_lines(state, out, consumer_line);
-                if (rd == state->mov_rd) {
-                    finding_rewrite_tail(out);
-                    return true;
-                }
-                return mov_zero_defer(state, out);
+                return mov_zero_emit_or_defer(state, out, rd);
             }
         }
     }

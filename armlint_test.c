@@ -13430,6 +13430,33 @@ static void test_mov_zero_to_xzr(void)
         assert(run_check(code, 12) == 0);
     }
 
+    // A consumer that writes the zero's own register kills it: found
+    // with no later overwrite, and with the result read afterward.
+    {
+        static const uint32_t kills[] = {
+            0x8B000020u,    // add x0, x1, x0
+            0xCB010000u,    // sub x0, x0, x1 (neg x0, x1)
+            0x2B000020u,    // adds w0, w1, w0
+            0xAA000020u,    // orr x0, x1, x0
+            0xCA010000u,    // eor x0, x0, x1
+            0x9A801020u,    // csel x0, x1, x0, ne
+            0x1A811400u,    // csinc w0, w0, w1, ne
+        };
+        for (size_t i = 0; i < sizeof(kills) / sizeof(kills[0]); i++) {
+            movz_x(&code[0], 0, 0, 0);
+            write_le32(&code[4], kills[i]);
+            str_x_uimm(&code[8], 0, 1, 0);
+            assert(run_named_check(code, 12, "MOV #0 + use foldable to ZR")
+                   == 1);
+        }
+        // Still unproven when the consumer writes another register.
+        movz_x(&code[0], 0, 0, 0);
+        write_le32(&code[4], 0x8B000023u);  // add x3, x1, x0
+        str_x_uimm(&code[8], 0, 1, 0);
+        assert(run_named_check(code, 12, "MOV #0 + use foldable to ZR")
+               == 0);
+    }
+
     // (c) AND/ORR/EOR shifted-LSL0:
     // AND with Rm = mov_rd (the known-bits fold's MOV #0 too; not
     // counted here).

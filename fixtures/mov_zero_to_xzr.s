@@ -216,6 +216,18 @@ _main:
     adcs    x4, x1, x4              // -> adcs x4, x1, xzr
     str     x4, [x1]
 
+    // P) The other consumers that write the zero's own register,
+    //    with the result read afterward.
+    mov     x5, #0
+    add     x5, x1, x5              // -> add x5, x1, xzr
+    str     x5, [x1]
+    mov     w6, #0
+    eor     w6, w6, w2              // -> eor w6, wzr, w2
+    str     w6, [x1]
+    mov     x7, #0
+    csinc   x7, x1, x7, ne          // -> csinc x7, x1, xzr, ne
+    str     x7, [x1]
+
     // N12) Both select slots zero: csel_self owns that shape.
     mov     x0, #0
     csel    x3, x0, x0, ne

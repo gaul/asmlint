@@ -312,26 +312,38 @@ MOV #0 + use foldable to ZR at offset: 0x178 <_main+0x178>: -> adcs x4, x1, xzr 
   movz x4, #0x0
   adcs x4, x1, x4
 
+MOV #0 + use foldable to ZR at offset: 0x184 <_main+0x184>: -> add x5, x1, xzr (2 instructions)
+  movz x5, #0x0
+  add x5, x1, x5
+
+MOV #0 + use foldable to ZR at offset: 0x190 <_main+0x190>: -> eor w6, wzr, w2 (2 instructions)
+  movz w6, #0x0
+  eor w6, w6, w2
+
+MOV #0 + use foldable to ZR at offset: 0x19c <_main+0x19c>: -> csinc x7, x1, xzr, ne (2 instructions)
+  movz x7, #0x0
+  csinc x7, x1, x7, ne
+
 MOV #0 + use foldable to ZR at offset: 0x170 <_main+0x170>: -> sbcs w3, wzr, w2 (2 instructions)
   movz w0, #0x0
   sbcs w3, w0, w2
 
-register already holds the recomputed value at offset: 0x184 <_main+0x184>: -> delete; x0 already holds this value (set 0x54 bytes back) (1 instructions)
+register already holds the recomputed value at offset: 0x1a8 <_main+0x1a8>: -> delete; x0 already holds this value (set 0x78 bytes back) (1 instructions)
   mov x0, #0
   mov x0, #0
 
-CSEL same-operand identity at offset: 0x188 <_main+0x188>: csel x3, x0, x0, ne -> mov x3, x0 (cond irrelevant: both branches = x0) (1 instructions)
+CSEL same-operand identity at offset: 0x1ac <_main+0x1ac>: csel x3, x0, x0, ne -> mov x3, x0 (cond irrelevant: both branches = x0) (1 instructions)
   csel x3, x0, x0, ne
 
 Optimization opportunities by type:
       35  register already holds the recomputed value
-      30  MOV #0 + use foldable to ZR
+      33  MOV #0 + use foldable to ZR
        8  register write overwritten unread
        6  compare whose flags are overwritten unread
        1  CSEL same-operand identity
        1  operation on known values foldable to MOV #imm
 
 Optimization opportunities by function:
-      81  _main
+      84  _main
 
-81 optimization opportunities in 100 instructions
+84 optimization opportunities in 109 instructions
