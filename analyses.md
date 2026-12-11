@@ -6396,6 +6396,56 @@ there, so they would want the pool bit alone.
   shape 22, which now and then gives the chain more accesses, with
   the base or another register changed between them.
 
+## MOV chain + LDR/STR at the address foldable to a shorter chain + immediate offset
+
+* An absolute address built whole by a chain of two or more links and
+  then dereferenced through its own register, with a zero-register
+  index or an immediate offset:
+
+  ```
+  mov  x17, #0x28               ; JavaScriptCore: a field of the VM
+  movk x17, #0x1c40, lsl #16    ; the code was compiled for
+  movk x17, #0x1, lsl #32
+  ldr  x0, [x17, xzr]
+                            ->  movz x17, #0x1c40, lsl #16
+                                movk x17, #0x1, lsl #32
+                                ldr  x0, [x17, #0x28]
+  ```
+
+  The access has an immediate offset of its own, so the address's low
+  bits can ride there, and the chain that builds the rest is shorter
+  whenever those bits were a halfword to themselves. The address read
+  or written is the same one.
+* The low part is the first of three that shortens the chain: what the
+  scaled offset reaches (4095 times the access size) when the size
+  divides it, the low twelve bits under the same rule, or the low
+  eight bits, which the unscaled form takes at any alignment. The
+  rest is costed by the plan the
+  [MOVZ/MOVK check](#suboptimal-movzmovk-sequence) uses and must take
+  fewer instructions than the chain has; where it fits 32 bits the
+  rewrite is the W-form MOV, which zero-extends. An access that
+  already has an immediate offset folds it into the address first, so
+  `[x17, #8]` after a chain ending in `0x20` is `[x17, #0x28]`.
+* The register holds the address less the offset afterwards, so it
+  must be dead after the access, by the
+  [register-offset fold's](#mov--register-offset-ldrstr-foldable-to-immediate-offset)
+  rule: at once when a load writes it, otherwise after the forward
+  scan. A store of the register itself, a pair, and a pre- or
+  post-indexed access are skipped, as is a chain the MOVZ/MOVK check
+  already reports.
+* A compiler with a constant pool or `adrp` reaches such an address
+  another way; this is the shape of a JIT that has neither. In
+  JavaScriptCore the macro assembler's load and store of an absolute
+  address use the register-offset form with XZR as the index.
+* **Corpus, 2026-12-11:** the code JavaScriptCore's JITs generate for
+  JetStream 3 (53.2M instructions) **263,616**: DFG 111,080, Baseline
+  74,891, FTL 43,851, inline caches 14,809. Every one deletes one
+  instruction. A raw count of the shape there is 363,532; the rest
+  read the register again, which a later access at a nearby address
+  does through an immediate offset from it.
+* **Verification.** `test_mov_abs_access_fold` and
+  `fixtures/mov_abs_access_fold.s`.
+
 ## MOV + ADD + LDP/STP foldable to ADD/SUB + immediate-offset LDP/STP
 
 * A pair has no register-offset form, so an offset beyond its signed

@@ -1,0 +1,57 @@
+MOV chain + LDR/STR at the address foldable to a shorter chain + immediate offset at offset: 0x0 <_main>: -> movz x17, #0x1c40, lsl #16 ; movk x17, #0x1, lsl #32 ; ldr x0, [x17, #0x28] (4 instructions)
+  movz x17, #0x28
+  movk x17, #0x1c40, lsl #16
+  movk x17, #0x1, lsl #32
+  ldr x0, [x17, xzr]
+
+MOV chain + LDR/STR at the address foldable to a shorter chain + immediate offset at offset: 0x14 <_main+0x14>: -> movz x16, #0x1c40, lsl #16 ; movk x16, #0x1, lsl #32 ; ldr x16, [x16, #0x8] (4 instructions)
+  movz x16, #0x8
+  movk x16, #0x1c40, lsl #16
+  movk x16, #0x1, lsl #32
+  ldr x16, [x16, xzr]
+
+register write overwritten unread at offset: 0x10 <_main+0x10>: -> delete; x17 is overwritten before any read (1 instructions)
+  mov x17, #1
+  ... 4 instructions ...
+  mov x17, #0x20
+
+MOV chain + LDR/STR at the address foldable to a shorter chain + immediate offset at offset: 0x24 <_main+0x24>: -> movz x17, #0x1c40, lsl #16 ; movk x17, #0x1, lsl #32 ; ldr w1, [x17, #0x28] (4 instructions)
+  movz x17, #0x20
+  movk x17, #0x1c40, lsl #16
+  movk x17, #0x1, lsl #32
+  ldr w1, [x17, #8]
+
+register write overwritten unread at offset: 0x34 <_main+0x34>: -> delete; x17 is overwritten before any read (1 instructions)
+  mov x17, #2
+  mov x17, #0x372
+
+MOV chain + LDR/STR at the address foldable to a shorter chain + immediate offset at offset: 0x38 <_main+0x38>: -> movz w17, #0x1c40, lsl #16 ; strb w2, [x17, #0x372] (3 instructions)
+  movz x17, #0x372
+  movk x17, #0x1c40, lsl #16
+  strb w2, [x17, xzr]
+
+register write overwritten unread at offset: 0x44 <_main+0x44>: -> delete; x17 is overwritten before any read (1 instructions)
+  mov x17, #3
+  mov x17, #0xf3
+
+MOV chain + LDR/STR at the address foldable to a shorter chain + immediate offset at offset: 0x48 <_main+0x48>: -> movz w17, #0x1c40, lsl #16 ; ldur x3, [x17, #0xf3] (3 instructions)
+  movz x17, #0xf3
+  movk x17, #0x1c40, lsl #16
+  ldr x3, [x17, xzr]
+
+register write overwritten unread at offset: 0x54 <_main+0x54>: -> delete; x17 is overwritten before any read (1 instructions)
+  mov x17, #4
+  mov x17, #0x3702
+
+register write overwritten unread at offset: 0x68 <_main+0x68>: -> delete; x17 is overwritten before any read (1 instructions)
+  mov x17, #5
+  mov x17, #0x28
+
+Optimization opportunities by type:
+       5  MOV chain + LDR/STR at the address foldable to a shorter chain + immediate offset
+       5  register write overwritten unread
+
+Optimization opportunities by function:
+      10  _main
+
+10 optimization opportunities in 37 instructions

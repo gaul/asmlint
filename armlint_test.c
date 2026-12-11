@@ -12091,6 +12091,85 @@ static void test_mov_offset_split_sub_pair(void)
     }
 }
 
+// check_mov_abs_access_fold over instruction words with the buffer
+// set; the address register is killed by a MOVZ where the access does
+// not write it.
+static void test_mov_abs_access_fold(void)
+{
+    const char *name = "MOV chain + LDR/STR at the address foldable to a "
+                       "shorter chain + immediate offset";
+    static const struct {
+        uint32_t words[8];
+        unsigned n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // movz x17, #0x28 ; movk x17, #0x1c40, lsl #16 ;
+        // movk x17, #0x1, lsl #32 ; ldr x0, [x17, xzr] ;
+        // mov x17, #0xd1ed ; ret
+        { { 0xD2800511u, 0xF2A38811u, 0xF2C00031u, 0xF87F6A20u, 0xD29A3DB1u,
+            0xD65F03C0u }, 6, 1,
+          "-> movz x17, #0x1c40, lsl #16 ; movk x17, #0x1, lsl #32 ; "
+          "ldr x0, [x17, #0x28]" },
+        // The load writes the address register: emitted at once.
+        { { 0xD2800511u, 0xF2A38811u, 0xF2C00031u, 0xF87F6A31u, 0xD65F03C0u },
+          5, 1,
+          "-> movz x17, #0x1c40, lsl #16 ; movk x17, #0x1, lsl #32 ; "
+          "ldr x17, [x17, #0x28]" },
+        // An immediate offset joins the address: 0x20 + 8.
+        { { 0xD2800411u, 0xF2A38811u, 0xF2C00031u, 0xF9400620u, 0xD29A3DB1u,
+            0xD65F03C0u }, 6, 1,
+          "-> movz x17, #0x1c40, lsl #16 ; movk x17, #0x1, lsl #32 ; "
+          "ldr x0, [x17, #0x28]" },
+        // A byte store at any alignment, and what is left fits a W MOV.
+        // movz x17, #0x372 ; movk x17, #0x1c40, lsl #16 ;
+        // strb w1, [x17, xzr] ; mov x17, #0xd1ed ; ret
+        { { 0xD2806E51u, 0xF2A38811u, 0x383F6A21u, 0xD29A3DB1u, 0xD65F03C0u },
+          5, 1, "-> movz w17, #0x1c40, lsl #16 ; strb w1, [x17, #0x372]" },
+        // A low part the access size does not divide: the unscaled form.
+        { { 0xD2801E71u, 0xF2A38811u, 0xF87F6A20u, 0xD29A3DB1u, 0xD65F03C0u },
+          5, 1, "-> movz w17, #0x1c40, lsl #16 ; ldur x0, [x17, #0xf3]" },
+        // A scaled offset reaches past twelve bits: 0x7ff8 = 4095 * 8.
+        { { 0xD28FFF11u, 0xF2A38811u, 0xF2C00031u, 0xF87F6A20u, 0xD29A3DB1u,
+            0xD65F03C0u }, 6, 1,
+          "-> movz x17, #0x1c40, lsl #16 ; movk x17, #0x1, lsl #32 ; "
+          "ldr x0, [x17, #0x7ff8]" },
+        // An FP load.
+        { { 0xD2800511u, 0xF2A38811u, 0xF2C00031u, 0xFC7F6A20u, 0xD29A3DB1u,
+            0xD65F03C0u }, 6, 1,
+          "-> movz x17, #0x1c40, lsl #16 ; movk x17, #0x1, lsl #32 ; "
+          "ldr d0, [x17, #0x28]" },
+        // Negatives. No offset of an LDRH empties the low halfword
+        // 0x3702.
+        { { 0xD286E051u, 0xF2A38811u, 0xF2C00031u, 0x787F6A20u, 0xD29A3DB1u,
+            0xD65F03C0u }, 6, 0, NULL },
+        // The register is read on: add x1, x17, #1.
+        { { 0xD2800511u, 0xF2A38811u, 0xF2C00031u, 0xF87F6A20u, 0x91000621u,
+            0xD65F03C0u }, 6, 0, NULL },
+        // The register is the data stored: str x17, [x17, xzr].
+        { { 0xD2800511u, 0xF2A38811u, 0xF2C00031u, 0xF83F6A31u, 0xD29A3DB1u,
+            0xD65F03C0u }, 6, 0, NULL },
+        // A writeback: ldr x0, [x17, #8]!.
+        { { 0xD2800511u, 0xF2A38811u, 0xF2C00031u, 0xF8408E20u, 0xD29A3DB1u,
+            0xD65F03C0u }, 6, 0, NULL },
+        // An index that is a register: ldr x0, [x17, x1].
+        { { 0xD2800511u, 0xF2A38811u, 0xF2C00031u, 0xF8616A20u, 0xD29A3DB1u,
+            0xD65F03C0u }, 6, 0, NULL },
+        // The low bits are in the access already: nothing to shorten.
+        // movz x17, #0x1c40, lsl #16 ; movk x17, #0x1, lsl #32 ;
+        // ldr x0, [x17, #0x28]
+        { { 0xD2A38811u, 0xF2C00031u, 0xF9401620u, 0xD29A3DB1u, 0xD65F03C0u },
+          5, 0, NULL },
+        // A pair: ldp x0, x1, [x17].
+        { { 0xD2800511u, 0xF2A38811u, 0xF2C00031u, 0xA9400620u, 0xD29A3DB1u,
+            0xD65F03C0u }, 6, 0, NULL },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        check_word_case("mov_abs_access_fold", i, name, cases[i].words,
+                        cases[i].n, cases[i].expect, cases[i].detail);
+    }
+}
+
 // The register-offset folds of a MOV chain under an FP/SIMD access:
 // check_mov_reg_offset_fold's one immediate and check_mov_reg_offset_
 // split's ADD and SUB arms.
@@ -26447,6 +26526,7 @@ int main(void)
     test_mov_reg_offset_split();
     test_mov_offset_split_sub_pair();
     test_mov_reg_offset_fp();
+    test_mov_abs_access_fold();
     test_mov_add_single_split();
     test_mov_chain_orr_start();
     test_offsets_past_16mb();

@@ -145,6 +145,7 @@ not yet implemented live in [TODO.md](TODO.md).
 | [`mov #C` + `ldr`/`str [xn, xc]`](analyses.md#mov--register-offset-ldrstr-foldable-to-immediate-offset) | `ldr`/`str [xn, #C]` (or `ldur`/`stur`) |
 | [`movz` + `movk` of an offset beyond one immediate + `ldr`/`str [xn, xc]`](analyses.md#mov-chain--register-offset-ldrstr-foldable-to-add--immediate-offset) | `add`/`sub xc, xn, #hi, lsl #12` + `ldr`/`str [xc, #lo]` |
 | [the same chain read by several `ldr`/`str [xn, xc]`](analyses.md#mov-chain--register-offset-accesses-foldable-to-one-addsub--immediate-offsets) | one `add`/`sub`, every access `[xc, #lo]` |
+| [`movz` + `movk` of an address + `ldr`/`str [xc, xzr]` or `[xc, #d]`](analyses.md#mov-chain--ldrstr-at-the-address-foldable-to-a-shorter-chain--immediate-offset) | a shorter chain + `ldr`/`str [xc, #lo]` |
 | [`movz` + `movk` + `add xc, xn, xc` + `ldp`/`stp`/`ldr`/`str [xc]`](analyses.md#mov--add--ldpstp-foldable-to-addsub--immediate-offset-ldpstp) | `add`/`sub xc, xn, #hi, lsl #12` + the access at `[xc, #lo]` |
 | [`mul` + `add`/`sub`](analyses.md#mul--addsub-foldable-to-maddmsub) | `madd`/`msub` (or `mneg`) |
 | [`sxtw`/`uxtw` + 64-bit `mul`/`madd`/`msub` of 32-bit values](analyses.md#sxtwuxtw--mul-foldable-to-smullumull) | `smull`/`umull`/`smaddl`/`smsubl` (and `u` forms), the extension deleted |

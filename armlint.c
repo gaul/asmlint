@@ -26451,6 +26451,116 @@ bool check_mov_reg_offset_split(armlint_state *state, const cs_insn *insn,
     return defer_dead_mov(state, out, rc);
 }
 
+// === MOV chain + LDR/STR at the address -> shorter chain + offset ===
+//
+// An absolute address built whole and then dereferenced, as a JIT
+// reads a field of the VM it was compiled for:
+//   mov  x17, #0x28
+//   movk x17, #0x1c40, lsl #16      ->  movz x17, #0x1c40, lsl #16
+//   movk x17, #0x1, lsl #32             movk x17, #0x1, lsl #32
+//   ldr  x0, [x17, xzr]                 ldr  x0, [x17, #0x28]
+// The access has an immediate offset of its own, so the address's low
+// bits can ride there instead of in the chain, which is shorter
+// without them whenever they were a halfword to themselves. The
+// register then holds the address less that offset, so it must be
+// dead after the access, as for the folds that delete the chain.
+bool check_mov_abs_access_fold(armlint_state *state, const cs_insn *insn,
+                               size_t offset, armlint_finding *out)
+{
+    (void)offset;
+    if (insn->size != 4 || !state->mov_active
+            || state->mov_insn_count < 2) {
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+    mem_access a;
+    if (!decode_mem_access(op, &a) || a.is_pair) {
+        return false;
+    }
+    // The address is the chain's register alone: a zero-register
+    // index, whatever its extend or scale, or an immediate offset,
+    // which joins the address.
+    int64_t disp;
+    if (a.mode == MEM_REG) {
+        if (a.rm != 31u || (a.option & 2u) == 0) {
+            return false;
+        }
+        disp = 0;
+    } else if (a.mode == MEM_OFFSET) {
+        disp = a.byte_off;
+    } else {
+        return false;       // a writeback changes the register
+    }
+    unsigned rc = state->mov_rd;
+    if (a.rn != rc) {
+        return false;
+    }
+    // A store of the register itself would store the shorter value.
+    if (a.is_store && !a.is_fp && a.rt == rc) {
+        return false;
+    }
+    // A chain check_movz_movk_bitmask reports is its.
+    if (mov_chain_reported(state)) {
+        return false;
+    }
+
+    // The low part the access can carry: what its scaled offset
+    // reaches when the access size divides it, what twelve bits hold
+    // under the same rule, or the eight bits an unscaled offset takes
+    // at any alignment. The first that shortens the chain is taken,
+    // and the wider offsets come first: they clear the most.
+    uint64_t addr = state->mov_value + (uint64_t)disp;
+    uint64_t asize = (uint64_t)1 << a.scale;
+    const unsigned low_bits[3] = { 12u + a.scale, 12u, 8u };
+    mov_plan plan;
+    uint64_t lo = 0;
+    bool found = false;
+    for (unsigned i = 0; i < 3 && !found; i++) {
+        uint64_t l = addr & (((uint64_t)1 << low_bits[i]) - 1u);
+        bool scaled = (l % asize) == 0 && l / asize <= 4095u;
+        if (l == 0 || (!scaled && l > 255u) || addr == l) {
+            continue;
+        }
+        mov_plan_for(addr - l, true, &plan);
+        if (plan.n < state->mov_insn_count) {
+            lo = l;
+            found = true;
+        }
+    }
+    if (!found) {
+        return false;
+    }
+    bool scaled = (lo % asize) == 0;
+    const char *new_mnem = scaled ? a.mnem : unscaled_mnem(a.mnem);
+
+    out->name = "MOV chain + LDR/STR at the address foldable to a "
+                "shorter chain + immediate offset";
+    out->start_offset = state->mov_start_offset;
+    out->insn_count = state->mov_insn_count + 1;
+    clear_finding_strings(out);
+    char seq[ARMLINT_FINDING_DETAIL_LEN - 40];
+    char rc_buf[8], addr_buf[32];
+    render_mov_plan(seq, sizeof(seq), &plan, rc);
+    format_base_reg(rc_buf, sizeof(rc_buf), rc);
+    format_addr(addr_buf, sizeof(addr_buf), rc_buf, (int64_t)lo);
+    snprintf(out->detail, sizeof(out->detail), "-> %s ; %s %s, %s",
+        seq, new_mnem, a.rt_buf, addr_buf);
+    finding_rewrite_tail(out);
+
+    char w_or_x = state->mov_is_64bit ? 'x' : 'w';
+    unsigned chain_n = render_mov_chain(state, out->lines, w_or_x,
+        ARMLINT_FINDING_LINES - 1u);
+    snprintf(out->lines[chain_n], sizeof(out->lines[chain_n]),
+        "%s %s", insn->mnemonic, insn->op_str);
+
+    // A load into the register kills it at the access; anything else
+    // waits for its death.
+    if (!a.is_store && !a.is_fp && a.rt == rc) {
+        return true;
+    }
+    return defer_dead_mov(state, out, rc);
+}
+
 // === MOV chain + several register-offset accesses -> one ADD/SUB ===
 //
 // The constant kept in its register for more than one access off the
@@ -30954,6 +31064,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_mov_reg_offset_fold,
     check_mov_reg_offset_split,
     check_mov_reg_offset_shared,
+    check_mov_abs_access_fold,
     check_mov_add_pair_split,
     check_imm_misfit_audit,
     check_const_audit,

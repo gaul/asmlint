@@ -3115,6 +3115,22 @@ bool check_mov_reg_offset_split(armlint_state *state, const cs_insn *insn,
 bool check_mov_reg_offset_shared(armlint_state *state, const cs_insn *insn,
                                  size_t offset, armlint_finding *out);
 
+// An absolute address built by a chain of two or more links and
+// dereferenced through its own register, with a zero-register index or
+// an immediate offset:
+//   mov x17, #0x28 ; movk x17, #0x1c40, lsl #16 ;
+//   movk x17, #0x1, lsl #32 ; ldr x0, [x17, xzr]
+//     -> movz x17, #0x1c40, lsl #16 ; movk x17, #0x1, lsl #32 ;
+//        ldr x0, [x17, #0x28]
+// The access's immediate takes the address's low bits and the chain
+// that builds the rest is shorter. The register holds a different
+// value afterwards, so it must be dead after the access (or be the
+// load's destination). A bitmask or over-long chain is
+// check_movz_movk_bitmask's. Reported as "MOV chain + LDR/STR at the
+// address foldable to a shorter chain + immediate offset".
+bool check_mov_abs_access_fold(armlint_state *state, const cs_insn *insn,
+                               size_t offset, armlint_finding *out);
+
 // The pair form. LDP/STP have no register offset, so the constant is
 // added to the base first, in its own register (VIXL's MacroAssembler):
 //   mov x16, #0x8 ; movk x16, #0x1, lsl #16 ; add x16, x2, x16 ;
