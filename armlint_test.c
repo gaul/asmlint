@@ -23485,6 +23485,69 @@ static void test_br_x30(void)
     // indirect: the canonicalization and the audit compose.
     br_(&code[0], 30);
     assert(run_pac_audit_check(code, 4) == 2);
+
+    const char *name = "BR x30 foldable to RET";
+    uint8_t buf[40];
+    char detail[160];
+
+    // A callee entered with a hand-set link register and a branch
+    // that does not link (ART's Baker read barrier thunks): no BL
+    // pushed a return address for RET to pop.
+    //   adr x30, +12 ; cbnz x20, +12 ; ldr w1, [x1, #8] ; ret
+    //   thunk: cbz w1, +8 ; nop ; br x30
+    adr_(&buf[0], 30, 12);
+    cbz_cbnz(&buf[4], 1, 1, 20, 3);
+    write_le32(&buf[8], 0xB9400821u);
+    ret_(&buf[12]);
+    cbz_cbnz(&buf[16], 0, 0, 1, 2);
+    write_le32(&buf[20], 0xD503201Fu);
+    br_(&buf[24], 30);
+    assert(run_named_buffer_check(buf, 28, name, detail,
+        sizeof(detail)) == 0);
+
+    // The same callee reached by BL is an ordinary function.
+    adr_(&buf[0], 0, 12);
+    bl_(&buf[4], 12);
+    assert(run_named_buffer_check(buf, 28, name, detail,
+        sizeof(detail)) == 1);
+
+    // The walk follows the callee's own branches: a second BR x30
+    // behind an unconditional branch is still inside it.
+    //   adr x30, +8 ; b +8 ; ret ; thunk: cbz w1, +12 ; br x30 ;
+    //   ret ; br x30
+    adr_(&buf[0], 30, 8);
+    b_(&buf[4], 8);
+    ret_(&buf[8]);
+    cbz_cbnz(&buf[12], 0, 0, 1, 3);
+    br_(&buf[16], 30);
+    ret_(&buf[20]);
+    br_(&buf[24], 30);
+    assert(run_named_buffer_check(buf, 28, name, detail,
+        sizeof(detail)) == 0);
+
+    // Code that the walk does not reach keeps its finding.
+    //   adr x30, +8 ; b +12 ; ret ; br x30 ; ret
+    adr_(&buf[0], 30, 8);
+    b_(&buf[4], 12);
+    ret_(&buf[8]);
+    br_(&buf[12], 30);
+    ret_(&buf[16]);
+    assert(run_named_buffer_check(buf, 20, name, detail,
+        sizeof(detail)) == 1);
+
+    // An adjusted link register is not the caller's return address.
+    //   sub x30, x30, #4 ; add x1, x1, x16, lsr #32 ; br x30
+    write_le32(&buf[0], 0xD10013DEu);
+    write_le32(&buf[4], 0x8B508021u);
+    br_(&buf[8], 30);
+    assert(run_named_buffer_check(buf, 12, name, detail,
+        sizeof(detail)) == 0);
+
+    // The adjustment must reach the branch in a straight line.
+    //   sub x30, x30, #4 ; ret ; br x30
+    ret_(&buf[4]);
+    assert(run_named_buffer_check(buf, 12, name, detail,
+        sizeof(detail)) == 1);
 }
 
 // check_branch_to_next: a direct branch to PC + 4 is a no-op --

@@ -701,6 +701,16 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   the returns around it. The Neoverse software optimization guides
   and the Apple Silicon guide state the rule directly: returns use
   RET. ("BR x30 foldable to RET", `-> ret`.)
+* Two shapes are not returns and are left alone. Code entered with
+  a hand-set link register and no BL -- `adr x30, L` followed within
+  four instructions by a B, B.cond, CBZ/CBNZ or TBZ/TBNZ -- has no
+  entry on the prediction stack, so RET there would pop someone
+  else's: every BR x30 that the direct control flow reaches from such
+  an entry is skipped. ART's Baker read barrier thunks are the
+  motivating case (`adr x30, L; cbnz x20, thunk`). And a BR x30 whose
+  preceding straight-line code adjusts x30 with an ADD or SUB
+  immediate branches somewhere other than the return address. Both
+  need the scanned buffer.
 * A 1-for-1 canonicalization with nothing to prove: no flags, no
   liveness, and a single-instruction finding is sound from any
   entry. Under BTI the rewrite only relaxes the target's requirement

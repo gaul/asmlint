@@ -1811,6 +1811,13 @@ struct armlint_state {
     uint8_t *branch_targets;
     size_t branch_target_slots;
 
+    // check_br_x30: one bit per 4-byte slot, set when a walk reaches
+    // the slot from code entered with a hand-set link register (see
+    // scan_manual_link). Built by armlint_state_set_buffer; NULL when
+    // the buffer has no such entry. Heap-owned by the state.
+    uint8_t *manual_link;
+    size_t manual_link_slots;
+
     // check_unpredictable_overlap: one bit per 4-byte slot, set when
     // a walk from a known entry reaches the slot (see unp_walk).
     // Built by check_instructions under the correctness audit; NULL
@@ -2069,6 +2076,157 @@ static uint8_t *scan_branch_targets(const uint8_t *buf, size_t len,
     return map;
 }
 
+// The target of the direct branch `op` at `off`, or -1 when `op` is not
+// a direct branch or the target lies outside the buffer. *linking is
+// set for BL and *unconditional for B and BL.
+static int64_t word_branch_target(uint32_t op, size_t off, size_t len,
+                                  bool *linking, bool *unconditional)
+{
+    int64_t disp;
+    *linking = false;
+    *unconditional = false;
+    if ((op & 0x7C000000u) == 0x14000000u) {
+        int32_t imm26 = (int32_t)(op & 0x3FFFFFFu);
+        imm26 = (imm26 ^ 0x2000000) - 0x2000000;
+        disp = (int64_t)imm26 * 4;
+        *linking = (op >> 31) != 0;
+        *unconditional = true;
+    } else if ((op & 0xFF000000u) == 0x54000000u
+            || (op & 0x7E000000u) == 0x34000000u) {
+        int32_t imm19 = (int32_t)((op >> 5) & 0x7FFFFu);
+        imm19 = (imm19 ^ 0x40000) - 0x40000;
+        disp = (int64_t)imm19 * 4;
+    } else if ((op & 0x7E000000u) == 0x36000000u) {
+        int32_t imm14 = (int32_t)((op >> 5) & 0x3FFFu);
+        imm14 = (imm14 ^ 0x2000) - 0x2000;
+        disp = (int64_t)imm14 * 4;
+    } else {
+        return -1;
+    }
+    int64_t target = (int64_t)off + disp;
+    if (target < 0 || (uint64_t)target + 4 > (uint64_t)len) {
+        return -1;
+    }
+    return target;
+}
+
+// BR, BLR and RET, with or without pointer authentication, and their
+// kin: the unconditional-branch-to-register class.
+static bool word_is_register_branch(uint32_t op)
+{
+    return (op & 0xFE000000u) == 0xD6000000u;
+}
+
+// Mark the code that runs with a hand-set link register. `adr x30, L`
+// followed within a few instructions by a direct branch that does not
+// link is a call spelled without BL: the callee returns to L, but no BL
+// pushed L on the return-address predictor, so the callee's `br x30` is
+// right and RET would be wrong. ART's Baker read barrier thunks are the
+// motivating case (`adr x30, L; cbnz x20, thunk`). From each such
+// callee entry, walk the direct control flow -- fall through, follow
+// B, B.cond, CBZ/CBNZ and TBZ/TBNZ, step over BL and BLR, stop at BR
+// and RET -- and mark every slot reached. A data word that decodes as
+// one of these costs at most a finding.
+static uint8_t *scan_manual_link(const uint8_t *buf, size_t len,
+                                 size_t *out_slots)
+{
+    *out_slots = 0;
+    if (buf == NULL || len < 8) {
+        return NULL;
+    }
+    size_t slots = len / 4;
+    uint8_t *map = NULL;
+    size_t *work = NULL;
+    size_t nwork = 0, cap = 0;
+    for (size_t off = 0; off + 4 <= len; off += 4) {
+        // adr x30, <label>
+        if ((buf_word_at(buf, off) & 0x9F00001Fu) != 0x1000001Eu) {
+            continue;
+        }
+        for (size_t next = off + 4; next + 4 <= len && next <= off + 16;
+                next += 4) {
+            uint32_t op = buf_word_at(buf, next);
+            bool linking, unconditional;
+            int64_t target = word_branch_target(op, next, len, &linking,
+                &unconditional);
+            if (target >= 0 && !linking) {
+                if (nwork == cap) {
+                    size_t ncap = cap ? cap * 2 : 64;
+                    size_t *grown = realloc(work, ncap * sizeof(*work));
+                    if (grown == NULL) {
+                        free(work);
+                        free(map);
+                        return NULL;
+                    }
+                    work = grown;
+                    cap = ncap;
+                }
+                work[nwork++] = (size_t)target;
+                break;
+            }
+            // Any other transfer, or a second write of x30, ends the
+            // idiom.
+            if (target >= 0 || word_is_register_branch(op)
+                    || (op & 0x9F00001Fu) == 0x1000001Eu) {
+                break;
+            }
+        }
+    }
+    if (nwork == 0) {
+        free(work);
+        return NULL;
+    }
+    map = calloc((slots + 7) / 8, 1);
+    if (map == NULL) {
+        free(work);
+        return NULL;
+    }
+    while (nwork != 0) {
+        size_t off = work[--nwork];
+        for (; off + 4 <= len; off += 4) {
+            size_t slot = off / 4u;
+            if ((map[slot >> 3] >> (slot & 7u)) & 1u) {
+                break;
+            }
+            map[slot >> 3] |= (uint8_t)(1u << (slot & 7u));
+            uint32_t op = buf_word_at(buf, off);
+            // BR and RET end the path; BLR returns to the next slot.
+            if (word_is_register_branch(op)
+                    && (op & 0xFFFFFC1Fu) != 0xD63F0000u) {
+                break;
+            }
+            bool linking, unconditional;
+            int64_t target = word_branch_target(op, off, len, &linking,
+                &unconditional);
+            if (target < 0 || linking) {
+                continue;
+            }
+            size_t tslot = (size_t)target / 4u;
+            if (!((map[tslot >> 3] >> (tslot & 7u)) & 1u)) {
+                if (nwork == cap) {
+                    size_t ncap = cap ? cap * 2 : 64;
+                    size_t *grown = realloc(work, ncap * sizeof(*work));
+                    if (grown == NULL) {
+                        // Out of memory: keep what is marked so far.
+                        free(work);
+                        *out_slots = slots;
+                        return map;
+                    }
+                    work = grown;
+                    cap = ncap;
+                }
+                work[nwork++] = (size_t)target;
+            }
+            if (unconditional) {
+                break;
+            }
+        }
+    }
+    free(work);
+    *out_slots = slots;
+    return map;
+}
+
 // True when the instruction at this buffer offset is the target of a
 // direct branch (see scan_branch_targets). A 2->1 fold must not
 // rewrite a memory op that is independently a branch target: the side
@@ -2133,6 +2291,9 @@ void armlint_state_set_buffer(armlint_state *state, const uint8_t *buf,
     free(state->branch_targets);
     state->branch_targets = scan_branch_targets(buf, len, state->features,
         &state->branch_target_slots);
+    free(state->manual_link);
+    state->manual_link = scan_manual_link(buf, len,
+        &state->manual_link_slots);
 }
 
 void armlint_state_set_features(armlint_state *state, unsigned features)
@@ -2144,6 +2305,7 @@ void armlint_state_destroy(armlint_state *state)
 {
     if (state != NULL) {
         free(state->branch_targets);
+        free(state->manual_link);
         free(state->unp_reach);
         free(state->unp_entry);
         free(state->frm_hits);
@@ -2156,6 +2318,7 @@ void armlint_state_reset(armlint_state *state)
     // Reset drops the buffer association (buf is zeroed), so the
     // branch-target map goes with it.
     free(state->branch_targets);
+    free(state->manual_link);
     free(state->unp_reach);
     free(state->unp_entry);
     free(state->frm_hits);
@@ -10155,13 +10318,39 @@ bool check_aut_ret(armlint_state *state, const cs_insn *insn,
 bool check_br_x30(armlint_state *state, const cs_insn *insn,
                   size_t offset, armlint_finding *out)
 {
-    (void)state;
-
     // BR x30 branches exactly where RET branches; only the
     // branch-type hint differs, and the return-address predictor
     // keys on it.
     if (insn->size != 4 || insn_word(insn) != 0xD61F03C0u) {
         return false;
+    }
+
+    // Code entered with a hand-set link register and no BL has no
+    // entry on the return-address predictor to pop: BR is right there.
+    size_t slot = offset / 4u;
+    if (state->manual_link != NULL && slot < state->manual_link_slots
+            && ((state->manual_link[slot >> 3] >> (slot & 7u)) & 1u)) {
+        return false;
+    }
+
+    // Nor is it a return when the straight-line code before it adjusts
+    // x30 with an ADD or SUB immediate: the branch goes somewhere other
+    // than where the caller's BL said.
+    if (state->buf != NULL && offset + 4 <= state->buf_len) {
+        for (size_t back = 4; back <= 16 && back <= offset; back += 4) {
+            uint32_t op = buf_word_at(state->buf, offset - back);
+            bool linking, unconditional;
+            if (word_is_register_branch(op)
+                    || word_branch_target(op, offset - back,
+                        state->buf_len, &linking, &unconditional) >= 0
+                    || offset_is_branch_target(state, offset - back + 4)) {
+                break;
+            }
+            // add/sub x30, x30, #imm
+            if ((op & 0x9F0003FFu) == 0x910003DEu) {
+                return false;
+            }
+        }
     }
 
     out->name = "BR x30 foldable to RET";
