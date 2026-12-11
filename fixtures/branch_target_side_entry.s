@@ -28,6 +28,7 @@ Lentry1:
     // N2: list-walk re-entry -- p = p->next with next at offset 0.
     // The back edge lands on the LDR (dest == base), so the
     // unsigned-offset rewrite must not fire.
+    // (The loop's own cbz + b pair is check_branch_over_branch's.)
     add     x8, x8, #0x10
 Lentry2:
     ldr     x8, [x8]

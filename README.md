@@ -48,6 +48,7 @@ not yet implemented live in [TODO.md](TODO.md).
 | [`b.cond` over one `mov`/`mov #0`/`#1`/`#-1`/`add #1`/`neg`/`mvn`](analyses.md#bcond-over-one-instruction-foldable-into-a-conditional-select) | `csel`/`csinc`/`csinv Rd, Rd, Rm\|zr, cond`, or `cinc`/`cneg`/`cinv Rd, Rd, <inverse cond>` |
 | [`br x30`](analyses.md#br-x30-foldable-to-ret) | `ret` (engages the return-address predictor) |
 | [branch to the next instruction](analyses.md#branch-to-the-next-instruction-is-a-no-op) | delete (both outcomes fall through; `bl` excluded) |
+| [`b.cond`/`cbz`/`tbz` over a `b L` in the same function](analyses.md#conditional-branch-over-a-b-foldable-to-the-inverted-branch) | the inverted branch to `L` |
 | [`lsl` + `lsr`/`asr`](analyses.md#bitfield-op-via-two-shifts-foldable-into-ubfxsbfx-or-ubfizsbfiz) | `ubfx`/`sbfx`/`ubfiz`/`sbfiz` |
 | [`lsr`/`asr` + `and #mask`](analyses.md#shift-and-mask-bitfield-extraction-foldable-into-ubfx) | `ubfx` |
 | [`and #mask` + `lsr`](analyses.md#mask-and-shift-bitfield-extraction-foldable-into-ubfx) | `ubfx` |

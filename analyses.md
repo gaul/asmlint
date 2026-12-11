@@ -764,6 +764,52 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   empty-basic-block and merged-tail artifacts the compilers never
   cleaned up.
 
+## conditional branch over a B foldable to the inverted branch
+
+* A conditional branch that skips exactly one instruction, an
+  unconditional B:
+
+  ```
+  cbnz w20, 1f              ; JavaScriptCore's wasm baseline: every
+  b    L                    ; conditional is a skip over a jump
+  1:
+                            ->  cbz w20, L
+  ```
+
+  The pair goes to L when the condition fails and falls through when
+  it holds, which is one conditional branch to L on the opposite
+  condition: `cond ^ 1` for B.cond, CBZ for CBNZ, TBZ for TBNZ, and
+  the reverse. Neither instruction writes a register or a flag, so
+  nothing about liveness enters into it.
+* L must be within the conditional form's reach, 1 MiB for B.cond and
+  CBZ/CBNZ and 32 KiB for TBZ/TBNZ, from the B's own slot and from
+  one word either side of it, since the code closes up by one. Beyond
+  that the pair is how a far conditional branch is spelled, and it
+  stays.
+* L must be in the conditional's own function, by the symbols or
+  function starts of the file. Mach-O has no relocation for a
+  conditional branch, so a compiler targeting it spells every
+  conditional tail call this way and no recompile changes it: all 12
+  of /bin/bash's pairs are such calls, and none is reported. A scan
+  with no function anchors reports nothing.
+* Not matched: BL (it links); B.AL and B.NV, which have no inverse;
+  BC.cond, whose hint the rewrite would drop; and a B whose
+  displacement is zero, an object file's branch awaiting its
+  relocation. A branch from elsewhere onto the B would fall through
+  where it used to jump, and the side-entry gate drops those.
+* An emitter leaves the pair when it reserves a far jump for every
+  conditional and never shortens the ones that turn out near; a
+  compiler, when it relaxes branches before layout settles.
+* **Corpus, 2026-12-11:** the code JavaScriptCore's JITs generate for
+  JetStream 3 (53.2M instructions) **99,491**: the wasm baseline
+  73,060, DFG 15,959, Baseline 4,323. By form, B.cond 55,445,
+  CBZ/CBNZ 41,769, TBZ/TBNZ 2,277. Another 333,000 pairs there are
+  out of the conditional's reach, most of them an exception check's
+  jump to a shared thunk. Among system binaries: /bin/bash 0,
+  /usr/bin/ssh 0, /usr/lib/dyld 3.
+* **Verification.** `test_branch_over_branch` and
+  `fixtures/branch_over_branch.s`.
+
 ## bitfield op via two shifts foldable into UBFX/SBFX or UBFIZ/SBFIZ
 
 * `lsl wd, ws, #a ; lsr wd, wd, #b` folds depending on the

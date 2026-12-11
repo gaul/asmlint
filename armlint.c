@@ -617,6 +617,20 @@ struct armlint_state {
     armlint_finding pending_tb_fallback;
 
 
+    // The function anchors check_instructions was given, sorted by
+    // address, for the check that must know whether a branch leaves
+    // its function; NULL and 0 without them.
+    const armlint_symbol *symbols;
+    size_t nsymbols;
+
+    // A conditional branch to the instruction after next, pending an
+    // unconditional B in the slot it skips: bob_op is its word and
+    // bob_disasm its text.
+    bool bob_active;
+    size_t bob_offset;
+    uint32_t bob_op;
+    char bob_disasm[ARMLINT_FINDING_LINE_LEN];
+
     // CSET producer (CSINC Rd, ZR, ZR, cond; cond not AL/NV) pending a
     // consumer: CBZ/CBNZ or TBZ/TBNZ #0 of Rd (fold to B.cond -- the
     // deleting grade when Rd dies, the branch-only rebind otherwise),
@@ -3323,6 +3337,7 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     state->tbf_active = false;
     state->pending_tb_active = false;
     state->cset_active = false;
+    state->bob_active = false;
     state->rcc_active = false;
     state->crc_cset_active = false;
     state->crc_cmp_active = false;
@@ -10405,6 +10420,110 @@ bool check_branch_to_next(armlint_state *state, const cs_insn *insn,
     snprintf(out->lines[0], sizeof(out->lines[0]),
         "%s %s", insn->mnemonic, insn->op_str);
     return true;
+}
+
+// === Conditional branch over an unconditional branch ===
+//
+//   b.ne  1f                ->  b.eq  L
+//   b     L
+// 1:
+// A conditional branch that skips only a B takes the B's target on the
+// opposite condition and falls through otherwise, which is one
+// conditional branch to that target with the condition inverted. It
+// is what an emitter leaves when it reserves a far jump for every
+// conditional and the target turns out to be near.
+bool check_branch_over_branch(armlint_state *state, const cs_insn *insn,
+                              size_t offset, armlint_finding *out)
+{
+    if (insn->size != 4) {
+        state->bob_active = false;
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+    bool was_active = state->bob_active
+        && offset == state->bob_offset + 4u;
+    state->bob_active = false;
+
+    if (was_active && (op & 0xFC000000u) == 0x14000000u) {
+        uint32_t c = state->bob_op;
+        int32_t disp = (int32_t)(op & 0x3FFFFFFu);
+        disp = (disp ^ 0x2000000) - 0x2000000;
+        // The inverted branch sits in the B's word and the conditional
+        // is deleted, so the distance is the B's own, or one word
+        // more or less once the code closes up: both must encode. A
+        // displacement of zero is an object file's branch awaiting
+        // its relocation, not a spin.
+        bool is_tb = (c & 0x7E000000u) == 0x36000000u;
+        int32_t limit = is_tb ? 0x2000 : 0x40000;
+        if (disp == 0 || disp - 1 < -limit || disp + 1 > limit - 1) {
+            return false;
+        }
+        uint64_t target = insn->address + (uint64_t)((int64_t)disp * 4);
+        // Only within one function. Mach-O has no relocation for a
+        // conditional branch, so a compiler targeting it has to spell
+        // a conditional tail call exactly this way, and nothing short
+        // of a post-link rewrite could act on a finding there. Without
+        // function anchors the two cannot be told apart.
+        const armlint_symbol *from = armlint_symbol_lookup(state->symbols,
+            state->nsymbols, insn->address - 4u);
+        if (from == NULL || from != armlint_symbol_lookup(state->symbols,
+                state->nsymbols, target)) {
+            return false;
+        }
+
+        out->name = "conditional branch over a B foldable to the "
+                    "inverted branch";
+        out->start_offset = state->bob_offset;
+        out->insn_count = 2;
+        clear_finding_strings(out);
+        unsigned rt = c & 0x1Fu;
+        if ((c & 0xFF000010u) == 0x54000000u) {
+            snprintf(out->detail, sizeof(out->detail),
+                "-> b.%s 0x%" PRIx64, a64_cond_names[(c & 0xFu) ^ 1u],
+                target);
+        } else if (is_tb) {
+            unsigned bit = ((c >> 31) << 5) | ((c >> 19) & 0x1Fu);
+            char reg[8];
+            format_reg(reg, sizeof(reg), bit >= 32u ? 'x' : 'w', rt);
+            snprintf(out->detail, sizeof(out->detail),
+                "-> %s %s, #%u, 0x%" PRIx64,
+                ((c >> 24) & 1u) ? "tbz" : "tbnz", reg, bit, target);
+        } else {
+            char reg[8];
+            format_reg(reg, sizeof(reg), (c >> 31) ? 'x' : 'w', rt);
+            snprintf(out->detail, sizeof(out->detail),
+                "-> %s %s, 0x%" PRIx64,
+                ((c >> 24) & 1u) ? "cbz" : "cbnz", reg, target);
+        }
+        finding_rewrite_tail(out);
+        snprintf(out->lines[0], sizeof(out->lines[0]), "%s",
+            state->bob_disasm);
+        snprintf(out->lines[1], sizeof(out->lines[1]), "%s %s",
+            insn->mnemonic, insn->op_str);
+        return true;
+    }
+
+    // Open on a conditional branch whose target is two words on. AL
+    // and NV are always taken and have no inverse; BC.cond is a hint
+    // the plain B.cond would drop.
+    bool skips_one;
+    if ((op & 0xFF000010u) == 0x54000000u) {
+        skips_one = ((op >> 5) & 0x7FFFFu) == 2u && (op & 0xEu) != 0xEu;
+    } else if ((op & 0x7E000000u) == 0x34000000u) {
+        skips_one = ((op >> 5) & 0x7FFFFu) == 2u;
+    } else if ((op & 0x7E000000u) == 0x36000000u) {
+        skips_one = ((op >> 5) & 0x3FFFu) == 2u;
+    } else {
+        skips_one = false;
+    }
+    if (skips_one) {
+        state->bob_active = true;
+        state->bob_offset = offset;
+        state->bob_op = op;
+        snprintf(state->bob_disasm, sizeof(state->bob_disasm), "%s %s",
+            insn->mnemonic, insn->op_str);
+    }
+    return false;
 }
 
 // The LSE-loop middle-op kinds, in the order of the mnemonic table
@@ -31095,6 +31214,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_aut_ret,
     check_br_x30,
     check_branch_to_next,
+    check_branch_over_branch,
     check_branch_decided,
     check_csel_decided,
     check_lse_rmw,
@@ -33434,6 +33554,8 @@ int check_instructions(csh handle, const uint8_t *inst, size_t len,
     // (V8POOL steps over constant pools).
     armlint_state_set_features(state, features);
     armlint_state_set_buffer(state, inst, len);
+    state->symbols = symbols;
+    state->nsymbols = nsymbols;
     cs_insn *insn = cs_malloc(handle);
     if (insn == NULL) {
         armlint_state_destroy(state);

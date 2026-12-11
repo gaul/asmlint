@@ -12091,6 +12091,117 @@ static void test_mov_offset_split_sub_pair(void)
     }
 }
 
+// check_branch_over_branch through check_instructions, which is what
+// hands a check the function anchors: one function over the whole
+// buffer unless a case names where a second starts.
+static const char *const kBranchOverBranch =
+    "conditional branch over a B foldable to the inverted branch";
+
+typedef struct {
+    int count;
+    char detail[ARMLINT_FINDING_DETAIL_LEN];
+} bob_seen;
+
+static void bob_cb(void *ctx, const armlint_finding *f, uint64_t vaddr,
+                   const uint8_t *bytes)
+{
+    (void)vaddr;
+    (void)bytes;
+    bob_seen *seen = ctx;
+    observed(f);
+    if (strcmp(f->name, kBranchOverBranch) == 0) {
+        if (seen->count++ == 0) {
+            snprintf(seen->detail, sizeof(seen->detail), "%s", f->detail);
+        }
+    }
+}
+
+static int bob_scan(const uint32_t *words, size_t n, size_t nsyms,
+                    uint64_t second, char *detail, size_t detail_size)
+{
+    uint8_t code[64];
+    assert(n * 4u <= sizeof(code));
+    for (size_t k = 0; k < n; k++) {
+        write_le32(&code[4 * k], words[k]);
+    }
+    const armlint_symbol syms[2] = { { 0, "f", 0 }, { second, "g", 0 } };
+    bob_seen seen;
+    memset(&seen, 0, sizeof(seen));
+    check_instructions(g_handle, code, n * 4u, 0, false, NULL, 0,
+                       nsyms != 0 ? syms : NULL, nsyms, bob_cb, &seen);
+    snprintf(detail, detail_size, "%s", seen.detail);
+    return seen.count;
+}
+
+static void test_branch_over_branch(void)
+{
+    static const struct {
+        uint32_t words[8];
+        unsigned n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // cmp x0, x1 ; b.ne .+8 ; b .+0x20 ; ret
+        { { 0xEB01001Fu, 0x54000041u, 0x14000008u, 0xD65F03C0u }, 4, 1,
+          "-> b.eq 0x28" },
+        // cbnz w20, .+8 ; b .+0x20 ; ret
+        { { 0x35000054u, 0x14000008u, 0xD65F03C0u }, 3, 1,
+          "-> cbz w20, 0x24" },
+        // nop ; nop ; tbz x3, #40, .+8 ; b .-0xc ; ret
+        { { 0xD503201Fu, 0xD503201Fu, 0xB6400043u, 0x17FFFFFDu, 0xD65F03C0u },
+          5, 1, "-> tbnz x3, #40, 0x0" },
+        // cbz x1, .+8 ; b .+0xc ; ret
+        { { 0xB4000041u, 0x14000003u, 0xD65F03C0u }, 3, 1,
+          "-> cbnz x1, 0x10" },
+        // tbz w3, #5, .+8 ; b: the farthest a TBNZ reaches from either
+        // word, and one word past it.
+        { { 0x36280043u, 0x14001FFEu, 0xD65F03C0u }, 3, 1,
+          "-> tbnz w3, #5, 0x7ffc" },
+        { { 0x36280043u, 0x14001FFFu, 0xD65F03C0u }, 3, 0, NULL },
+        // The same limit of a B.cond.
+        { { 0x54000041u, 0x1403FFFEu, 0xD65F03C0u }, 3, 1,
+          "-> b.eq 0xffffc" },
+        { { 0x54000041u, 0x1403FFFFu, 0xD65F03C0u }, 3, 0, NULL },
+        // Negatives. BL links.
+        { { 0x54000041u, 0x94000008u, 0xD65F03C0u }, 3, 0, NULL },
+        // B.AL has no inverse, and BC.cond is a hint.
+        { { 0x5400004Eu, 0x14000008u, 0xD65F03C0u }, 3, 0, NULL },
+        { { 0x54000051u, 0x14000008u, 0xD65F03C0u }, 3, 0, NULL },
+        // The conditional skips two instructions.
+        { { 0x54000061u, 0x14000008u, 0xD503201Fu, 0xD65F03C0u }, 4, 0,
+          NULL },
+        // A displacement of zero: an unresolved relocation.
+        { { 0x54000041u, 0x14000000u, 0xD65F03C0u }, 3, 0, NULL },
+        // Another branch lands on the B: b.eq .+8 ; b.ne .+8 ; b ; ret
+        { { 0x54000040u, 0x54000041u, 0x14000008u, 0xD65F03C0u }, 4, 0,
+          NULL },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char detail[ARMLINT_FINDING_DETAIL_LEN];
+        int got = bob_scan(cases[i].words, cases[i].n, 1, 0, detail,
+                           sizeof(detail));
+        if (got != cases[i].expect || (cases[i].detail != NULL
+                && strcmp(detail, cases[i].detail) != 0)) {
+            fprintf(stderr, "branch_over_branch case %zu: %d findings "
+                    "(want %d), detail \"%s\"\n", i, got, cases[i].expect,
+                    detail);
+            assert(0);
+        }
+    }
+
+    // The function anchors decide. cbnz w20, .+8 ; b .+0xc ; ret ; ret:
+    // the target is in the conditional's function, in another one (a
+    // conditional tail call, which Mach-O has no other spelling for),
+    // and unknown without anchors.
+    static const uint32_t tail[] = { 0x35000054u, 0x14000003u, 0xD65F03C0u,
+                                     0xD65F03C0u };
+    char detail[ARMLINT_FINDING_DETAIL_LEN];
+    assert(bob_scan(tail, 4, 1, 0, detail, sizeof(detail)) == 1);
+    assert(strcmp(detail, "-> cbz w20, 0x10") == 0);
+    assert(bob_scan(tail, 4, 2, 0x10, detail, sizeof(detail)) == 0);
+    assert(bob_scan(tail, 4, 0, 0, detail, sizeof(detail)) == 0);
+}
+
 // check_mov_abs_access_fold over instruction words with the buffer
 // set; the address register is killed by a MOVZ where the access does
 // not write it.
@@ -26527,6 +26638,7 @@ int main(void)
     test_mov_offset_split_sub_pair();
     test_mov_reg_offset_fp();
     test_mov_abs_access_fold();
+    test_branch_over_branch();
     test_mov_add_single_split();
     test_mov_chain_orr_start();
     test_offsets_past_16mb();

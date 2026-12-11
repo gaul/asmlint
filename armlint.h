@@ -736,6 +736,26 @@ bool check_br_x30(armlint_state *state, const cs_insn *insn,
 bool check_branch_to_next(armlint_state *state, const cs_insn *insn,
                           size_t offset, armlint_finding *out);
 
+// A conditional branch whose target is the instruction after next,
+// followed by an unconditional B in the slot it skips:
+//   b.ne 1f ; b L ; 1:   ->   b.eq L
+// The pair takes L on the opposite condition and falls through
+// otherwise, which is the inverted conditional branch to L: B.cond
+// with the condition inverted, CBZ for CBNZ, TBZ for TBNZ, and the
+// reverse. L must be within the conditional form's reach (1 MiB, or
+// 32 KiB for TBZ/TBNZ) from either word, since the code closes up by
+// one, and in the conditional's own function by the anchors
+// check_instructions was given: Mach-O has no conditional-branch
+// relocation, so a conditional tail call has to be spelled this way
+// there, and without anchors the two cannot be told apart. Not
+// matched: a B whose displacement is zero (an object file's branch
+// awaiting its relocation), BL, B.AL/B.NV and BC.cond. The generic
+// side-entry gate drops the finding when another branch lands on the
+// B. Reported as "conditional branch over a B foldable to the inverted
+// branch".
+bool check_branch_over_branch(armlint_state *state, const cs_insn *insn,
+                              size_t offset, armlint_finding *out);
+
 // Detect a conditional branch whose outcome the straight-line path to
 // it already decides:
 //     mov  w8, #1

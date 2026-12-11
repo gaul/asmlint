@@ -1,0 +1,19 @@
+conditional branch over a B foldable to the inverted branch at offset: 0x4 <_main+0x4>: -> b.eq 0x50 (2 instructions)
+  b.ne #0xc
+  b #0x50
+
+conditional branch over a B foldable to the inverted branch at offset: 0xc <_main+0xc>: -> cbz w20, 0x50 (2 instructions)
+  cbnz w20, #0x14
+  b #0x50
+
+conditional branch over a B foldable to the inverted branch at offset: 0x14 <_main+0x14>: -> tbnz x3, #40, 0x0 (2 instructions)
+  tbz x3, #0x28, #0x1c
+  b #0
+
+Optimization opportunities by type:
+       3  conditional branch over a B foldable to the inverted branch
+
+Optimization opportunities by function:
+       3  _main
+
+3 optimization opportunities in 9239 instructions

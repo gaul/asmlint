@@ -1,3 +1,7 @@
+conditional branch over a B foldable to the inverted branch at offset: 0x1c <_main+0x1c>: -> cbnz x8, 0x18 (2 instructions)
+  cbz x8, #0x24
+  b #0x18
+
 ADD + LDR foldable to pre-indexed LDR at offset: 0x24 <_main+0x24>: -> ldrb w11, [x10, #0x1]! (2 instructions)
   add x10, x10, #0x1
   ldrb w11, [x10]
@@ -23,9 +27,10 @@ Optimization opportunities by type:
        2  ADD + LDR foldable to immediate-offset LDR
        1  ADD + LDR foldable to pre-indexed LDR
        1  MOV #0 + use foldable to ZR
+       1  conditional branch over a B foldable to the inverted branch
        1  register write overwritten unread
 
 Optimization opportunities by function:
-       5  _main
+       6  _main
 
-5 optimization opportunities in 30 instructions
+6 optimization opportunities in 30 instructions
