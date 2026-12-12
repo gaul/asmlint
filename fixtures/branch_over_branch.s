@@ -4,6 +4,10 @@
     .globl  _main
     .p2align 2
 _main:
+    // Branches reach _main and _other through a local label and an
+    // encoding: a branch to a global symbol keeps a relocation in an
+    // ELF object, whose word armlint masks, and none in a Mach-O one.
+0:
     // Positive: B.cond over a B, as an emitter that reserves a far
     // jump for every conditional leaves it.
     cmp     x0, x1
@@ -16,7 +20,7 @@ _main:
 2:
     // Positive: TBZ over a B, a backward target.
     tbz     x3, #40, 3f
-    b       _main                   // -> tbnz x3, #40, _main
+    b       0b                      // -> tbnz x3, #40, _main
 3:
     // Negative: BL is a call.
     b.ne    4f
@@ -41,7 +45,7 @@ _main:
     // Negative: a conditional tail call. Mach-O has no relocation for
     // a conditional branch, so this is the only spelling there is.
     cbz     x5, 9f
-    b       _other
+    .long   0x14000003              // b _other
 9:
     ret
 Lnear:
